@@ -380,10 +380,15 @@ impl<T: Transport> Client<T> {
                 self.stats.bytes_rx += n as u64;
                 self.buf.extend_from_slice(&chunk[..n]);
             }
+            // `Interrupted`: a signal arrived while the read was blocked (SIGINT or SIGTERM to a program that handles
+            // them). Nothing was read and the connection is whole, so it is "nothing yet", not a broken link: a program
+            // that is told to stop must still be able to say goodbye over this connection.
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
                 ) => {}
             Err(e) => return Err(e.into()),
         }
@@ -462,10 +467,16 @@ mod tests {
         incoming: VecDeque<Vec<u8>>,
         written: Vec<u8>,
         closed_after_script: bool,
+        /// The next reads fail this many times with `Interrupted`, as a read does when a signal arrives.
+        interrupts: usize,
     }
 
     impl Read for Script {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.interrupts > 0 {
+                self.interrupts -= 1;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             match self.incoming.pop_front() {
                 Some(chunk) => {
                     let n = chunk.len().min(buf.len());
@@ -566,6 +577,48 @@ mod tests {
         );
         assert_eq!(client.stats().packets_tx, 1);
         assert_eq!(client.stats().packets_rx, 1);
+    }
+
+    #[test]
+    fn a_read_that_a_signal_interrupts_is_not_a_broken_connection() {
+        let mut c = connected(vec![publish_in("t", b"hello", QoS::AtMostOnce, None)]);
+        c.io.interrupts = 3;
+        // interrupted polls give nothing and no error; the message that was waiting arrives afterwards
+        let mut got = None;
+        for _ in 0..10 {
+            got = c
+                .poll(Duration::from_millis(5))
+                .expect("an interrupt is not an error");
+            if got.is_some() {
+                break;
+            }
+        }
+        assert_eq!(got.expect("the message").payload, b"hello");
+        assert_eq!(c.io.interrupts, 0);
+        // any other read error still ends the connection
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+        impl Write for Broken {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Transport for Broken {
+            fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(matches!(
+            Client::connect(Broken, Options::new("x")),
+            Err(Error::Io(_))
+        ));
     }
 
     #[test]
