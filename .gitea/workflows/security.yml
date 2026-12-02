@@ -10,6 +10,10 @@ on:
     paths: ["Cargo.lock", "Cargo.toml", "**/Cargo.toml", "deny.toml", ".cargo/audit.toml"]
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   audit:
     name: cargo audit
