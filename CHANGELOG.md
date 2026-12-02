@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.0] - 2026-12-02
+### ✨ Features
+- tls_only, a broker with no plain listener **[BREAKING]**
+### 🐛 Bug Fixes
+- a read that a signal interrupts is not a broken connection
+**Full Changelog**: https://github.com/sorinirimies/stem-mqtt/compare/v0.9.4...v0.10.0
 ## [0.9.4] - 2026-11-26
 ### 🐛 Bug Fixes
 - ignore generated-code lint in pub package analysis
