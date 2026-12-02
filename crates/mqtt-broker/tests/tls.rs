@@ -34,6 +34,7 @@ async fn client_connects_to_broker_over_tls() {
             key_pem: server_cert.key_pem,
             client_ca_pem: None,
             bind_client_id: mqtt_broker::CertClientId::None,
+            tls_only: false,
         }),
         ..MqttBrokerConfig::new("127.0.0.1", 0)
     };
@@ -84,6 +85,7 @@ async fn client_rejects_untrusted_server_certificate() {
             key_pem: server_cert.key_pem,
             client_ca_pem: None,
             bind_client_id: mqtt_broker::CertClientId::None,
+            tls_only: false,
         }),
         ..MqttBrokerConfig::new("127.0.0.1", 0)
     };
@@ -122,6 +124,7 @@ async fn mutual_tls_requires_a_trusted_client_certificate() {
             // signed by this CA.
             client_ca_pem: Some(client_ca.cert_pem.clone()),
             bind_client_id: mqtt_broker::CertClientId::None,
+            tls_only: false,
         }),
         ..MqttBrokerConfig::new("127.0.0.1", 0)
     };
@@ -178,6 +181,7 @@ async fn insecure_client_accepts_an_unverifiable_server_certificate() {
             key_pem: server_cert.key_pem,
             client_ca_pem: None,
             bind_client_id: mqtt_broker::CertClientId::None,
+            tls_only: false,
         }),
         ..MqttBrokerConfig::new("127.0.0.1", 0)
     };
@@ -196,4 +200,57 @@ async fn insecure_client_accepts_an_unverifiable_server_certificate() {
     client.connect().await.expect("insecure mode must connect");
     client.disconnect().await.unwrap();
     broker.stop().await.unwrap();
+}
+
+/// `tls_only`: nothing listens in the clear. The plain port is not opened (a
+/// connection to it is refused and `bound_port()` says so), and TLS works as
+/// ever.
+#[tokio::test]
+async fn a_tls_only_broker_opens_no_plain_listener() {
+    let server_cert = generate_self_signed(vec!["127.0.0.1".to_string()]);
+    // a port that is free right now, named as the plain port: with `tls_only` it must stay closed
+    let plain_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+        .port();
+    let tls = |tls_only| BrokerTlsConfig {
+        port: 0,
+        cert_pem: server_cert.cert_pem.clone(),
+        key_pem: server_cert.key_pem.clone(),
+        client_ca_pem: None,
+        bind_client_id: mqtt_broker::CertClientId::None,
+        tls_only,
+    };
+    let broker = MqttBroker::new(MqttBrokerConfig {
+        tls: Some(tls(true)),
+        ..MqttBrokerConfig::new("127.0.0.1", plain_port)
+    });
+    broker.start().await.expect("broker should start");
+    assert_eq!(broker.bound_port(), None, "no plain port is bound");
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", plain_port)).is_err(),
+        "the plain port takes no connection"
+    );
+    let tls_port = broker.bound_tls_port().expect("the TLS port is bound");
+    let mut options = ConnectOptions::new("127.0.0.1", tls_port, "tls-only", MqttVersion::V5);
+    options.tls = Some(TlsOptions {
+        ca_cert_pem: Some(server_cert.cert_pem.clone()),
+        client_cert_pem: None,
+        client_key_pem: None,
+        insecure_skip_certificate_verification: false,
+    });
+    let client = MqttClient::new(options);
+    client.connect().await.expect("TLS still connects");
+    client.disconnect().await.ok();
+    broker.stop().await.expect("stops");
+
+    // without it the plain listener is there beside the TLS one, as before
+    let both = MqttBroker::new(MqttBrokerConfig {
+        tls: Some(tls(false)),
+        ..MqttBrokerConfig::new("127.0.0.1", plain_port)
+    });
+    both.start().await.expect("broker should start");
+    assert_eq!(both.bound_port(), Some(plain_port));
+    assert!(std::net::TcpStream::connect(("127.0.0.1", plain_port)).is_ok());
+    both.stop().await.expect("stops");
 }

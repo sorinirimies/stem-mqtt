@@ -137,6 +137,8 @@ config.tls = Some(BrokerTlsConfig {
     cert_pem: std::fs::read("server.pem")?,
     key_pem: std::fs::read("server.key")?,
     client_ca_pem: None, // Some(ca) => require client certificates (mTLS)
+    bind_client_id: CertClientId::None, // with mTLS: tie the client id to the certificate
+    tls_only: false, // true => no plain-TCP listener at all: TLS connections only
 });
 ```
 

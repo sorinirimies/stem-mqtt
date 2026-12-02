@@ -90,7 +90,7 @@ C#, Dart and Go (zero values); Java, Node and Haskell take every field explicitl
 | `max_qos` | highest QoS granted on SUBSCRIBE |
 | `max_retained_messages`, `max_queued_per_client` | in-memory limits; `0` = unlimited |
 | `redelivery_interval_secs` | resend un-acked QoS 1/2 packets; `0` = 5 s |
-| `tls` | optional `BrokerTlsConfig { port, cert_pem, key_pem, client_ca_pem }` |
+| `tls` | optional `BrokerTlsConfig { port, cert_pem, key_pem, client_ca_pem, bind_client_id, tls_only }` |
 | `max_packet_size`, `max_outbound_queue` | hardening limits; `0` = defaults (1 MiB / 4096) |
 | `session_expiry_secs` | discard offline persistent sessions after this long; `0` = never |
 
@@ -131,7 +131,7 @@ Everything is PEM **bytes**, not file paths, so it behaves identically in every 
   Leaving all of them empty trusts the bundled Mozilla roots. Set `ca_cert_pem` for a private CA,
   the client pair for mutual TLS. `insecure_skip_certificate_verification` is for local development only.
 - Broker: `BrokerTlsConfig { port, cert_pem, key_pem, client_ca_pem }` adds an `mqtts` listener next to
-  the plain one; `client_ca_pem` turns on mutual TLS.
+  the plain one (`tls_only` leaves the plain one out); `client_ca_pem` turns on mutual TLS.
 - TLS is pure Rust (`rustls`); there is no OpenSSL dependency.
 
 ## Shared subscriptions

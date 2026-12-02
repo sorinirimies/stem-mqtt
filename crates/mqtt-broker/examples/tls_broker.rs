@@ -32,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
             key_pem: key_pem.into_bytes(),
             client_ca_pem: None,
             bind_client_id: mqtt_broker::CertClientId::None,
+            tls_only: false,
         }),
         ..MqttBrokerConfig::new("127.0.0.1", 1883)
     };

@@ -147,6 +147,11 @@ pub struct BrokerTlsConfig {
     /// another's id (and with it its topics and its session). [`CertClientId::None`] (the default) leaves the id as the
     /// client sent it.
     pub bind_client_id: CertClientId,
+    /// Accept TLS connections only: the plain-TCP listener on [`MqttBrokerConfig::port`] is not opened (that port is
+    /// then unused, and [`MqttBroker::bound_port`](crate::MqttBroker::bound_port) is `None`). `false` (the default)
+    /// keeps the plain listener beside the TLS one. A WebSocket listener (`ws_port`) is not affected: it is plain
+    /// too, so leave it unset for a broker nothing may reach in the clear.
+    pub tls_only: bool,
 }
 
 /// How a verified client certificate is tied to the MQTT client id (see [`BrokerTlsConfig::bind_client_id`]).
@@ -403,6 +408,7 @@ mod tests {
             key_pem: b"-----BEGIN PRIVATE KEY-----TOPSECRET".to_vec(),
             client_ca_pem: None,
             bind_client_id: crate::CertClientId::None,
+            tls_only: false,
         };
         let shown = format!("{tls:?}");
         assert!(!shown.contains("TOPSECRET"), "{shown}");

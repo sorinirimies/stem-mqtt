@@ -126,6 +126,7 @@ mod tests {
             key_pem: key.to_vec(),
             client_ca_pem: ca.map(<[u8]>::to_vec),
             bind_client_id: crate::CertClientId::None,
+            tls_only: false,
         }
     }
 

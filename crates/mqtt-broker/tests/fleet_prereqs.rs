@@ -265,6 +265,7 @@ async fn tls_broker(binding: CertClientId, ca: &Pems, server: &Pems) -> (MqttBro
             key_pem: server.key.clone(),
             client_ca_pem: Some(ca.cert.clone()),
             bind_client_id: binding,
+            tls_only: false,
         });
     })
     .await;

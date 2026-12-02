@@ -178,7 +178,8 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// What a started broker owns; present exactly while it's running.
 struct Running {
     tasks: Vec<JoinHandle<()>>,
-    port: u16,
+    /// The plain-TCP port; `None` with `tls_only`.
+    port: Option<u16>,
     ws_port: Option<u16>,
     tls_port: Option<u16>,
 }
@@ -333,7 +334,11 @@ impl MqttBroker {
             }
             None => None,
         };
-        let tcp = bind(&config.bind_address, config.port).await?;
+        // with `tls_only` nothing listens in the clear
+        let tcp = match &config.tls {
+            Some(t) if t.tls_only => None,
+            _ => Some(bind(&config.bind_address, config.port).await?),
+        };
         let ws = match config.ws_port {
             Some(port) => Some(bind(&config.bind_address, port).await?),
             None => None,
@@ -341,7 +346,7 @@ impl MqttBroker {
 
         let mut running = Running {
             tasks: Vec::new(),
-            port: local_port(&tcp, config.port),
+            port: tcp.as_ref().map(|l| local_port(l, config.port)),
             ws_port: ws.as_ref().map(|l| local_port(l, 0)),
             tls_port: tls.as_ref().map(|(_, l)| local_port(l, 0)),
         };
@@ -349,14 +354,16 @@ impl MqttBroker {
         // ── Then start accepting ─────────────────────────────────────────
         let state = self.state.clone();
         let limiter = self.state.handshakes.clone();
-        running.tasks.push(spawn_accept_loop(
-            tcp,
-            "tcp",
-            limiter.clone(),
-            move |stream, peer, permit| {
-                handle_connection(state.clone(), stream, peer, permit, crate::tls::Peer::Plain)
-            },
-        ));
+        if let Some(tcp) = tcp {
+            running.tasks.push(spawn_accept_loop(
+                tcp,
+                "tcp",
+                limiter.clone(),
+                move |stream, peer, permit| {
+                    handle_connection(state.clone(), stream, peer, permit, crate::tls::Peer::Plain)
+                },
+            ));
+        }
 
         if let Some(listener) = ws {
             let state = self.state.clone();
@@ -426,10 +433,11 @@ impl MqttBroker {
         self.state.client_count()
     }
 
-    /// The TCP port actually bound (useful when `config.port == 0` was used
-    /// to request an ephemeral port, e.g. in tests).
+    /// The plain-TCP port actually bound (useful when `config.port == 0` was used
+    /// to request an ephemeral port, e.g. in tests). `None` when the broker is
+    /// not running, or runs with [`BrokerTlsConfig::tls_only`](crate::BrokerTlsConfig::tls_only).
     pub fn bound_port(&self) -> Option<u16> {
-        self.running.lock_safe().as_ref().map(|r| r.port)
+        self.running.lock_safe().as_ref().and_then(|r| r.port)
     }
 
     /// The WebSocket port actually bound, if `config.ws_port` is set.

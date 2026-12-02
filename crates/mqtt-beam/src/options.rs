@@ -198,6 +198,7 @@ fn broker_tls(value: Term) -> NifResult<Option<BrokerTlsConfig>> {
         key_pem: key_pem.ok_or_else(|| required("key_pem"))?,
         client_ca_pem,
         bind_client_id: mqtt_broker::CertClientId::None,
+        tls_only: false,
     }))
 }
 
