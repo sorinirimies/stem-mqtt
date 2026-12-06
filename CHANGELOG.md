@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.2] - 2026-12-06
+### 🔄 CI
+- native-libs builds uniffi 0.32.2 for Java
+### 🔧 Chores
+- bump binding generators (csharp 0.12.1, dart, c 0.2.0, cpp 0.4.0, lua 0.2.0)
+- keep c/cpp/lua generators at previous pins (new releases reject uniffi 0.32 metadata)
+- move to uniffi 0.33; bump c/cpp/lua/zig generators; Java pinned to uniffi 0.32.2
+**Full Changelog**: https://github.com/sorinirimies/stem-mqtt/compare/v0.10.1...v0.10.2
 ## [0.10.1] - 2026-12-06
 ### 🐛 Bug Fixes
 - allow deprecated rustls ring::default_provider (signature schemes only)

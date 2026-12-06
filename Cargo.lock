@@ -2154,7 +2154,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stem-mqtt-broker"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "stem-mqtt-client"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2193,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "stem-mqtt-client-blocking"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "bytes",
  "rcgen",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "stem-mqtt-dashboard"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "stem-mqtt-proto"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "bytes",
  "criterion",
@@ -2229,7 +2229,7 @@ dependencies = [
 
 [[package]]
 name = "stem_mqtt_nif"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "rustler",
  "stem-mqtt-broker",
