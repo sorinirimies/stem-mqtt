@@ -64,8 +64,8 @@ def _raw-specs []: nothing -> list<record> {
             registry: oci, maturity: stable
         }
         {
-            language: csharp, kind: external, uniffi: "0.32.0", tool: "uniffi-bindgen-cs"
-            install: [uniffi-bindgen-cs --git "https://github.com/NordSecurity/uniffi-bindgen-cs" --tag "v0.12.0+v0.32.0"]
+            language: csharp, kind: external, uniffi: "0.32.2", tool: "uniffi-bindgen-cs"
+            install: [uniffi-bindgen-cs --git "https://github.com/NordSecurity/uniffi-bindgen-cs" --tag "v0.12.1+v0.32.2"]
             registry: nuget, maturity: stable
         }
         {
@@ -76,7 +76,7 @@ def _raw-specs []: nothing -> list<record> {
         {
             language: dart, kind: external, uniffi: "0.31.2", tool: "uniffi_bindgen_dart"
             # The v0.2.1 tag ships a placeholder `uniffi_bindgen_dart`; the real CLI landed on main, so pin a main commit.
-            install: [uniffi-dart --git "https://github.com/acterglobal/uniffi-dart" --rev "304bae0604c4735d130b989a3708b5f01a343430" --features binary --bin uniffi_bindgen_dart]
+            install: [uniffi-dart --git "https://github.com/acterglobal/uniffi-dart" --rev "dde1fa08016286c3060fa8315a75b50934c3267c" --features binary --bin uniffi_bindgen_dart]
             registry: oci, maturity: experimental
         }
         {
@@ -93,12 +93,12 @@ def _raw-specs []: nothing -> list<record> {
         # release assets (bindings-<language>.zip), not through a package registry.
         {
             language: c, kind: external, uniffi: workspace, tool: "uniffi-bindgen-c"
-            install: [uniffi-bindgen-c --version "0.1.1"]
+            install: [uniffi-bindgen-c --version "0.2.0"]
             registry: oci, maturity: experimental
         }
         {
             language: cpp, kind: external, uniffi: workspace, tool: "uniffi-bindgen-cpp"
-            install: [uniffi-bindgen-cpp --version "0.3.1"]
+            install: [uniffi-bindgen-cpp --version "0.4.0"]
             registry: oci, maturity: experimental
         }
         {
@@ -110,7 +110,7 @@ def _raw-specs []: nothing -> list<record> {
             language: lua, kind: external, uniffi: workspace, tool: "uniffi-bindgen-lua"
             # 0.1.2+: 0.1.1 deadlocked when Lua waited in one module (a client's connect) while
             # Rust called back into another (the broker's auth provider).
-            install: [uniffi-bindgen-lua --version "0.1.2"]
+            install: [uniffi-bindgen-lua --version "0.2.0"]
             registry: oci, maturity: experimental
         }
     ]
