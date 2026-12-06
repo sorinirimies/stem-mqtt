@@ -352,8 +352,20 @@ jobs:
         if: matrix.language == 'haskell'
       - uses: haskell-actions/setup@v2
         if: steps.setup_try_6.outcome == 'failure'
-      - uses: swift-actions/setup-swift@v2
+      # setup-swift rejects the runner's Ubuntu 26.04; install the 24.04 toolchain directly.
+      - name: Install Swift 6.1.0
         if: matrix.language == 'swift'
+        run: |
+          V=6.1.0
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq binutils libcurl4-openssl-dev libxml2-dev libedit2 libsqlite3-0 libncurses-dev libgcc-s1 libstdc++-13-dev tzdata zlib1g-dev pkg-config git curl || true
+          for attempt in 1 2 3 4 5; do
+            curl -fsSL --retry 3 --retry-all-errors -o /tmp/swift.tgz https://download.swift.org/swift-$V-release/ubuntu2404/swift-$V-RELEASE/swift-$V-RELEASE-ubuntu24.04.tar.gz && break
+            echo "swift download failed (attempt $attempt); retrying in 15s"; sleep 15
+          done
+          mkdir -p "$HOME/swift" && tar -xzf /tmp/swift.tgz -C "$HOME/swift" --strip-components=2
+          echo "$HOME/swift/bin" >> "$GITHUB_PATH"
+          "$HOME/swift/bin/swift" --version
 
       # C and C++ use the runner's compilers; Zig and Lua need theirs.
       - uses: mlugg/setup-zig@v2
