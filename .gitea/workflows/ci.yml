@@ -352,11 +352,15 @@ jobs:
         if: matrix.language == 'haskell'
       - uses: haskell-actions/setup@v2
         if: steps.setup_try_6.outcome == 'failure'
+      # runner image has no libicu; dotnet aborts (SIGABRT) without this
+      - name: dotnet invariant globalization
+        if: matrix.language == 'csharp'
+        run: echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
       # setup-swift rejects the runner's Ubuntu 26.04; install the 24.04 toolchain directly.
-      - name: Install Swift 6.1.0
+      - name: Install Swift 6.1
         if: matrix.language == 'swift'
         run: |
-          V=6.1.0
+          V=6.1
           sudo apt-get update -qq || true
           sudo apt-get install -y -qq binutils libcurl4-openssl-dev libxml2-dev libedit2 libsqlite3-0 libncurses-dev libgcc-s1 libstdc++-13-dev tzdata zlib1g-dev pkg-config git curl || true
           for attempt in 1 2 3 4 5; do
