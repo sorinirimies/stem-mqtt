@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.1] - 2026-12-06
+### 🐛 Bug Fixes
+- allow deprecated rustls ring::default_provider (signature schemes only)
+### 🔄 CI
+- mirror the default branch and tags to Codeberg
+- skip the Git LFS pre-push check when mirroring to Codeberg
+- dotnet invariant globalization in package job (no libicu on runner)
+- install Swift 24.04 toolchain directly on Gitea (26.04 unsupported by setup-swift); cargo update
+**Full Changelog**: https://github.com/sorinirimies/stem-mqtt/compare/v0.10.0...v0.10.1
 ## [0.10.0] - 2026-12-02
 ### ✨ Features
 - tls_only, a broker with no plain listener **[BREAKING]**
