@@ -93,12 +93,12 @@ def _raw-specs []: nothing -> list<record> {
         # release assets (bindings-<language>.zip), not through a package registry.
         {
             language: c, kind: external, uniffi: workspace, tool: "uniffi-bindgen-c"
-            install: [uniffi-bindgen-c --version "0.2.0"]
+            install: [uniffi-bindgen-c --version "0.1.1"]
             registry: oci, maturity: experimental
         }
         {
             language: cpp, kind: external, uniffi: workspace, tool: "uniffi-bindgen-cpp"
-            install: [uniffi-bindgen-cpp --version "0.4.0"]
+            install: [uniffi-bindgen-cpp --version "0.3.1"]
             registry: oci, maturity: experimental
         }
         {
@@ -110,7 +110,7 @@ def _raw-specs []: nothing -> list<record> {
             language: lua, kind: external, uniffi: workspace, tool: "uniffi-bindgen-lua"
             # 0.1.2+: 0.1.1 deadlocked when Lua waited in one module (a client's connect) while
             # Rust called back into another (the broker's auth provider).
-            install: [uniffi-bindgen-lua --version "0.2.0"]
+            install: [uniffi-bindgen-lua --version "0.1.2"]
             registry: oci, maturity: experimental
         }
     ]
