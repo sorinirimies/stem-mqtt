@@ -543,6 +543,10 @@ jobs:
         if: steps.setup_try_8.outcome == 'failure'
         with:
           dotnet-version: "8.0.x"
+      # runner image has no libicu; dotnet aborts (SIGABRT) without this
+      - name: dotnet invariant globalization
+        if: matrix.language == 'csharp'
+        run: echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
       # (retried once: the runner's network to the toolchain CDNs is flaky)
       - uses: actions/setup-java@v4
         id: setup_try_9
