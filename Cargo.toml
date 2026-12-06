@@ -38,7 +38,7 @@ x509-parser    = { version = "0.18", default-features = false }
 rcgen          = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 # UniFFI language bindings
-uniffi     = { version = "0.32", features = ["tokio"] }
+uniffi     = { version = "0.33", features = ["tokio"] }
 
 # Erlang/Elixir NIF (crates/mqtt-beam)
 rustler    = "0.39"

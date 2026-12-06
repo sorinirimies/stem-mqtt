@@ -69,7 +69,7 @@ def _raw-specs []: nothing -> list<record> {
             registry: nuget, maturity: stable
         }
         {
-            language: java, kind: external, uniffi: workspace, tool: "uniffi-bindgen-java"
+            language: java, kind: external, uniffi: "0.32.2", tool: "uniffi-bindgen-java"
             install: [uniffi-bindgen-java --version "0.5.2"]
             registry: maven, maturity: stable
         }
@@ -93,24 +93,24 @@ def _raw-specs []: nothing -> list<record> {
         # release assets (bindings-<language>.zip), not through a package registry.
         {
             language: c, kind: external, uniffi: workspace, tool: "uniffi-bindgen-c"
-            install: [uniffi-bindgen-c --version "0.1.1"]
+            install: [uniffi-bindgen-c --version "0.2.0"]
             registry: oci, maturity: experimental
         }
         {
             language: cpp, kind: external, uniffi: workspace, tool: "uniffi-bindgen-cpp"
-            install: [uniffi-bindgen-cpp --version "0.3.1"]
+            install: [uniffi-bindgen-cpp --version "0.4.0"]
             registry: oci, maturity: experimental
         }
         {
             language: zig, kind: external, uniffi: workspace, tool: "uniffi-bindgen-zig"
-            install: [uniffi-bindgen-zig --version "0.1.1"]
+            install: [uniffi-bindgen-zig --version "0.2.0"]
             registry: oci, maturity: experimental
         }
         {
             language: lua, kind: external, uniffi: workspace, tool: "uniffi-bindgen-lua"
             # 0.1.2+: 0.1.1 deadlocked when Lua waited in one module (a client's connect) while
             # Rust called back into another (the broker's auth provider).
-            install: [uniffi-bindgen-lua --version "0.1.2"]
+            install: [uniffi-bindgen-lua --version "0.2.0"]
             registry: oci, maturity: experimental
         }
     ]
