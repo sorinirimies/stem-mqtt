@@ -110,10 +110,14 @@ struct AcceptAnyServerCert {
 
 impl AcceptAnyServerCert {
     fn new() -> Self {
+        // Only the signature-verification algorithms are used (no key exchange),
+        // so rustls' "no post-quantum" deprecation does not apply here.
+        #[allow(deprecated)]
+        let schemes = rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes();
         AcceptAnyServerCert {
-            supported_schemes: rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes(),
+            supported_schemes: schemes,
         }
     }
 }
