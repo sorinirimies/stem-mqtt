@@ -369,6 +369,18 @@ jobs:
           done
           mkdir -p "$HOME/swift" && tar -xzf /tmp/swift.tgz -C "$HOME/swift" --strip-components=2
           echo "$HOME/swift/bin" >> "$GITHUB_PATH"
+          # Ubuntu 26.04 ships libxml2.so.16 only; the 24.04 toolchain links libxml2.so.2.
+          if ! ldconfig -p | grep -q 'libxml2\.so\.2 '; then
+            mkdir -p "$HOME/swift-libs" /tmp/libxml2
+            for attempt in 1 2 3; do
+              curl -fsSL --retry 3 --retry-all-errors -o /tmp/libxml2.deb https://archive.ubuntu.com/ubuntu/pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3_amd64.deb && break
+              sleep 10
+            done
+            dpkg-deb -x /tmp/libxml2.deb /tmp/libxml2
+            cp -a /tmp/libxml2/usr/lib/x86_64-linux-gnu/libxml2.so.2* "$HOME/swift-libs/"
+            echo "LD_LIBRARY_PATH=$HOME/swift-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+            export LD_LIBRARY_PATH="$HOME/swift-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fi
           "$HOME/swift/bin/swift" --version
 
       # C and C++ use the runner's compilers; Zig and Lua need theirs.
