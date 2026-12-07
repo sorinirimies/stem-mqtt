@@ -369,18 +369,23 @@ jobs:
           done
           mkdir -p "$HOME/swift" && tar -xzf /tmp/swift.tgz -C "$HOME/swift" --strip-components=2
           echo "$HOME/swift/bin" >> "$GITHUB_PATH"
-          # Ubuntu 26.04 ships libxml2.so.16 only; the 24.04 toolchain links libxml2.so.2.
-          if ! ldconfig -p | grep -q 'libxml2\.so\.2 '; then
-            mkdir -p "$HOME/swift-libs" /tmp/libxml2
+          # Ubuntu 26.04 lacks the 24.04 sonames the toolchain links (libxml2.so.2, libicu*.so.74);
+          # unpack the matching 24.04 packages next to the toolchain.
+          mkdir -p "$HOME/swift-libs"
+          fetch_lib() { # soname-glob pool-url
+            ldconfig -p | grep -q "$1 " && return 0
             for attempt in 1 2 3; do
-              curl -fsSL --retry 3 --retry-all-errors -o /tmp/libxml2.deb https://archive.ubuntu.com/ubuntu/pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3_amd64.deb && break
+              curl -fsSL --retry 3 --retry-all-errors -o /tmp/lib.deb "$2" && break
               sleep 10
             done
-            dpkg-deb -x /tmp/libxml2.deb /tmp/libxml2
-            cp -a /tmp/libxml2/usr/lib/x86_64-linux-gnu/libxml2.so.2* "$HOME/swift-libs/"
-            echo "LD_LIBRARY_PATH=$HOME/swift-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-            export LD_LIBRARY_PATH="$HOME/swift-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          fi
+            rm -rf /tmp/libx && mkdir -p /tmp/libx && dpkg-deb -x /tmp/lib.deb /tmp/libx
+            cp -a /tmp/libx/usr/lib/x86_64-linux-gnu/$1* "$HOME/swift-libs/" 2>/dev/null || true
+            cp -a /tmp/libx/usr/lib/x86_64-linux-gnu/libicu*.so.74* "$HOME/swift-libs/" 2>/dev/null || true
+          }
+          fetch_lib libxml2.so.2 https://archive.ubuntu.com/ubuntu/pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3ubuntu3_amd64.deb
+          fetch_lib libicuuc.so.74 https://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu74_74.2-1ubuntu3_amd64.deb
+          echo "LD_LIBRARY_PATH=$HOME/swift-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          export LD_LIBRARY_PATH="$HOME/swift-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           "$HOME/swift/bin/swift" --version
 
       # C and C++ use the runner's compilers; Zig and Lua need theirs.
