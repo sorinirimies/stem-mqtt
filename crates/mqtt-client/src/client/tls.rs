@@ -46,9 +46,17 @@ pub(super) async fn connect_transport(options: &ConnectOptions) -> MqttResult<Bo
     Ok(Box::new(tls_stream))
 }
 
+/// A client config builder on the `ring` provider (the one this crate enables), with the safe default protocol versions.
+#[allow(deprecated)] // rustls marks the ring provider deprecated (no post-quantum kex); this crate stays on ring
+fn client_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default protocol versions")
+}
+
 fn build_client_config(tls: &TlsOptions) -> MqttResult<rustls::ClientConfig> {
     let verifier_stage = if tls.insecure_skip_certificate_verification {
-        rustls::ClientConfig::builder()
+        client_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert::new()))
     } else {
@@ -61,7 +69,7 @@ fn build_client_config(tls: &TlsOptions) -> MqttResult<rustls::ClientConfig> {
                     .map_err(|e| MqttError::Protocol(format!("invalid CA certificate: {e}")))?;
             }
         }
-        rustls::ClientConfig::builder().with_root_certificates(roots)
+        client_builder().with_root_certificates(roots)
     };
 
     let config = match (&tls.client_cert_pem, &tls.client_key_pem) {
