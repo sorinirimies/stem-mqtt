@@ -33,7 +33,7 @@ defmodule StemMqtt.MixProject do
 
   defp package do
     [
-      licenses: ["MIT"],
+      licenses: ["MIT", "Apache-2.0"],
       links: %{"GitHub" => @source_url},
       files: ~w(lib src mix.exs README.md checksum-Elixir.StemMqtt.Native.exs)
     ]

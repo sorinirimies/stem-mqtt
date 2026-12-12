@@ -32,4 +32,4 @@ end
 Precompiled for Linux x86_64/aarch64 (glibc), macOS x86_64/arm64 and Windows x86_64; OTP 25+.
 
 Guide: [docs/languages/elixir.md](https://github.com/sorinirimies/stem-mqtt/blob/main/docs/languages/elixir.md).
-License: MIT.
+License: MIT OR Apache-2.0.

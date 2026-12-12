@@ -13,7 +13,7 @@ resolver = "3"
 version      = "0.10.2"
 edition      = "2024"
 authors      = ["Sorin Irimies <sorinirimies@gmail.com>"]
-license      = "MIT"
+license      = "MIT OR Apache-2.0"
 repository   = "https://github.com/sorinirimies/stem-mqtt"
 rust-version = "1.90"
 

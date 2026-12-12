@@ -90,6 +90,9 @@ publishing {
                     license {
                         name.set("MIT")
                     }
+                    license {
+                        name.set("Apache-2.0")
+                    }
                 }
             }
         }
