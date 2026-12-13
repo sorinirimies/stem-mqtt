@@ -21,7 +21,12 @@ pub(crate) fn build_acceptor(tls: &BrokerTlsConfig) -> Result<tokio_rustls::TlsA
     let key =
         parse_private_key(&tls.key_pem).map_err(|e| format!("invalid server private key: {e}"))?;
 
-    let builder = rustls::ServerConfig::builder();
+    // rustls marks the ring provider deprecated (no post-quantum kex); this crate stays on ring.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("unsupported TLS protocol versions: {e}"))?;
     let config = match &tls.client_ca_pem {
         Some(ca_pem) => {
             let mut roots = rustls::RootCertStore::empty();
@@ -32,9 +37,12 @@ pub(crate) fn build_acceptor(tls: &BrokerTlsConfig) -> Result<tokio_rustls::TlsA
                     .add(cert)
                     .map_err(|e| format!("invalid client CA certificate: {e}"))?;
             }
-            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                .build()
-                .map_err(|e| format!("failed to build client certificate verifier: {e}"))?;
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider,
+            )
+            .build()
+            .map_err(|e| format!("failed to build client certificate verifier: {e}"))?;
             builder
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs, key)

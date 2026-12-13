@@ -68,7 +68,13 @@ pub fn client_config(
         }
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    // rustls marks the ring provider deprecated (no post-quantum kex); this crate stays on ring.
+    #[allow(deprecated)]
+    let builder =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| invalid(format!("TLS protocol versions: {e}")))?
+            .with_root_certificates(roots);
     let config = match identity {
         None => builder.with_no_client_auth(),
         Some(id) => {
