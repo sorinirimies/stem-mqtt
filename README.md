@@ -104,6 +104,9 @@ Full crate docs: [`crates/mqtt-proto`](crates/mqtt-proto/README.md),
 
 The `mqtt-broker` CLI, then the `pub_sub` example against it: a full publish/subscribe round trip.
 
+<details>
+<summary>More demos: protocol versions, wildcards, shared subscriptions, will and retain, auth, long-lived connections, TLS</summary>
+
 **MQTT 3.1.1 and 5.0 side by side**
 
 ![MQTT 3.1.1 and 5.0 side by side](examples/vhs/generated/mqtt-versions-demo.gif)
@@ -145,6 +148,8 @@ One connection held open across several keep-alive intervals with a heartbeat ev
 ![TLS](examples/vhs/generated/tls-demo.gif)
 
 The blocking client over TLS (`stem-mqtt-client-blocking`, feature `rustls`) against a broker with a TLS listener and a throwaway self-signed certificate: without the broker's CA the certificate is refused, with it a subscriber receives what a publisher sends.
+
+</details>
 
 Recorded with [VHS](https://github.com/charmbracelet/vhs): `just vhs-tape <name>` or `just vhs-all`
 (tapes in [`examples/vhs`](examples/vhs); each tape runs the example of the same name, except `tls-demo`, which runs the `tls_broker` and `mqtts` examples). A tape builds first, then records only the command that matters: short hidden shell functions (`demo`, `mqtts`) stand in for the long `cargo run` lines.
@@ -282,21 +287,21 @@ nu scripts/generate_bindings.nu go mqtt-broker    # go | csharp | java | dart | 
 just bindings-all                                 # or: just bindings-third-party
 ```
 
-| Language | Generator | Runtime-tested | Status |
-| --- | --- | :-: | --- |
-| Kotlin | UniFFI (built in) | Gradle packaging test in CI | stable |
-| Swift | UniFFI (built in) | ✅ client + broker + all callbacks | stable |
-| Python | UniFFI (built in) | ✅ client + broker + all callbacks | stable |
-| Go | [uniffi-bindgen-go](https://github.com/NordSecurity/uniffi-bindgen-go) | ✅ client + broker + all callbacks | stable |
-| C# | [uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) | ✅ client + broker + all callbacks | stable |
-| Java (JDK 22+) | [uniffi-bindgen-java](https://github.com/IronCoreLabs/uniffi-bindgen-java) | ✅ client + broker + all callbacks | stable |
-| Dart | [uniffi-dart](https://github.com/acterglobal/uniffi-dart) | ✅ client + broker through the pull-style API ¹ | stable |
-| Node.js | [uniffi-bindgen-node-js](https://github.com/criccomini/uniffi-bindgen-node-js) | ✅ client + broker + all callbacks | stable |
-| Haskell | [uniffi-bindgen-haskell](https://github.com/mercury/uniffi-bindgen-haskell) + [our patch](packaging/haskell) (PR [#3](https://github.com/mercury/uniffi-bindgen-haskell/pull/3)) ² | ✅ client + broker through the pull-style API ¹ | stable |
-| C | [uniffi-bindgen-c](https://github.com/sorinirimies/uniffi-bindgen-c) | ✅ client + broker + all callbacks | stable |
-| C++ | [uniffi-bindgen-cpp](https://github.com/sorinirimies/uniffi-bindgen-cpp) | ✅ client + broker + all callbacks | stable |
-| Zig | [uniffi-bindgen-zig](https://github.com/sorinirimies/uniffi-bindgen-zig) | ✅ client + broker + all callbacks | stable |
-| Lua | [uniffi-bindgen-lua](https://github.com/sorinirimies/uniffi-bindgen-lua) ³ | ✅ client + broker + all callbacks | stable |
+| Language | Generator | Runtime-tested |
+| --- | --- | :-: |
+| Kotlin | UniFFI (built in) | Gradle packaging test in CI |
+| Swift | UniFFI (built in) | ✅ client + broker + all callbacks |
+| Python | UniFFI (built in) | ✅ client + broker + all callbacks |
+| Go | [uniffi-bindgen-go](https://github.com/NordSecurity/uniffi-bindgen-go) | ✅ client + broker + all callbacks |
+| C# | [uniffi-bindgen-cs](https://github.com/NordSecurity/uniffi-bindgen-cs) | ✅ client + broker + all callbacks |
+| Java (JDK 22+) | [uniffi-bindgen-java](https://github.com/IronCoreLabs/uniffi-bindgen-java) | ✅ client + broker + all callbacks |
+| Dart | [uniffi-dart](https://github.com/acterglobal/uniffi-dart) | ✅ client + broker through the pull-style API ¹ |
+| Node.js | [uniffi-bindgen-node-js](https://github.com/criccomini/uniffi-bindgen-node-js) | ✅ client + broker + all callbacks |
+| Haskell | [uniffi-bindgen-haskell](https://github.com/mercury/uniffi-bindgen-haskell) + [our patch](packaging/haskell) (PR [#3](https://github.com/mercury/uniffi-bindgen-haskell/pull/3)) ² | ✅ client + broker through the pull-style API ¹ |
+| C | [uniffi-bindgen-c](https://github.com/sorinirimies/uniffi-bindgen-c) | ✅ client + broker + all callbacks |
+| C++ | [uniffi-bindgen-cpp](https://github.com/sorinirimies/uniffi-bindgen-cpp) | ✅ client + broker + all callbacks |
+| Zig | [uniffi-bindgen-zig](https://github.com/sorinirimies/uniffi-bindgen-zig) | ✅ client + broker + all callbacks |
+| Lua | [uniffi-bindgen-lua](https://github.com/sorinirimies/uniffi-bindgen-lua) ³ | ✅ client + broker + all callbacks |
 
 ¹ Dart and Haskell can't implement foreign callbacks; they use the [pull-style API](docs/languages/README.md#receiving-messages-and-events).
 ² Haskell uses our patched generator, proposed upstream. ³ Lua needs uniffi-bindgen-lua 0.1.2 or later.
