@@ -35,6 +35,20 @@ Also published for other languages:
 [![Maven Kotlin](https://img.shields.io/maven-central/v/io.github.sorinirimies.stemmqtt/stem-mqtt-kotlin.svg?label=Maven%20Kotlin)](https://central.sonatype.com/artifact/io.github.sorinirimies.stemmqtt/stem-mqtt-kotlin)
 [![Maven Java](https://img.shields.io/maven-central/v/io.github.sorinirimies.stemmqtt/stem-mqtt-java.svg?label=Maven%20Java)](https://central.sonatype.com/artifact/io.github.sorinirimies.stemmqtt/stem-mqtt-java)
 
+Downloads per registry (live; npm, NuGet, Hex, RubyGems and crates.io are all-time totals, PyPI and pub.dev are
+monthly because those registries only report that; Maven Central publishes no counts):
+
+[![crates.io downloads](https://img.shields.io/crates/d/stem-mqtt-client.svg?label=crates.io%20client)](https://crates.io/crates/stem-mqtt-client)
+[![crates.io broker downloads](https://img.shields.io/crates/d/stem-mqtt-broker.svg?label=crates.io%20broker)](https://crates.io/crates/stem-mqtt-broker)
+[![PyPI client downloads](https://img.shields.io/pypi/dm/stem-mqtt-client.svg?label=PyPI%20client)](https://pypi.org/project/stem-mqtt-client/)
+[![PyPI broker downloads](https://img.shields.io/pypi/dm/stem-mqtt-broker.svg?label=PyPI%20broker)](https://pypi.org/project/stem-mqtt-broker/)
+[![npm downloads](https://img.shields.io/npm/dt/stem-mqtt.svg?label=npm)](https://www.npmjs.com/package/stem-mqtt)
+[![NuGet downloads](https://img.shields.io/nuget/dt/StemMqtt.svg?label=NuGet)](https://www.nuget.org/packages/StemMqtt)
+[![Hex downloads](https://img.shields.io/hexpm/dt/stem_mqtt.svg?label=Hex)](https://hex.pm/packages/stem_mqtt)
+[![RubyGems client downloads](https://img.shields.io/gem/dt/stem-mqtt-client.svg?label=RubyGems%20client)](https://rubygems.org/gems/stem-mqtt-client)
+[![RubyGems broker downloads](https://img.shields.io/gem/dt/stem-mqtt-broker.svg?label=RubyGems%20broker)](https://rubygems.org/gems/stem-mqtt-broker)
+[![pub.dev downloads](https://img.shields.io/pub/dm/stem_mqtt.svg?label=pub.dev)](https://pub.dev/packages/stem_mqtt)
+
 - [Quick start](#quick-start-rust) · [Installation](#installation) · [Features](#features) ·
   [Running the broker](#running-the-broker) · [Other languages](#generating-foreign-language-bindings)
 
