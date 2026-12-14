@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.3] - 2026-12-14
+### 🐛 Bug Fixes
+- explicit ring provider for the rustls client config (builder() is deprecated); update deps
+- use explicit ring provider, silence rustls deprecation
+### 📚 Documentation
+- add total crates.io downloads badge
+- drop Hackage badge row
+- drop per-crate download columns, show language registry badges
+- restore language registry table without Hackage
+- narrow the installation table
+- mark all language bindings stable
+- drop redundant status column, fold extra demos
+- remove downloads column from registry table
+- show language registries as badges, not a table
+### 🔄 CI
+- fix swift 6.1 url, dotnet invariant globalization in binding tests
+- provide libxml2.so.2 for the Swift toolchain on Ubuntu 26.04
+- also provide libicu74 for the Swift toolchain
+- cancel superseded runs (concurrency group)
+### 🔧 Chores
+- dual license under MIT OR Apache-2.0
+**Full Changelog**: https://github.com/sorinirimies/stem-mqtt/compare/v0.10.2...v0.10.3
 ## [0.10.2] - 2026-12-06
 ### 🔄 CI
 - native-libs builds uniffi 0.32.2 for Java
