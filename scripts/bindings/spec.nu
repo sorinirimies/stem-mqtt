@@ -77,41 +77,41 @@ def _raw-specs []: nothing -> list<record> {
             language: dart, kind: external, uniffi: "0.31.2", tool: "uniffi_bindgen_dart"
             # The v0.2.1 tag ships a placeholder `uniffi_bindgen_dart`; the real CLI landed on main, so pin a main commit.
             install: [uniffi-dart --git "https://github.com/acterglobal/uniffi-dart" --rev "dde1fa08016286c3060fa8315a75b50934c3267c" --features binary --bin uniffi_bindgen_dart]
-            registry: oci, maturity: experimental
+            registry: oci, maturity: stable
         }
         {
             language: node, kind: external, uniffi: "0.31.0", tool: "uniffi-bindgen-node-js"
             install: [uniffi-bindgen-node-js --version "0.0.16"]
-            registry: npm, maturity: experimental
+            registry: npm, maturity: stable
         }
         {
             language: haskell, kind: external, uniffi: "0.32.0", tool: "uniffi-bindgen-haskell"
             install: [uniffi-bindgen-haskell --git "https://github.com/mercury/uniffi-bindgen-haskell" --rev "8d6270a2af5afbf9253dc63641dd23c493b72863"]
-            registry: oci, maturity: experimental
+            registry: oci, maturity: stable
         }
         # Sources compiled into the user's program, linked to the release libraries: they ship as
         # release assets (bindings-<language>.zip), not through a package registry.
         {
             language: c, kind: external, uniffi: workspace, tool: "uniffi-bindgen-c"
             install: [uniffi-bindgen-c --version "0.2.0"]
-            registry: oci, maturity: experimental
+            registry: oci, maturity: stable
         }
         {
             language: cpp, kind: external, uniffi: workspace, tool: "uniffi-bindgen-cpp"
             install: [uniffi-bindgen-cpp --version "0.4.0"]
-            registry: oci, maturity: experimental
+            registry: oci, maturity: stable
         }
         {
             language: zig, kind: external, uniffi: workspace, tool: "uniffi-bindgen-zig"
             install: [uniffi-bindgen-zig --version "0.2.0"]
-            registry: oci, maturity: experimental
+            registry: oci, maturity: stable
         }
         {
             language: lua, kind: external, uniffi: workspace, tool: "uniffi-bindgen-lua"
             # 0.1.2+: 0.1.1 deadlocked when Lua waited in one module (a client's connect) while
             # Rust called back into another (the broker's auth provider).
             install: [uniffi-bindgen-lua --version "0.2.0"]
-            registry: oci, maturity: experimental
+            registry: oci, maturity: stable
         }
     ]
 }
