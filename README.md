@@ -155,26 +155,26 @@ Every published package is prefixed `stem-mqtt-` (`mqtt-client` / `mqtt-broker` 
 projects on crates.io and PyPI; `stem-mqtt-proto` is a Rust-only crate, with no foreign-language package); import names in code are unchanged. A package is available once a
 release has published it to that registry.
 
-| Language | Install | Import | Guide |
-| --- | --- | --- | --- |
-| **Rust** | `cargo add stem-mqtt-client stem-mqtt-broker` | `use mqtt_client::…; use mqtt_broker::…;` | [rust.md](docs/languages/rust.md) |
-| Python | `pip install stem-mqtt-client stem-mqtt-broker` | `import mqtt_client, mqtt_broker` | [python.md](docs/languages/python.md) |
-| Node.js | `npm i stem-mqtt` | `stem-mqtt/client` · `stem-mqtt/broker` | [node.md](docs/languages/node.md) |
-| Kotlin (JVM/Android) | `io.github.sorinirimies.stemmqtt:stem-mqtt-kotlin` (Maven Central) | `import uniffi.mqtt_client.*` | [kotlin.md](docs/languages/kotlin.md) |
-| Java (JDK 22+) | `io.github.sorinirimies.stemmqtt:stem-mqtt-java` (Maven Central) | `import uniffi.mqtt_client.*;` | [java.md](docs/languages/java.md) |
-| C# | `dotnet add package StemMqtt` | `using uniffi.mqtt_client;` | [csharp.md](docs/languages/csharp.md) |
-| Go | `go get github.com/sorinirimies/stem-mqtt/go` | `…/stem-mqtt/go/mqtt_client` | [go.md](docs/languages/go.md) |
-| Dart | `dart pub add stem_mqtt` | `package:stem_mqtt/mqtt_client.dart` | [dart.md](docs/languages/dart.md) |
-| Haskell | `cabal install stem-mqtt` | `import UniFFI.MqttClient` | [haskell.md](docs/languages/haskell.md) |
-| Elixir / Erlang | `{:stem_mqtt, "~> 0.5"}` (Hex) | `StemMqtt.Client` · `stem_mqtt` | [elixir.md](docs/languages/elixir.md) |
-| Ruby | `gem install stem-mqtt-client stem-mqtt-broker` | `require "stem_mqtt_client"` | [ruby.md](docs/languages/ruby.md) |
-| Swift | `StemMqttSwift-<version>.zip` from the GitHub Release | `import MqttClient` | [swift.md](docs/languages/swift.md) |
-| C | sources zip from the GitHub Release | see guide | [c.md](docs/languages/c.md) |
-| C++ | sources zip from the GitHub Release | see guide | [cpp.md](docs/languages/cpp.md) |
-| Zig | sources zip from the GitHub Release | see guide | [zig.md](docs/languages/zig.md) |
-| Lua | sources zip from the GitHub Release | see guide | [lua.md](docs/languages/lua.md) |
+| Language | Install | Guide |
+| --- | --- | --- |
+| **Rust** | `cargo add stem-mqtt-client stem-mqtt-broker` | [rust.md](docs/languages/rust.md) |
+| Python | `pip install stem-mqtt-client stem-mqtt-broker` | [python.md](docs/languages/python.md) |
+| Node.js | `npm i stem-mqtt` | [node.md](docs/languages/node.md) |
+| Kotlin (JVM/Android) | `stem-mqtt-kotlin` on Maven Central | [kotlin.md](docs/languages/kotlin.md) |
+| Java (JDK 22+) | `stem-mqtt-java` on Maven Central | [java.md](docs/languages/java.md) |
+| C# | `dotnet add package StemMqtt` | [csharp.md](docs/languages/csharp.md) |
+| Go | `go get github.com/sorinirimies/stem-mqtt/go` | [go.md](docs/languages/go.md) |
+| Dart | `dart pub add stem_mqtt` | [dart.md](docs/languages/dart.md) |
+| Haskell | `cabal install stem-mqtt` | [haskell.md](docs/languages/haskell.md) |
+| Elixir / Erlang | `{:stem_mqtt, "~> 0.5"}` (Hex) | [elixir.md](docs/languages/elixir.md) |
+| Ruby | `gem install stem-mqtt-client stem-mqtt-broker` | [ruby.md](docs/languages/ruby.md) |
+| Swift | `StemMqttSwift-<version>.zip` from the GitHub Release | [swift.md](docs/languages/swift.md) |
+| C | sources zip from the GitHub Release | [c.md](docs/languages/c.md) |
+| C++ | sources zip from the GitHub Release | [cpp.md](docs/languages/cpp.md) |
+| Zig | sources zip from the GitHub Release | [zig.md](docs/languages/zig.md) |
+| Lua | sources zip from the GitHub Release | [lua.md](docs/languages/lua.md) |
 
-Every language gets a client and a broker. Each guide covers requirements, a complete example, the API, authentication, TLS, building from source and troubleshooting: [`docs/languages/`](docs/languages/README.md).
+Every language gets a client and a broker. Imports, full coordinates and a complete example are in each guide. Each guide covers requirements, a complete example, the API, authentication, TLS, building from source and troubleshooting: [`docs/languages/`](docs/languages/README.md).
 
 Callbacks are available everywhere except Dart and Haskell, which use the
 [pull-style API](docs/languages/README.md#receiving-messages-and-events).
