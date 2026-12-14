@@ -13,6 +13,7 @@ broker in CI.
 [![Fuzz](https://github.com/sorinirimies/stem-mqtt/actions/workflows/fuzz.yml/badge.svg)](https://github.com/sorinirimies/stem-mqtt/actions/workflows/fuzz.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![MSRV](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](Cargo.toml)
+[![downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsorinirimies%2Fstem-mqtt%2Fbadges%2Fdownloads.json)](https://crates.io/users/sorinirimies)
 
 | Crate | Version | Downloads | Docs |
 | --- | --- | --- | --- |
