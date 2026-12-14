@@ -15,39 +15,24 @@ broker in CI.
 [![MSRV](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](Cargo.toml)
 [![downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fsorinirimies%2Fstem-mqtt%2Fbadges%2Fdownloads.json)](https://crates.io/users/sorinirimies)
 
-| Crate | Version | Docs |
-| --- | --- | --- |
-| `stem-mqtt-proto` | [![crates.io](https://img.shields.io/crates/v/stem-mqtt-proto.svg)](https://crates.io/crates/stem-mqtt-proto) | [![docs.rs](https://img.shields.io/docsrs/stem-mqtt-proto)](https://docs.rs/stem-mqtt-proto) |
-| `stem-mqtt-client-blocking` | [![crates.io](https://img.shields.io/crates/v/stem-mqtt-client-blocking.svg)](https://crates.io/crates/stem-mqtt-client-blocking) | [![docs.rs](https://img.shields.io/docsrs/stem-mqtt-client-blocking)](https://docs.rs/stem-mqtt-client-blocking) |
-| `stem-mqtt-client` | [![crates.io](https://img.shields.io/crates/v/stem-mqtt-client.svg)](https://crates.io/crates/stem-mqtt-client) | [![docs.rs](https://img.shields.io/docsrs/stem-mqtt-client)](https://docs.rs/stem-mqtt-client) |
-| `stem-mqtt-broker` | [![crates.io](https://img.shields.io/crates/v/stem-mqtt-broker.svg)](https://crates.io/crates/stem-mqtt-broker) | [![docs.rs](https://img.shields.io/docsrs/stem-mqtt-broker)](https://docs.rs/stem-mqtt-broker) |
+| Package | Version | Downloads | Docs |
+| --- | --- | --- | --- |
+| `stem-mqtt-proto` | [![v](https://img.shields.io/crates/v/stem-mqtt-proto.svg)](https://crates.io/crates/stem-mqtt-proto) | [![d](https://img.shields.io/crates/d/stem-mqtt-proto.svg)](https://crates.io/crates/stem-mqtt-proto) | [![docs.rs](https://img.shields.io/docsrs/stem-mqtt-proto)](https://docs.rs/stem-mqtt-proto) |
+| `stem-mqtt-client-blocking` | [![v](https://img.shields.io/crates/v/stem-mqtt-client-blocking.svg)](https://crates.io/crates/stem-mqtt-client-blocking) | [![d](https://img.shields.io/crates/d/stem-mqtt-client-blocking.svg)](https://crates.io/crates/stem-mqtt-client-blocking) | [![docs.rs](https://img.shields.io/docsrs/stem-mqtt-client-blocking)](https://docs.rs/stem-mqtt-client-blocking) |
+| `stem-mqtt-client` | [![v](https://img.shields.io/crates/v/stem-mqtt-client.svg)](https://crates.io/crates/stem-mqtt-client) | [![d](https://img.shields.io/crates/d/stem-mqtt-client.svg)](https://crates.io/crates/stem-mqtt-client) | [![docs.rs](https://img.shields.io/docsrs/stem-mqtt-client)](https://docs.rs/stem-mqtt-client) |
+| `stem-mqtt-broker` | [![v](https://img.shields.io/crates/v/stem-mqtt-broker.svg)](https://crates.io/crates/stem-mqtt-broker) | [![d](https://img.shields.io/crates/d/stem-mqtt-broker.svg)](https://crates.io/crates/stem-mqtt-broker) | [![docs.rs](https://img.shields.io/docsrs/stem-mqtt-broker)](https://docs.rs/stem-mqtt-broker) |
+| `stem-mqtt-client (PyPI)` | [![v](https://img.shields.io/pypi/v/stem-mqtt-client.svg)](https://pypi.org/project/stem-mqtt-client/) | [![d](https://img.shields.io/pypi/dm/stem-mqtt-client.svg)](https://pypi.org/project/stem-mqtt-client/) | — |
+| `stem-mqtt-broker (PyPI)` | [![v](https://img.shields.io/pypi/v/stem-mqtt-broker.svg)](https://pypi.org/project/stem-mqtt-broker/) | [![d](https://img.shields.io/pypi/dm/stem-mqtt-broker.svg)](https://pypi.org/project/stem-mqtt-broker/) | — |
+| `stem-mqtt (npm)` | [![v](https://img.shields.io/npm/v/stem-mqtt.svg)](https://www.npmjs.com/package/stem-mqtt) | [![d](https://img.shields.io/npm/dt/stem-mqtt.svg)](https://www.npmjs.com/package/stem-mqtt) | — |
+| `StemMqtt (NuGet)` | [![v](https://img.shields.io/nuget/v/StemMqtt.svg)](https://www.nuget.org/packages/StemMqtt) | [![d](https://img.shields.io/nuget/dt/StemMqtt.svg)](https://www.nuget.org/packages/StemMqtt) | — |
+| `stem_mqtt (Hex)` | [![v](https://img.shields.io/hexpm/v/stem_mqtt.svg)](https://hex.pm/packages/stem_mqtt) | [![d](https://img.shields.io/hexpm/dt/stem_mqtt.svg)](https://hex.pm/packages/stem_mqtt) | [HexDocs](https://hexdocs.pm/stem_mqtt) |
+| `stem-mqtt-client (RubyGems)` | [![v](https://img.shields.io/gem/v/stem-mqtt-client.svg)](https://rubygems.org/gems/stem-mqtt-client) | [![d](https://img.shields.io/gem/dt/stem-mqtt-client.svg)](https://rubygems.org/gems/stem-mqtt-client) | — |
+| `stem-mqtt-broker (RubyGems)` | [![v](https://img.shields.io/gem/v/stem-mqtt-broker.svg)](https://rubygems.org/gems/stem-mqtt-broker) | [![d](https://img.shields.io/gem/dt/stem-mqtt-broker.svg)](https://rubygems.org/gems/stem-mqtt-broker) | — |
+| `stem_mqtt (pub.dev)` | [![v](https://img.shields.io/pub/v/stem_mqtt.svg)](https://pub.dev/packages/stem_mqtt) | [![d](https://img.shields.io/pub/dm/stem_mqtt.svg)](https://pub.dev/packages/stem_mqtt) | [API docs](https://pub.dev/documentation/stem_mqtt/latest/) |
+| `stem-mqtt-kotlin` (Maven) | [![v](https://img.shields.io/maven-central/v/io.github.sorinirimies.stemmqtt/stem-mqtt-kotlin.svg)](https://central.sonatype.com/artifact/io.github.sorinirimies.stemmqtt/stem-mqtt-kotlin) | — | — |
+| `stem-mqtt-java` (Maven) | [![v](https://img.shields.io/maven-central/v/io.github.sorinirimies.stemmqtt/stem-mqtt-java.svg)](https://central.sonatype.com/artifact/io.github.sorinirimies.stemmqtt/stem-mqtt-java) | — | — |
 
-Also published for other languages:
-
-[![PyPI client](https://img.shields.io/pypi/v/stem-mqtt-client.svg?label=PyPI%20client)](https://pypi.org/project/stem-mqtt-client/)
-[![PyPI broker](https://img.shields.io/pypi/v/stem-mqtt-broker.svg?label=PyPI%20broker)](https://pypi.org/project/stem-mqtt-broker/)
-[![npm](https://img.shields.io/npm/v/stem-mqtt.svg?label=npm)](https://www.npmjs.com/package/stem-mqtt)
-[![NuGet](https://img.shields.io/nuget/v/StemMqtt.svg?label=NuGet)](https://www.nuget.org/packages/StemMqtt)
-[![Hex](https://img.shields.io/hexpm/v/stem_mqtt.svg?label=Hex)](https://hex.pm/packages/stem_mqtt)
-[![RubyGems client](https://img.shields.io/gem/v/stem-mqtt-client.svg?label=RubyGems%20client)](https://rubygems.org/gems/stem-mqtt-client)
-[![RubyGems broker](https://img.shields.io/gem/v/stem-mqtt-broker.svg?label=RubyGems%20broker)](https://rubygems.org/gems/stem-mqtt-broker)
-[![pub.dev](https://img.shields.io/pub/v/stem_mqtt.svg?label=pub.dev)](https://pub.dev/packages/stem_mqtt)
-[![Maven Kotlin](https://img.shields.io/maven-central/v/io.github.sorinirimies.stemmqtt/stem-mqtt-kotlin.svg?label=Maven%20Kotlin)](https://central.sonatype.com/artifact/io.github.sorinirimies.stemmqtt/stem-mqtt-kotlin)
-[![Maven Java](https://img.shields.io/maven-central/v/io.github.sorinirimies.stemmqtt/stem-mqtt-java.svg?label=Maven%20Java)](https://central.sonatype.com/artifact/io.github.sorinirimies.stemmqtt/stem-mqtt-java)
-
-Downloads per registry (live; npm, NuGet, Hex, RubyGems and crates.io are all-time totals, PyPI and pub.dev are
-monthly because those registries only report that; Maven Central publishes no counts):
-
-[![crates.io downloads](https://img.shields.io/crates/d/stem-mqtt-client.svg?label=crates.io%20client)](https://crates.io/crates/stem-mqtt-client)
-[![crates.io broker downloads](https://img.shields.io/crates/d/stem-mqtt-broker.svg?label=crates.io%20broker)](https://crates.io/crates/stem-mqtt-broker)
-[![PyPI client downloads](https://img.shields.io/pypi/dm/stem-mqtt-client.svg?label=PyPI%20client)](https://pypi.org/project/stem-mqtt-client/)
-[![PyPI broker downloads](https://img.shields.io/pypi/dm/stem-mqtt-broker.svg?label=PyPI%20broker)](https://pypi.org/project/stem-mqtt-broker/)
-[![npm downloads](https://img.shields.io/npm/dt/stem-mqtt.svg?label=npm)](https://www.npmjs.com/package/stem-mqtt)
-[![NuGet downloads](https://img.shields.io/nuget/dt/StemMqtt.svg?label=NuGet)](https://www.nuget.org/packages/StemMqtt)
-[![Hex downloads](https://img.shields.io/hexpm/dt/stem_mqtt.svg?label=Hex)](https://hex.pm/packages/stem_mqtt)
-[![RubyGems client downloads](https://img.shields.io/gem/dt/stem-mqtt-client.svg?label=RubyGems%20client)](https://rubygems.org/gems/stem-mqtt-client)
-[![RubyGems broker downloads](https://img.shields.io/gem/dt/stem-mqtt-broker.svg?label=RubyGems%20broker)](https://rubygems.org/gems/stem-mqtt-broker)
-[![pub.dev downloads](https://img.shields.io/pub/dm/stem_mqtt.svg?label=pub.dev)](https://pub.dev/packages/stem_mqtt)
+Downloads are all-time totals, except PyPI and pub.dev (monthly, all those registries report) and Maven Central (no counts published).
 
 - [Quick start](#quick-start-rust) · [Installation](#installation) · [Features](#features) ·
   [Running the broker](#running-the-broker) · [Other languages](#generating-foreign-language-bindings)
