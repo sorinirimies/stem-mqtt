@@ -1,0 +1,33 @@
+name: iDroid tests (experimental)
+
+# Runs the iOS test binaries on iDroid's ikernel on a free arm64 Linux runner.
+# Manual only: the first run downloads ~11 GB of Apple firmware.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: hustcer/setup-nu@v3
+      - run: nu scripts/ci/idroid_tests.nu build bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-tests
+          path: bundle
+
+  run:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hustcer/setup-nu@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-tests
+          path: bundle
+      - run: nu scripts/ci/idroid_tests.nu run bundle
