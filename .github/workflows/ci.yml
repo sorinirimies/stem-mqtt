@@ -151,13 +151,20 @@ jobs:
         timeout-minutes: 3
         run: |
           mkdir -p darling-trial
-          { timeout --kill-after=10 90 darling shell uname -a; echo "exit $?"; } 2>&1 | tee darling-trial/smoke.log || true
+          # Start the daemon with all fds on a file: darlingserver stays alive and
+          # would otherwise inherit (and hold open) a pipe, hanging the step.
+          timeout --kill-after=10 90 darling shell uname -a </dev/null >darling-trial/smoke.log 2>&1 || echo "exit $?" >>darling-trial/smoke.log
+          cat darling-trial/smoke.log
 
       - name: Run macOS tests under Darling
         timeout-minutes: 15
         run: |
           mapfile -t executables < darling-trial/executables.txt
           nu scripts/ci/darling_tests.nu run --allow-fail "${executables[@]}" 2>&1 | tee darling-trial/results.log
+
+      - name: Stop Darling
+        if: always()
+        run: darling shutdown </dev/null >/dev/null 2>&1 || true
 
       - name: Runner diagnostics
         if: always()
