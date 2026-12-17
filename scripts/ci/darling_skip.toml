@@ -37,3 +37,10 @@ why = "same: panic unwinding"
 [[skip]]
 test = "poisoned_mutex_is_still_usable"
 why = "same: panic unwinding"
+
+# Whole test binaries Darling cannot start. Matched against the executable file name
+# (without the cargo hash suffix).
+[[skip_binary]]
+name = "broker"
+crate = "stem-mqtt-client-blocking"
+why = "exits 1 before main (right after dyld registers images; no output, plain exit_group(1)); the other 16 binaries run fine"

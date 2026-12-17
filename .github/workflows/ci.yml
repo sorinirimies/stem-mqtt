@@ -164,28 +164,6 @@ jobs:
           timeout --kill-after=10 90 darling shell uname -a </dev/null >darling-trial/smoke.log 2>&1 || echo "exit $?" >>darling-trial/smoke.log
           cat darling-trial/smoke.log
 
-      - name: Probe client-blocking broker test
-        timeout-minutes: 10
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          mkdir -p darling-trial
-          exe=$(grep 'client-blocking.*/broker-' darling-trial/executables.txt | head -1)
-          {
-            ls -la "$exe" $(grep 'stem-mqtt-broker.*/integration-' darling-trial/executables.txt | head -1)
-            file "$exe"
-            echo "--- DYLD_PRINT_LIBRARIES"
-            timeout 60 env DYLD_PRINT_LIBRARIES=1 DYLD_PRINT_APIS=1 darling "$exe" --list </dev/null 2>&1 | tail -40; echo "exit ${PIPESTATUS[0]}"
-            echo "--- via shell"
-            timeout 60 darling shell "/Volumes/SystemRoot$exe" --list </dev/null 2>&1 | tail -20; echo "exit ${PIPESTATUS[0]}"
-            echo "--- dserver log"; tail -40 ~/.darling/private/var/log/dserver.log
-            echo "--- dmesg"; sudo dmesg | tail -15
-            echo "--- strace"; which strace || sudo apt-get install -y strace >/dev/null 2>&1
-            timeout 60 strace -f -o /tmp/st.txt darling "$exe" --list </dev/null >/dev/null 2>&1; grep -E 'exit_group|SIGSEGV|SIGABRT|SIGILL|ENOMEM|EACCES' /tmp/st.txt | tail -15
-          } > darling-trial/probe-broker.log 2>&1
-          cut -c1-200 darling-trial/probe-broker.log
-
       - name: Run macOS tests under Darling
         timeout-minutes: 25
         shell: bash  # -o pipefail: a failing run must fail the step despite `| tee`

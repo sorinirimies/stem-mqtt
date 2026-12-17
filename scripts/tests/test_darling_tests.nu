@@ -1,5 +1,5 @@
 use std/assert
-use ../ci/darling_tests.nu [test_executables summarize skip_args]
+use ../ci/darling_tests.nu [test_executables summarize skip_args binary_skipped]
 use runner.nu run-tests
 
 def artifact [exe: any, test: bool] {
@@ -62,6 +62,16 @@ def "test darling tests: skip_args of a missing file is empty" [] {
 def "test darling tests: the shipped skip file names every test with a reason" [] {
     let skips = (open ($env.FILE_PWD | path join ../ci/darling_skip.toml)).skip
     assert ($skips | all {|s| ($s.test | str length) > 0 and ($s.why | str length) > 0 })
+}
+
+def "test darling tests: binary_skipped matches crate and name, ignoring the hash" [] {
+    let f = (mktemp -t darling-skip-XXXX.toml)
+    "[[skip_binary]]\nname = \"broker\"\ncrate = \"stem-mqtt-client-blocking\"\nwhy = \"x\"\n" | save -f $f
+    let base = "/w/target/x86_64-apple-darwin/debug/build"
+    assert (binary_skipped $"($base)/stem-mqtt-client-blocking/b2ee8a125fc648f9/out/broker-b2ee8a125fc648f9" $f)
+    assert (not (binary_skipped $"($base)/stem-mqtt-broker/aaaaaaaaaaaaaaaa/out/broker-aaaaaaaaaaaaaaaa" $f))
+    assert (not (binary_skipped $"($base)/stem-mqtt-client-blocking/1003ad04a650ae24/out/tls-1003ad04a650ae24" $f))
+    rm $f
 }
 
 def main [] { run-tests }

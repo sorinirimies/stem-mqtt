@@ -75,10 +75,23 @@ export def skip_args [file: path]: nothing -> list<string> {
     (open $file).skip? | default [] | each {|s| ["--skip" $s.test] } | flatten
 }
 
+# True when `exe` is a whole binary listed under [[skip_binary]] (crate dir + name, hash stripped).
+export def binary_skipped [exe: string, file: path]: nothing -> bool {
+    if not ($file | path exists) { return false }
+    let skips = (open $file).skip_binary? | default []
+    let name = $exe | path basename | str replace -r '-[0-9a-f]{16}$' ''
+    let crate = $exe | path split | where {|p| $p =~ '^stem-mqtt' } | last | default ''
+    $skips | any {|s| $s.name == $name and ($s.crate? | default $crate) == $crate }
+}
+
 def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --test-threads: int = 1] {
     let skips = skip_args $skip_file
     mut results = []
     for e in $exe {
+        if (binary_skipped $e $skip_file) {
+            print $"⏭ ($e) skipped (scripts/ci/darling_skip.toml)"
+            continue
+        }
         let abs = $e | path expand
         print $"▶ ($e)"
         # timeout: a hung darling must not stall the job (124 = timed out)
