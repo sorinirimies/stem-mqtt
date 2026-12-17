@@ -165,7 +165,8 @@ jobs:
           cat darling-trial/smoke.log
 
       - name: Run macOS tests under Darling
-        timeout-minutes: 15
+        timeout-minutes: 25
+        shell: bash  # -o pipefail: a failing run must fail the step despite `| tee`
         run: |
           mapfile -t executables < darling-trial/executables.txt
           nu scripts/ci/darling_tests.nu run "${executables[@]}" 2>&1 | tee darling-trial/results.log

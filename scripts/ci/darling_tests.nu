@@ -75,14 +75,14 @@ export def skip_args [file: path]: nothing -> list<string> {
     (open $file).skip? | default [] | each {|s| ["--skip" $s.test] } | flatten
 }
 
-def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml"] {
+def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --test-threads: int = 1] {
     let skips = skip_args $skip_file
     mut results = []
     for e in $exe {
         let abs = $e | path expand
         print $"▶ ($e)"
         # timeout: a hung darling must not stall the job (124 = timed out)
-        let r = ^timeout --kill-after=10 180 darling $abs ...$skips | complete
+        let r = ^timeout --kill-after=10 180 darling $abs --test-threads $test_threads ...$skips | complete
         print $"  exit ($r.exit_code)"
         let ok = $r.exit_code == 0
         if not $ok {
