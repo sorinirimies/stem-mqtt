@@ -147,7 +147,7 @@ jobs:
           nu scripts/ci/darling_tests.nu build > darling-trial/executables.txt 2> darling-trial/build-errors.log
           test -s darling-trial/executables.txt || { echo "No test executables produced"; exit 1; }
 
-      - name: Smoke: does Darling start at all
+      - name: Smoke test that Darling starts
         timeout-minutes: 3
         run: |
           mkdir -p darling-trial
