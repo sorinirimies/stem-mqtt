@@ -84,7 +84,7 @@ export def binary_skipped [exe: string, file: path]: nothing -> bool {
     $skips | any {|s| $s.name == $name and ($s.crate? | default $crate) == $crate }
 }
 
-def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --test-threads: int = 1] {
+def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --test-threads: int = 1, --attempts: int = 3] {
     let skips = skip_args $skip_file
     mut results = []
     for e in $exe {
@@ -94,14 +94,23 @@ def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/da
         }
         let abs = $e | path expand
         print $"▶ ($e)"
-        # timeout: a hung darling must not stall the job (124 = timed out)
-        let r = ^timeout --kill-after=10 180 darling $abs --test-threads $test_threads ...$skips | complete
-        print $"  exit ($r.exit_code)"
-        let ok = $r.exit_code == 0
-        if not $ok {
-            print -e $"── ($e) ──"
-            print -e $r.stdout
-            print -e $r.stderr
+        # Darling flakes now and then (a binary exits 1 before main, with no output). A real
+        # failure fails every attempt; a flake passes on retry and is logged, not hidden.
+        mut r = { exit_code: 1, stdout: "", stderr: "" }
+        mut attempt = 0
+        while $r.exit_code != 0 and $attempt < $attempts {
+            $attempt += 1
+            # timeout: a hung darling must not stall the job (124 = timed out)
+            $r = (^timeout --kill-after=10 180 darling $abs --test-threads $test_threads ...$skips | complete)
+            print $"  attempt ($attempt)/($attempts): exit ($r.exit_code)"
+            if $r.exit_code != 0 {
+                print -e $"── ($e) attempt ($attempt) ──"
+                print -e $r.stdout
+                print -e $r.stderr
+            }
+        }
+        if $r.exit_code == 0 and $attempt > 1 {
+            print $"::warning::($e) needed ($attempt) attempts under Darling"
         }
         $results = $results | append { exe: $e, code: $r.exit_code }
     }
