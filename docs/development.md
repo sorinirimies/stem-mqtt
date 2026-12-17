@@ -37,6 +37,24 @@ CI runs on Gitea (`.gitea/workflows/ci.yml`, Linux runner; also mirrored in
 `test-bindings-runtime` job per language, the Kotlin Gradle test, and one `test-packaging` job per
 package. A weekly scheduled run catches upstream generator drift.
 
+### Experimental macOS tests on Linux
+
+GitHub's `test-darling` job cross-compiles Rust tests for `x86_64-apple-darwin`
+with cargo-zigbuild and tries them on Linux with [Darling](https://github.com/darlinghq/darling).
+This non-blocking trial explores faster feedback when macOS runners are queued; it
+has not yet been verified on GitHub-hosted runners and does not replace the real
+`macos-latest` test job. The job uploads its executable list, test output and
+runner diagnostics as the `darling-trial-results` artifact, including when a
+setup or build step fails. Darling's user namespaces and overlayfs requirements
+may not be available on the runner.
+
+Darling runs Intel (`x86_64`) macOS binaries, not Apple Silicon (`arm64`). Linux
+filesystems are commonly case-sensitive, unlike default macOS volumes, and
+Darling's emulated OS facilities such as kqueue and FSEvents can behave
+differently from real macOS. Passing here does not establish macOS compatibility.
+The Gitea test job is Linux-only and uses different runner setup; this trial is
+not mirrored there.
+
 ## Nushell scripts
 
 Deterministic release/CI plumbing (tag validation, version bump, changelog,
