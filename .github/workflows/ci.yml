@@ -78,7 +78,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Real macOS runners are scarce: PRs use the Darling job below as the
+        # macOS stand-in; the native runner runs on main, nightly and manual runs.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -97,11 +99,10 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace --exclude stem_mqtt_nif --all-features --all-targets
 
-  # Experimental macOS-on-Linux coverage; the native macOS test remains required.
+  # macOS stand-in for pull requests: x86_64 macOS test binaries under Darling.
   test-darling:
-    name: test-darling (experimental x86_64 macOS)
+    name: test-darling (macOS x86_64 via Darling)
     runs-on: ubuntu-24.04
-    continue-on-error: true
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -141,6 +142,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: nu scripts/ci/darling_tests.nu install
 
+      - name: Map host workspace path into the Darling prefix
+        run: |
+          # compile-time paths (env!(CARGO_BIN_EXE_*)) are host paths; inside Darling the host is /Volumes/SystemRoot
+          root="$HOME/.darling$(dirname "$GITHUB_WORKSPACE")"
+          mkdir -p "$(dirname "$root")" && ln -sfn "/Volumes/SystemRoot$(dirname "$GITHUB_WORKSPACE")" "$root"
+          ls -la "$root"
+
       - name: Cross-compile macOS tests
         run: |
           mkdir -p darling-trial
@@ -156,29 +164,11 @@ jobs:
           timeout --kill-after=10 90 darling shell uname -a </dev/null >darling-trial/smoke.log 2>&1 || echo "exit $?" >>darling-trial/smoke.log
           cat darling-trial/smoke.log
 
-      - name: Probe every test under Darling
-        timeout-minutes: 25
-        continue-on-error: true
-        shell: bash
-        run: |
-          set +e
-          mkdir -p darling-trial
-          out=darling-trial/per-test.tsv; : > $out
-          while read -r exe; do
-            bin=$(basename "$exe" | sed 's/-[0-9a-f]\{16\}$//')
-            crate=$(echo "$exe" | sed -E 's#.*/build/([^/]+)/.*#\1#')
-            timeout 60 darling "$exe" --list --format terse </dev/null 2>/dev/null | sed -n 's/: test$//p' | while read -r t; do
-              timeout --kill-after=5 30 darling "$exe" --exact "$t" </dev/null >/dev/null 2>&1
-              printf '%s\t%s\t%s\t%s\n' "$crate" "$bin" "$t" "$?" >> $out
-            done
-          done < darling-trial/executables.txt
-          awk -F'\t' '{n++; if($4==0)p++} END{print p"/"n" tests pass"}' $out
-
       - name: Run macOS tests under Darling
         timeout-minutes: 15
         run: |
           mapfile -t executables < darling-trial/executables.txt
-          nu scripts/ci/darling_tests.nu run --allow-fail "${executables[@]}" 2>&1 | tee darling-trial/results.log
+          nu scripts/ci/darling_tests.nu run "${executables[@]}" 2>&1 | tee darling-trial/results.log
 
       - name: Stop Darling
         if: always()

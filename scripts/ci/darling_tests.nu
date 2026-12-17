@@ -69,13 +69,20 @@ def "main build" [--target: string = "x86_64-apple-darwin", --package: list<stri
     null
 }
 
-def "main run" [...exe: string, --allow-fail] {
+# libtest `--skip` args for the tests Darling cannot run (scripts/ci/darling_skip.toml).
+export def skip_args [file: path]: nothing -> list<string> {
+    if not ($file | path exists) { return [] }
+    (open $file).skip? | default [] | each {|s| ["--skip" $s.test] } | flatten
+}
+
+def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml"] {
+    let skips = skip_args $skip_file
     mut results = []
     for e in $exe {
         let abs = $e | path expand
         print $"▶ ($e)"
         # timeout: a hung darling must not stall the job (124 = timed out)
-        let r = ^timeout --kill-after=10 120 darling $abs | complete
+        let r = ^timeout --kill-after=10 180 darling $abs ...$skips | complete
         print $"  exit ($r.exit_code)"
         let ok = $r.exit_code == 0
         if not $ok {

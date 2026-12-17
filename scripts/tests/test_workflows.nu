@@ -242,14 +242,17 @@ def "test workflows: every smoke-tested language runs in ci on both hosts" [] {
 
 # Darling is only a trial: it must neither replace native macOS nor hide diagnostics
 # when setup or cross-compilation fails.
-def "test workflows: darling is optional and retains the native macos test" [] {
+def "test workflows: darling stands in for macos on PRs, native macos runs elsewhere" [] {
     let jobs = (open (root | path join .github workflows ci.yml)).jobs
-    assert ("macos-latest" in $jobs.test.strategy.matrix.os)
+    # PRs get ubuntu only; every other event still gets the native macOS runner
+    assert ($jobs.test.strategy.matrix.os | str contains "macos-latest")
+    assert ($jobs.test.strategy.matrix.os | str contains "pull_request")
     let trial = $jobs.test-darling
     assert equal $trial.runs-on "ubuntu-24.04"
-    assert equal $trial.continue-on-error true
+    assert (($trial.continue-on-error? | default false) == false)
     assert ($trial.steps | any {|s| ($s.with?.targets? | default "") == "x86_64-apple-darwin" })
-    assert ($trial.steps | any {|s| ($s.run? | default "") | str contains 'darling_tests.nu run --allow-fail' })
+    assert ($trial.steps | any {|s| ($s.run? | default "") | str contains 'darling_tests.nu run "' })
+    assert (not ($trial.steps | any {|s| ($s.run? | default "") | str contains '--allow-fail' }))
     for name in ["Runner diagnostics" "Upload Darling trial results"] {
         let step = $trial.steps | where name? == $name | first
         assert equal $step.if "always()"

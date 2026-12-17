@@ -1,5 +1,5 @@
 use std/assert
-use ../ci/darling_tests.nu [test_executables summarize]
+use ../ci/darling_tests.nu [test_executables summarize skip_args]
 use runner.nu run-tests
 
 def artifact [exe: any, test: bool] {
@@ -46,6 +46,22 @@ def "test darling tests: summarize of nothing is zeros" [] {
     let s = summarize []
     assert equal $s.passed 0
     assert equal $s.failed 0
+}
+
+def "test darling tests: skip_args turns the skip file into libtest flags" [] {
+    let f = (mktemp -t darling-skip-XXXX.toml)
+    "[[skip]]\ntest = \"a\"\nwhy = \"x\"\n[[skip]]\ntest = \"b\"\nwhy = \"y\"\n" | save -f $f
+    assert equal (skip_args $f) ["--skip" "a" "--skip" "b"]
+    rm $f
+}
+
+def "test darling tests: skip_args of a missing file is empty" [] {
+    assert equal (skip_args /nonexistent/skip.toml) []
+}
+
+def "test darling tests: the shipped skip file names every test with a reason" [] {
+    let skips = (open ($env.FILE_PWD | path join ../ci/darling_skip.toml)).skip
+    assert ($skips | all {|s| ($s.test | str length) > 0 and ($s.why | str length) > 0 })
 }
 
 def main [] { run-tests }
