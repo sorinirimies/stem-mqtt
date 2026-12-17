@@ -1,0 +1,46 @@
+# Tests skipped under Darling (macOS-on-Linux). Each is a Darling limitation, not a
+# product bug: the native macOS job (push to main, nightly) still runs them.
+# Matched as libtest `--skip <substring>`.
+
+[[skip]]
+test = "reconnect_supervisor_retries_then_stops_on_disconnect"
+why = "peer never sees the TCP close (Darling kqueue/socket EOF), so the drop is not noticed"
+
+[[skip]]
+test = "client_auto_reconnects_and_replays_subscriptions"
+why = "same: dropped connection not noticed"
+
+[[skip]]
+test = "replay_continues_past_a_wrongly_acked_subscription"
+why = "same: dropped connection not noticed"
+
+[[skip]]
+test = "replay_is_abandoned_when_the_connection_drops_again"
+why = "same: dropped connection not noticed"
+
+[[skip]]
+test = "the_observer_sees_payloads_and_the_last_will"
+why = "same: Last Will is only published when the close is noticed"
+
+[[skip]]
+test = "a_panicking_listener_is_contained"
+why = "catch_unwind does not recover under Darling for zig-linked binaries"
+
+[[skip]]
+test = "panicking_listener_does_not_kill_the_connection"
+why = "same: panic unwinding"
+
+[[skip]]
+test = "guard_callback_swallows_panics"
+why = "same: panic unwinding"
+
+[[skip]]
+test = "poisoned_mutex_is_still_usable"
+why = "same: panic unwinding"
+
+# Whole test binaries Darling cannot start. Matched against the executable file name
+# (without the cargo hash suffix).
+[[skip_binary]]
+name = "broker"
+crate = "stem-mqtt-client-blocking"
+why = "exits 1 before main (right after dyld registers images; no output, plain exit_group(1)); the other 16 binaries run fine"

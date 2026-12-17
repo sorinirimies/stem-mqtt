@@ -1,0 +1,114 @@
+#!/usr/bin/env nu
+# Runs the macOS (x86_64-apple-darwin) Rust test binaries under Darling (https://github.com/darlinghq/darling)
+# on a Linux x86_64 runner, to cut macOS-runner queue time. The binaries are cross-compiled with
+# cargo-zigbuild, so no Mac is needed.
+#
+#   nu scripts/ci/darling_tests.nu install [--tag <tag>]                 installs Darling from its GitHub release
+#   nu scripts/ci/darling_tests.nu build [--target <t>] [--package <p>]  cross-compiles test binaries (cargo zigbuild --tests), prints their paths
+#   nu scripts/ci/darling_tests.nu run <exe>... [--allow-fail]           runs each under Darling, prints a summary
+#
+# Darling mounts the host filesystem under /Volumes/SystemRoot; `darling <abs path>` runs a binary.
+# --allow-fail is the trial mode: the table is printed but the exit code is always 0.
+
+# The test executables cargo reports for a --message-format=json run: compiler-artifact
+# messages of the test profile with an executable. Deduplicated and sorted.
+export def test_executables [lines: list<string>]: nothing -> list<string> {
+    $lines
+    | where {|l| $l starts-with "{" }
+    | each {|l| $l | from json }
+    | where {|m| ($m.reason? == "compiler-artifact") and ($m.profile?.test? | default false) and ($m.executable? != null) }
+    | get executable
+    | uniq
+    | sort
+}
+
+# Counts the results ({ exe, code }) that passed (code 0) and failed.
+export def summarize [results: list]: nothing -> record<passed: int, failed: int> {
+    let passed = $results | where code == 0 | length
+    { passed: $passed, failed: (($results | length) - $passed) }
+}
+
+def "main install" [--tag: string = "latest"] {
+    let dir = mktemp --directory
+    if $tag == "latest" {
+        ^gh release download -R darlinghq/darling --pattern 'debs_*.zip' --dir $dir
+    } else {
+        ^gh release download $tag -R darlinghq/darling --pattern 'debs_*.zip' --dir $dir
+    }
+    let zip = glob $"($dir)/debs_*.zip"
+    if ($zip | is-empty) {
+        error make --unspanned { msg: $"no debs_*.zip asset found in the Darling release ($tag)" }
+    }
+    ^unzip -o $zip.0 -d $dir
+    let debs = glob $"($dir)/**/*.deb"
+    if ($debs | is-empty) {
+        error make --unspanned { msg: "no .deb files found in the Darling release asset" }
+    }
+    # The debs are built for Ubuntu noble (24.04): run on ubuntu-24.04, install all together (metapackages depend on each other).
+    ^sudo apt-get update
+    ^sudo apt-get install -y ...$debs
+    let v = ^darling --version | complete
+    if $v.exit_code != 0 {
+        error make --unspanned { msg: $"darling is not usable after install: ($v.stderr | str trim)" }
+    }
+    print ($v.stdout | str trim)
+}
+
+def "main build" [--target: string = "x86_64-apple-darwin", --package: list<string> = []] {
+    let scope = if ($package | is-empty) {
+        [--workspace --exclude stem_mqtt_nif --exclude stem-mqtt-dashboard --all-features]
+    } else {
+        $package | each {|p| ["-p" $p] } | flatten
+    }
+    let r = ^cargo zigbuild --target $target --tests --message-format=json ...$scope | complete
+    if $r.exit_code != 0 {
+        print -e $r.stderr
+        error make --unspanned { msg: $"cargo zigbuild failed with exit code ($r.exit_code)" }
+    }
+    test_executables ($r.stdout | lines) | each {|e| print $e }
+    null
+}
+
+# libtest `--skip` args for the tests Darling cannot run (scripts/ci/darling_skip.toml).
+export def skip_args [file: path]: nothing -> list<string> {
+    if not ($file | path exists) { return [] }
+    (open $file).skip? | default [] | each {|s| ["--skip" $s.test] } | flatten
+}
+
+# True when `exe` is a whole binary listed under [[skip_binary]] (crate dir + name, hash stripped).
+export def binary_skipped [exe: string, file: path]: nothing -> bool {
+    if not ($file | path exists) { return false }
+    let skips = (open $file).skip_binary? | default []
+    let name = $exe | path basename | str replace -r '-[0-9a-f]{16}$' ''
+    let crate = $exe | path split | where {|p| $p =~ '^stem-mqtt' } | last | default ''
+    $skips | any {|s| $s.name == $name and ($s.crate? | default $crate) == $crate }
+}
+
+def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --test-threads: int = 1] {
+    let skips = skip_args $skip_file
+    mut results = []
+    for e in $exe {
+        if (binary_skipped $e $skip_file) {
+            print $"⏭ ($e) skipped, see scripts/ci/darling_skip.toml"
+            continue
+        }
+        let abs = $e | path expand
+        print $"▶ ($e)"
+        # timeout: a hung darling must not stall the job (124 = timed out)
+        let r = ^timeout --kill-after=10 180 darling $abs --test-threads $test_threads ...$skips | complete
+        print $"  exit ($r.exit_code)"
+        let ok = $r.exit_code == 0
+        if not $ok {
+            print -e $"── ($e) ──"
+            print -e $r.stdout
+            print -e $r.stderr
+        }
+        $results = $results | append { exe: $e, code: $r.exit_code }
+    }
+    print ($results | each {|r| { exe: $r.exe, code: $r.code, result: (if $r.code == 0 { "pass" } else { "fail" }) } })
+    let s = summarize $results
+    print $"passed: ($s.passed), failed: ($s.failed)"
+    if $s.failed > 0 and not $allow_fail { exit 1 }
+}
+
+def main [] { print "nu scripts/ci/darling_tests.nu install | build | run <exe>..." }
