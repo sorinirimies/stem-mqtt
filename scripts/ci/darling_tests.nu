@@ -44,7 +44,13 @@ def "main install" [--tag: string = "latest"] {
     if ($debs | is-empty) {
         error make --unspanned { msg: "no .deb files found in the Darling release asset" }
     }
-    ^sudo apt-get install -y ...$debs
+    # CLI-only: the GUI/extra debs need libs missing on newer Ubuntu images.
+    let wanted = ["darling" "darling-core" "darling-system" "darling-cli" "darling-ffi"]
+    let cli = $debs | where {|d| ($d | path basename | split row "_" | first) in $wanted }
+    if ($cli | is-empty) {
+        error make --unspanned { msg: "no CLI Darling .deb files found in the release asset" }
+    }
+    ^sudo apt-get install -y ...$cli
     let v = ^darling --version | complete
     if $v.exit_code != 0 {
         error make --unspanned { msg: $"darling is not usable after install: ($v.stderr | str trim)" }
