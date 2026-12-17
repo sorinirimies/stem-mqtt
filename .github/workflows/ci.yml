@@ -164,6 +164,24 @@ jobs:
           timeout --kill-after=10 90 darling shell uname -a </dev/null >darling-trial/smoke.log 2>&1 || echo "exit $?" >>darling-trial/smoke.log
           cat darling-trial/smoke.log
 
+      - name: Probe client-blocking broker test
+        timeout-minutes: 10
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          mkdir -p darling-trial
+          exe=$(grep 'client-blocking.*/broker-' darling-trial/executables.txt | head -1)
+          {
+            echo "exe=$exe"
+            timeout 60 darling "$exe" --list --format terse </dev/null
+            timeout --kill-after=5 60 env RUST_BACKTRACE=1 darling "$exe" --test-threads=1 --nocapture </dev/null; echo "exit $?"
+            timeout 60 darling "$exe" --list --format terse </dev/null | sed -n 's/: test$//p' | while read -r t; do
+              timeout --kill-after=5 30 darling "$exe" --exact "$t" </dev/null >/dev/null 2>&1; echo "$t => $?"
+            done
+          } > darling-trial/probe-broker.log 2>&1
+          cat darling-trial/probe-broker.log | cut -c1-200
+
       - name: Run macOS tests under Darling
         timeout-minutes: 25
         shell: bash  # -o pipefail: a failing run must fail the step despite `| tee`
