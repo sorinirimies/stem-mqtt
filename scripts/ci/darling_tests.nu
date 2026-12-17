@@ -89,7 +89,7 @@ def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/da
     mut results = []
     for e in $exe {
         if (binary_skipped $e $skip_file) {
-            print $"⏭ ($e) skipped (scripts/ci/darling_skip.toml)"
+            print $"⏭ ($e) skipped, see scripts/ci/darling_skip.toml"
             continue
         }
         let abs = $e | path expand
