@@ -246,7 +246,7 @@ def "test workflows: darling is optional and retains the native macos test" [] {
     let jobs = (open (root | path join .github workflows ci.yml)).jobs
     assert ("macos-latest" in $jobs.test.strategy.matrix.os)
     let trial = $jobs.test-darling
-    assert equal $trial.runs-on ubuntu-latest
+    assert equal .runs-on ubuntu-24.04
     assert equal $trial.continue-on-error true
     assert ($trial.steps | any {|s| ($s.with?.targets? | default "") == "x86_64-apple-darwin" })
     assert ($trial.steps | any {|s| ($s.run? | default "") | str contains 'darling_tests.nu run --allow-fail' })
