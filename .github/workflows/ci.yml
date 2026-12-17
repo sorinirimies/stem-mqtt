@@ -100,7 +100,7 @@ jobs:
   # Experimental macOS-on-Linux coverage; the native macOS test remains required.
   test-darling:
     name: test-darling (experimental x86_64 macOS)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     continue-on-error: true
     timeout-minutes: 45
     steps:
