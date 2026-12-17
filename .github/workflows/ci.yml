@@ -156,6 +156,25 @@ jobs:
           timeout --kill-after=10 90 darling shell uname -a </dev/null >darling-trial/smoke.log 2>&1 || echo "exit $?" >>darling-trial/smoke.log
           cat darling-trial/smoke.log
 
+      - name: Debug failing binaries
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          mkdir -p darling-trial
+          exec >darling-trial/debug.log 2>&1
+          pick() { grep "$1" darling-trial/executables.txt | head -1; }
+          for name in robustness reconnect fleet_prereqs; do
+            exe=$(pick "$name"); echo "=== $name: $exe"
+            echo "--- threads=1 nocapture"
+            timeout --kill-after=10 60 env RUST_BACKTRACE=full darling "$PWD/$exe" --test-threads=1 --nocapture </dev/null; echo "exit $?"
+            echo "--- darling shell, ulimit"
+            timeout --kill-after=10 60 darling shell "ulimit -n; ulimit -s; $PWD/$exe --test-threads=1" </dev/null; echo "exit $?"
+          done
+          echo "=== darling logs"; ls -la ~/.darling/private/var/log 2>&1 | head; tail -50 ~/.darling/private/var/log/*.log 2>&1 | head -80
+          echo "=== dmesg"; sudo dmesg 2>&1 | tail -30
+          echo "=== journal"; journalctl --since "-10min" --no-pager 2>&1 | grep -Ei 'darling|segfault|trap' | tail -30
+        shell: bash
+
       - name: Run macOS tests under Darling
         timeout-minutes: 15
         run: |
