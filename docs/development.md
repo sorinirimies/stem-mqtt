@@ -80,3 +80,7 @@ just release <version>   # preflight + bump + quality gate + tag + push
 
 See the [`justfile`](../justfile) for the multi-remote (GitHub + Gitea) workflow: `just bump`, `just release-all`,
 `just sync-gitea`, `just migrate-gitea`, …
+
+### Darling trial result
+
+On `ubuntu-24.04` Darling installs and starts (needs `ubuntu-24.04`, not 26.04, and `kernel.apparmor_restrict_unprivileged_userns=0`). Of 17 test binaries, 7 pass and 10 stop silently (exit 1) at the first socket/async test, so Darling is only useful for pure-logic tests here; keep native macOS as the gate. Details: the `darling-ci` skill.
