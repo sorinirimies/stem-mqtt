@@ -147,7 +147,14 @@ jobs:
           nu scripts/ci/darling_tests.nu build > darling-trial/executables.txt 2> darling-trial/build-errors.log
           test -s darling-trial/executables.txt || { echo "No test executables produced"; exit 1; }
 
+      - name: Smoke: does Darling start at all
+        timeout-minutes: 3
+        run: |
+          mkdir -p darling-trial
+          { timeout --kill-after=10 90 darling shell uname -a; echo "exit $?"; } 2>&1 | tee darling-trial/smoke.log || true
+
       - name: Run macOS tests under Darling
+        timeout-minutes: 15
         run: |
           mapfile -t executables < darling-trial/executables.txt
           nu scripts/ci/darling_tests.nu run --allow-fail "${executables[@]}" 2>&1 | tee darling-trial/results.log

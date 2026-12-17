@@ -73,7 +73,10 @@ def "main run" [...exe: string, --allow-fail] {
     mut results = []
     for e in $exe {
         let abs = $e | path expand
-        let r = ^darling $abs | complete
+        print $"▶ ($e)"
+        # timeout: a hung darling must not stall the job (124 = timed out)
+        let r = ^timeout --kill-after=10 120 darling $abs | complete
+        print $"  exit ($r.exit_code)"
         let ok = $r.exit_code == 0
         if not $ok {
             print -e $"── ($e) ──"
