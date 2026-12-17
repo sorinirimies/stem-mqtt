@@ -81,6 +81,8 @@ just release <version>   # preflight + bump + quality gate + tag + push
 See the [`justfile`](../justfile) for the multi-remote (GitHub + Gitea) workflow: `just bump`, `just release-all`,
 `just sync-gitea`, `just migrate-gitea`, …
 
-### Darling trial result
+### Darling as the macOS stand-in
 
-On `ubuntu-24.04` Darling installs and starts (needs `ubuntu-24.04`, not 26.04, and `kernel.apparmor_restrict_unprivileged_userns=0`). Of 17 test binaries, 7 pass and 10 stop silently (exit 1) at the first socket/async test, so Darling is only useful for pure-logic tests here; keep native macOS as the gate. Details: the `darling-ci` skill.
+On pull requests the native `macos-latest` runner is skipped; `test-darling` (ubuntu-24.04) cross-compiles the `x86_64-apple-darwin` tests with cargo-zigbuild and runs them under Darling, single-threaded. Pushes to `main`, nightly and manual runs still use the real macOS runner, which remains the authority for arm64 and kernel behaviour.
+
+Known gaps live in `scripts/ci/darling_skip.toml` (each entry has a reason). Needs `ubuntu-24.04` and `kernel.apparmor_restrict_unprivileged_userns=0`. Details: the `darling-ci` skill.
