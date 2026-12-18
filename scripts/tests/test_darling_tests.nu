@@ -1,5 +1,5 @@
 use std/assert
-use ../ci/darling_tests.nu [test_executables summarize skip_args binary_skipped]
+use ../ci/darling_tests.nu [test_executables summarize skip_args binary_skipped run_one]
 use runner.nu run-tests
 
 def artifact [exe: any, test: bool] {
@@ -72,6 +72,34 @@ def "test darling tests: binary_skipped matches crate and name, ignoring the has
     assert (not (binary_skipped $"($base)/stem-mqtt-broker/aaaaaaaaaaaaaaaa/out/broker-aaaaaaaaaaaaaaaa" $f))
     assert (not (binary_skipped $"($base)/stem-mqtt-client-blocking/1003ad04a650ae24/out/tls-1003ad04a650ae24" $f))
     rm $f
+}
+
+# A fake `darling`: a launcher that spawns a child outliving it and holding the output pipe.
+def fake_launcher [] {
+    let f = (mktemp -t fake-darling-XXXX)
+    "#!/bin/sh\ncase \"$1\" in hang) (sleep 300 &); sleep 300 ;; ok) echo fine; exit 0 ;; bad) echo boom >&2; exit 3 ;; esac\n" | save -f $f
+    chmod +x $f
+    $f
+}
+
+def "test darling tests: run_one returns the exit code and output" [] {
+    let l = fake_launcher
+    let ok = run_one ok [] 1 5 --launcher $l
+    assert equal $ok.exit_code 0
+    assert ($ok.stdout | str contains "fine")
+    let bad = run_one bad [] 1 5 --launcher $l
+    assert equal $bad.exit_code 3
+    assert ($bad.stderr | str contains "boom")
+    rm $l
+}
+
+def "test darling tests: run_one kills a hung launcher and its children, no 24 minute hang" [] {
+    let l = fake_launcher
+    let t = date now
+    let r = run_one hang [] 1 2 --launcher $l
+    assert equal $r.exit_code 124
+    assert (((date now) - $t) < 20sec)
+    rm $l
 }
 
 def main [] { run-tests }

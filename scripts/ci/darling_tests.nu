@@ -84,7 +84,37 @@ export def binary_skipped [exe: string, file: path]: nothing -> bool {
     $skips | any {|s| $s.name == $name and ($s.crate? | default $crate) == $crate }
 }
 
-def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --test-threads: int = 1, --attempts: int = 3] {
+# Run one test binary under Darling in its own session (setsid), output to files, and kill the
+# whole process group on timeout. A plain `timeout` only signals `darling`: its mldr children
+# keep the output pipe open and `complete` then waits for them forever (seen: a 24 minute hang).
+export def run_one [abs: string, skips: list<string>, threads: int, secs: int, --launcher: string = "darling"]: nothing -> record {
+    let out = (mktemp -t darling-out-XXXXXX)
+    let err = (mktemp -t darling-err-XXXXXX)
+    let script = r#'out=$1; err=$2; secs=$3; shift 3
+# own session + process group (pgid == pid) so one kill reaches darling and its mldr children
+if command -v setsid >/dev/null 2>&1; then
+  setsid "$@" </dev/null >"$out" 2>"$err" &
+else
+  perl -e 'use POSIX; setsid(); exec @ARGV' -- "$@" </dev/null >"$out" 2>"$err" &
+fi
+pid=$!
+n=0
+while kill -0 $pid 2>/dev/null; do
+  if [ $n -ge $secs ]; then
+    kill -KILL -- -$pid 2>/dev/null
+    pkill -KILL -s $pid 2>/dev/null
+    echo 124; exit 0
+  fi
+  sleep 1; n=$((n+1))
+done
+wait $pid; echo $?'#
+    let code = (^bash -c $script bash $out $err ($secs | into string) $launcher $abs --test-threads ($threads | into string) ...$skips | str trim | into int)
+    let r = { exit_code: $code, stdout: (open --raw $out), stderr: (open --raw $err) }
+    rm -f $out $err
+    $r
+}
+
+def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --test-threads: int = 1, --attempts: int = 3, --timeout-secs: int = 120] {
     let skips = skip_args $skip_file
     mut results = []
     for e in $exe {
@@ -101,7 +131,7 @@ def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/da
         while $r.exit_code != 0 and $attempt < $attempts {
             $attempt += 1
             # timeout: a hung darling must not stall the job (124 = timed out)
-            $r = (^timeout --kill-after=10 180 darling $abs --test-threads $test_threads ...$skips | complete)
+            $r = (run_one $abs $skips $test_threads $timeout_secs)
             print $"  attempt ($attempt)/($attempts): exit ($r.exit_code)"
             if $r.exit_code != 0 {
                 print -e $"── ($e) attempt ($attempt) ──"
