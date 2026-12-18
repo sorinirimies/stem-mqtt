@@ -85,4 +85,4 @@ See the [`justfile`](../justfile) for the multi-remote (GitHub + Gitea) workflow
 
 On pushes and pull requests the native `macos-latest` runner is skipped; `test-darling` (ubuntu-24.04) cross-compiles the `x86_64-apple-darwin` tests with cargo-zigbuild and runs them under Darling, single-threaded. The weekly schedule and manual (`workflow_dispatch`) runs still use the real macOS runner, which remains the authority for arm64 and kernel behaviour.
 
-Known gaps live in `scripts/ci/darling_skip.toml` (each entry has a reason). Needs `ubuntu-24.04` and `kernel.apparmor_restrict_unprivileged_userns=0`. Details: the `darling-ci` skill.
+Known gaps live in `scripts/ci/darling_skip.toml` (each entry has a reason). Needs `ubuntu-24.04` and `kernel.apparmor_restrict_unprivileged_userns=0`. Details: the `mac-runner-darling` skill.
