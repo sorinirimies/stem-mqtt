@@ -259,4 +259,20 @@ def "test workflows: darling stands in for macos on pushes and PRs, native macos
     assert equal $upload.if "always()"
 }
 
+def "test workflows: darling updates require hosted verification before publishing" [] {
+    let wf = open (root | path join .github workflows darling-update.yml)
+    let verify = $wf.jobs.verify
+    let publish = $wf.jobs.publish
+    assert equal $wf.permissions.contents read
+    assert equal $verify.runs-on ubuntu-24.04
+    assert equal $verify.steps.0.with.persist-credentials false
+    assert not (($verify | to yaml) | str contains 'secrets.GH_PAT')
+    let commands = $verify.steps | get -o run | compact
+    assert ($commands | any {|r| $r | str contains 'darling_update.nu apply --only darling' })
+    assert ($commands | any {|r| $r | str contains 'darling_tests.nu docker darling-update-results --rebuild' })
+    assert equal $publish.needs verify
+    assert equal $publish.if "needs.verify.outputs.changed == 'true'"
+    assert ($publish.steps | any {|s| ($s.run? | default '') | str contains 'gh pr merge --auto --squash' })
+}
+
 def main [] { run-tests }

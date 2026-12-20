@@ -2,7 +2,20 @@
 
 Darling runs SDK-free Intel macOS tests inside a pinned Docker image. It does not replace native macOS CI. The Dockerfile belongs to this repository; no runner-wide toolchain update is needed.
 
-1. Run `nu scripts/ci/darling_update.nu check` to see available updates. The weekly workflow reports changes without applying them.
+GitHub's weekly **Darling toolchain update** workflow (also manually runnable on
+`main`) checks all pins and automatically updates the Darling release and archive
+checksum. It rebuilds the image and runs the normal Darling suite on a disposable
+GitHub-hosted runner. Only a passing candidate gets a PR with squash auto-merge
+enabled; branch protection still applies. The publish job uses the repository's
+`GH_PAT` secret to trigger normal PR CI. The Docker job has no PAT. Other
+versions and the skip list are not auto-updated.
+
+Gitea CI is Linux-only and does not run Darling or a second Darling updater.
+Gitea copies receive pin changes when synced from GitHub.
+
+For a manual toolchain change or skip-list review:
+
+1. Run `nu scripts/ci/darling_update.nu check` to see available updates.
 2. On a trusted Linux Docker host, run `nu scripts/ci/darling_update.nu verify` and save the printed logs directory.
 3. Run `nu scripts/ci/darling_update.nu apply --only darling` for a Darling-only update (omit `--only` to update all eligible pins). Review the changed versions and checksums.
 4. Run `nu scripts/ci/darling_update.nu verify --baseline <log-dir>`. Review new failures and skipped tests that now pass; the updater never edits the skip list. Keep the image's Nushell pin aligned with CI.

@@ -1,4 +1,4 @@
-name: Darling toolchain update check
+name: Darling toolchain update
 
 on:
   schedule:
@@ -8,15 +8,89 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: darling-update
+  cancel-in-progress: false
+
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    outputs:
+      changed: ${{ steps.pins.outputs.changed }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: hustcer/setup-nu@v3
         with:
           version: '0.116.1'
-      - name: Check Darling pins
+      - name: Report available updates
         env:
           GH_TOKEN: ${{ github.token }}
         run: nu scripts/ci/darling_update.nu check
+      - name: Stage candidate Darling release
+        id: pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          nu scripts/ci/darling_update.nu apply --only darling
+          if git diff --quiet -- scripts/ci/darling/Dockerfile; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            git diff -- scripts/ci/darling/Dockerfile > "$RUNNER_TEMP/darling.patch"
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify candidate under Darling
+        if: steps.pins.outputs.changed == 'true'
+        run: nu scripts/ci/darling_tests.nu docker darling-update-results --rebuild
+      - name: Upload verification logs
+        if: ${{ always() && steps.pins.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: darling-update-results
+          path: darling-update-results/
+          if-no-files-found: warn
+      - name: Upload verified pin change
+        if: steps.pins.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: darling-pin-change
+          path: ${{ runner.temp }}/darling.patch
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Keep the PAT out of the privileged Docker job. A PAT-created PR triggers
+      # normal CI so branch protection can require its checks before merging.
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.GH_PAT }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: darling-pin-change
+          path: ${{ runner.temp }}
+      - name: Open or resume update PR and enable auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          branch=automation/darling-update
+          pr=$(gh pr list --state open --base main --head "$branch" --json url --jq '.[0].url // empty')
+          if [ -z "$pr" ]; then
+            pin=scripts/ci/darling/Dockerfile
+            git apply --include="$pin" "$RUNNER_TEMP/darling.patch"
+            git switch -c "$branch"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add -- "$pin"
+            git commit -m 'ci(deps): update Darling release'
+            git push --force-with-lease="refs/heads/$branch:$(git ls-remote origin "refs/heads/$branch" | cut -f1)" origin "HEAD:refs/heads/$branch"
+            pr=$(gh pr create --base main --head "$branch" --title 'ci(deps): update Darling release' \
+              --body "Darling release and archive checksum updated. Verified on the hosted Darling runner: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          fi
+          gh pr merge --auto --squash "$pr"
