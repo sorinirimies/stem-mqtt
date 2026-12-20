@@ -252,13 +252,11 @@ def "test workflows: darling stands in for macos on pushes and PRs, native macos
     let trial = $jobs.test-darling
     assert equal $trial.runs-on "ubuntu-24.04"
     assert (($trial.continue-on-error? | default false) == false)
-    assert ($trial.steps | any {|s| ($s.with?.targets? | default "") == "x86_64-apple-darwin" })
-    assert ($trial.steps | any {|s| ($s.run? | default "") | str contains 'darling_tests.nu run "' })
+    assert equal $trial.permissions {contents: read}
+    assert ($trial.steps | any {|s| ($s.run? | default "") | str contains 'darling_tests.nu docker darling-trial' })
     assert (not ($trial.steps | any {|s| ($s.run? | default "") | str contains '--allow-fail' }))
-    for name in ["Runner diagnostics" "Upload Darling trial results"] {
-        let step = $trial.steps | where name? == $name | first
-        assert equal $step.if "always()"
-    }
+    let upload = $trial.steps | where name? == "Upload Darling trial results" | first
+    assert equal $upload.if "always()"
 }
 
 def main [] { run-tests }

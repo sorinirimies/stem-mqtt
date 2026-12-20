@@ -102,88 +102,22 @@ jobs:
   # macOS stand-in for pushes and pull requests: x86_64 macOS test binaries under Darling.
   test-darling:
     name: test-darling (macOS x86_64 via Darling)
+    # Public PRs must use a disposable GitHub-hosted runner, not a persistent host.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    permissions:
+      contents: read
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
-
-      - name: Install Rust stable with macOS target
-        uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-apple-darwin
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: hustcer/setup-nu@v3
         with:
-          key: darling-x86_64-apple-darwin
-
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.14.1
-
-      - uses: taiki-e/install-action@cargo-zigbuild
-
-      - name: Install Nushell
-        run: |
-          V=0.116.1
-          for attempt in 1 2 3 4 5; do
-            curl -fsSL --retry 3 --retry-all-errors -o /tmp/nu.tgz https://github.com/nushell/nushell/releases/download/$V/nu-$V-x86_64-unknown-linux-gnu.tar.gz && tar -xzf /tmp/nu.tgz -C /tmp && break
-            echo "nu download failed (attempt $attempt); retrying in 15s"; sleep 15
-          done
-          test -x /tmp/nu-$V-x86_64-unknown-linux-gnu/nu
-          sudo install -m 0755 /tmp/nu-$V-x86_64-unknown-linux-gnu/nu /usr/local/bin/nu || install -m 0755 /tmp/nu-$V-x86_64-unknown-linux-gnu/nu "$HOME/.cargo/bin/nu"
-          nu --version
-
-      - name: Allow unprivileged user namespaces (Darling needs them)
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Install Darling
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: nu scripts/ci/darling_tests.nu install
-
-      - name: Map host workspace path into the Darling prefix
-        run: |
-          # compile-time paths (env!(CARGO_BIN_EXE_*)) are host paths; inside Darling the host is /Volumes/SystemRoot
-          root="$HOME/.darling$(dirname "$GITHUB_WORKSPACE")"
-          mkdir -p "$(dirname "$root")" && ln -sfn "/Volumes/SystemRoot$(dirname "$GITHUB_WORKSPACE")" "$root"
-          ls -la "$root"
-
-      - name: Cross-compile macOS tests
-        run: |
-          mkdir -p darling-trial
-          nu scripts/ci/darling_tests.nu build > darling-trial/executables.txt 2> darling-trial/build-errors.log
-          test -s darling-trial/executables.txt || { echo "No test executables produced"; exit 1; }
-
-      - name: Smoke test that Darling starts
-        timeout-minutes: 3
-        run: |
-          mkdir -p darling-trial
-          # Start the daemon with all fds on a file: darlingserver stays alive and
-          # would otherwise inherit (and hold open) a pipe, hanging the step.
-          timeout --kill-after=10 90 darling shell uname -a </dev/null >darling-trial/smoke.log 2>&1 || echo "exit $?" >>darling-trial/smoke.log
-          cat darling-trial/smoke.log
+          version: '0.116.1'
 
       - name: Run macOS tests under Darling
-        timeout-minutes: 25
-        shell: bash  # -o pipefail: a failing run must fail the step despite `| tee`
-        run: |
-          mapfile -t executables < darling-trial/executables.txt
-          nu scripts/ci/darling_tests.nu run "${executables[@]}" 2>&1 | tee darling-trial/results.log
-
-      - name: Stop Darling
-        if: always()
-        run: darling shutdown </dev/null >/dev/null 2>&1 || true
-
-      - name: Runner diagnostics
-        if: always()
-        run: |
-          mkdir -p darling-trial
-          {
-            uname -smr
-            sysctl kernel.apparmor_restrict_unprivileged_userns || true
-            grep -w overlay /proc/filesystems || echo "overlayfs not listed in /proc/filesystems"
-          } 2>&1 | tee darling-trial/diagnostics.log
+        run: nu scripts/ci/darling_tests.nu docker darling-trial
 
       - name: Upload Darling trial results
         if: always()

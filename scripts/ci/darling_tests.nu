@@ -4,8 +4,10 @@
 # cargo-zigbuild, so no Mac is needed.
 #
 #   nu scripts/ci/darling_tests.nu install [--tag <tag>]                 installs Darling from its GitHub release
-#   nu scripts/ci/darling_tests.nu build [--target <t>] [--package <p>]  cross-compiles test binaries (cargo zigbuild --tests), prints their paths
+#   nu scripts/ci/darling_tests.nu build [--target <t>]                  cross-compiles protocol + core tests, prints their paths
 #   nu scripts/ci/darling_tests.nu run <exe>... [--allow-fail]           runs each under Darling, prints a summary
+#   nu scripts/ci/darling_tests.nu ci <dir>                              build, smoke, and run with logs
+#   nu scripts/ci/darling_tests.nu docker <dir> [--image <tag>] [--rebuild]  run in Docker
 #
 # Darling mounts the host filesystem under /Volumes/SystemRoot; `darling <abs path>` runs a binary.
 # --allow-fail is the trial mode: the table is printed but the exit code is always 0.
@@ -22,10 +24,118 @@ export def test_executables [lines: list<string>]: nothing -> list<string> {
     | sort
 }
 
+# Cargo's JSON diagnostics go to stdout, not stderr. Preserve them on failure.
+export def compiler_diagnostics [lines: list<string>]: nothing -> list<string> {
+    $lines
+    | where {|l| $l starts-with "{" }
+    | each {|l| $l | from json }
+    | where {|m| $m.reason? == "compiler-message" and $m.message?.rendered? != null }
+    | each {|m| $m.message.rendered }
+}
+
+# Preserve the workspace scope of the SDK-free Darling job.
+export def build_scope []: nothing -> list<string> {
+    [--workspace --exclude stem_mqtt_nif --exclude stem-mqtt-dashboard --all-features]
+}
+
+# In the trial, the line-tables-only protocol binary exited before --list;
+# the same tests with no debug info started and ran under Darling.
+export def build_env []: nothing -> record { {CARGO_PROFILE_DEV_DEBUG: "0"} }
+
 # Counts the results ({ exe, code }) that passed (code 0) and failed.
 export def summarize [results: list]: nothing -> record<passed: int, failed: int> {
     let passed = $results | where code == 0 | length
     { passed: $passed, failed: (($results | length) - $passed) }
+}
+
+# Docker cache is keyed by the complete Dockerfile, not by the checkout path.
+export def docker_image_tag [sha256: string]: nothing -> string {
+    $"stem-mqtt-darling:($sha256)"
+}
+
+# Arguments after `docker create --cidfile <path>`. No host path is mounted:
+# a runner container may see a completely different filesystem from its daemon.
+export def docker_create_args [image: string, --no-skips, --show-output]: nothing -> list<string> {
+    let flags = (if $no_skips { ' --no-skips' } else { '' }) + (if $show_output { ' --show-output' } else { '' })
+    [--privileged --security-opt apparmor=unconfined --workdir /workspace
+     $image bash -c $'mkdir -p /mnt/dp /out && mount -t tmpfs tmpfs /mnt/dp && export DPREFIX=/mnt/dp/prefix && exec nu scripts/ci/darling_tests.nu ci /out($flags)']
+}
+
+export def docker_build_args [image: string, context: string, --rebuild]: nothing -> list<string> {
+    [build] | append (if $rebuild { [--no-cache --pull] } else { [] }) | append [-t $image $context]
+}
+
+# Run one disposable privileged container. The CLI's cidfile is local even when
+# the daemon is on the host. A trap copies partial results and removes the
+# container on success, failure, timeout, or normal termination signals.
+def "main docker" [dir: path, --image: string, --rebuild, --no-skips, --show-output] {
+    let dest = $dir | path expand
+    let root = $env.FILE_PWD | path join ../.. | path expand
+    let context = $root | path join scripts ci darling
+    let dockerfile = $context | path join Dockerfile
+    let tag = $image | default (docker_image_tag (open --raw $dockerfile | hash sha256))
+    mkdir $dest
+    # Do not publish an earlier run's results when this build fails early.
+    for name in [executables.txt build-errors.log smoke.log results.log results-errors.log] {
+        rm -f ($dest | path join $name)
+    }
+    let inspect = (^docker image inspect $tag | complete)
+    if $rebuild or $inspect.exit_code != 0 {
+        let args = if $rebuild { docker_build_args $tag $context --rebuild } else { docker_build_args $tag $context }
+        ^timeout --kill-after=10s 30m docker ...$args
+        if $env.LAST_EXIT_CODE != 0 { exit $env.LAST_EXIT_CODE }
+    }
+    let args = docker_create_args $tag --no-skips=$no_skips --show-output=$show_output
+    let script = r#'set -o pipefail
+out=$1; shift
+scratch=$(mktemp -d) || exit 1
+cidfile="$scratch/cid"
+child=
+cleanup() {
+  rc=$?
+  trap - EXIT HUP INT TERM
+  if [ -n "$child" ]; then
+    kill "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  if [ -s "$cidfile" ]; then
+    cid=$(cat "$cidfile")
+    if ! timeout -k 5s 60s docker cp "$cid:/out/." "$out/"; then
+      echo "Could not copy Darling results from $cid" >&2
+      if [ "$rc" -eq 0 ]; then rc=1; fi
+    fi
+    if ! timeout -k 5s 60s docker rm -f "$cid" >/dev/null; then
+      echo "Could not remove container $cid; remove it manually" >&2
+      if [ "$rc" -eq 0 ]; then rc=1; fi
+    fi
+  fi
+  rm -rf "$scratch"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Docker creates the container before we copy anything, so the daemon never
+# resolves a bind-mount source path from the runner's filesystem.
+timeout -k 10s 2m docker create --cidfile "$cidfile" "$@" >/dev/null || exit $?
+cid=$(cat "$cidfile")
+# Include tracked files and non-ignored untracked changes, but not .git, target,
+# credentials in ignored files, or build caches. Preserve working-tree contents.
+git ls-files -z --cached --others --exclude-standard --deduplicate |
+  tar --null --verbatim-files-from --ignore-failed-read -T - -cf - |
+  timeout -k 10s 5m docker cp - "$cid:/workspace" || exit $?
+# wait on a background client so bash handles termination immediately rather
+# than deferring its trap until the entire test has finished.
+timeout -k 10s 25m docker start -a "$cid" &
+child=$!
+wait "$child"
+rc=$?
+child=
+exit "$rc"'#
+    cd $root
+    ^bash -c $script bash $dest ...$args
+    if $env.LAST_EXIT_CODE != 0 { exit $env.LAST_EXIT_CODE }
 }
 
 def "main install" [--tag: string = "latest"] {
@@ -55,13 +165,10 @@ def "main install" [--tag: string = "latest"] {
 }
 
 def "main build" [--target: string = "x86_64-apple-darwin", --package: list<string> = []] {
-    let scope = if ($package | is-empty) {
-        [--workspace --exclude stem_mqtt_nif --exclude stem-mqtt-dashboard --all-features]
-    } else {
-        $package | each {|p| ["-p" $p] } | flatten
-    }
-    let r = ^cargo zigbuild --target $target --tests --message-format=json ...$scope | complete
+    let scope = if ($package | is-empty) { build_scope } else { $package | each {|p| ["-p" $p] } | flatten }
+    let r = with-env (build_env) { ^cargo zigbuild --target $target --tests --message-format=json ...$scope | complete }
     if $r.exit_code != 0 {
+        compiler_diagnostics ($r.stdout | lines) | each {|diagnostic| print -e $diagnostic }
         print -e $r.stderr
         error make --unspanned { msg: $"cargo zigbuild failed with exit code ($r.exit_code)" }
     }
@@ -108,17 +215,18 @@ while kill -0 $pid 2>/dev/null; do
   sleep 1; n=$((n+1))
 done
 wait $pid; echo $?'#
-    let code = (^bash -c $script bash $out $err ($secs | into string) $launcher $abs --test-threads ($threads | into string) ...$skips | str trim | into int)
+    # Darling can exit during a panic before libtest flushes its captured output.
+    let code = (^bash -c $script bash $out $err ($secs | into string) $launcher $abs --nocapture --test-threads ($threads | into string) ...$skips | str trim | into int)
     let r = { exit_code: $code, stdout: (open --raw $out), stderr: (open --raw $err) }
     rm -f $out $err
     $r
 }
 
-def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --test-threads: int = 1, --attempts: int = 3, --timeout-secs: int = 120] {
-    let skips = skip_args $skip_file
+def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --no-skips, --show-output, --test-threads: int = 1, --attempts: int = 3, --timeout-secs: int = 120] {
+    let skips = if $no_skips { [] } else { skip_args $skip_file }
     mut results = []
     for e in $exe {
-        if (binary_skipped $e $skip_file) {
+        if (not $no_skips) and (binary_skipped $e $skip_file) {
             print $"⏭ ($e) skipped, see scripts/ci/darling_skip.toml"
             continue
         }
@@ -139,6 +247,11 @@ def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/da
                 print -e $r.stderr
             }
         }
+        if $show_output {
+            print $"DARLING_OUTPUT ($e)"
+            print $r.stdout
+            print $"DARLING_RESULT ($e) ($r.exit_code)"
+        }
         if $r.exit_code == 0 and $attempt > 1 {
             print $"::warning::($e) needed ($attempt) attempts under Darling"
         }
@@ -150,4 +263,42 @@ def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/da
     if $s.failed > 0 and not $allow_fail { exit 1 }
 }
 
-def main [] { print "nu scripts/ci/darling_tests.nu install | build | run <exe>..." }
+# Run CI with files for diagnostics: darlingserver can inherit pipes, so smoke's
+# stdin and output go to files. DPREFIX must be on an overlay-compatible filesystem.
+def "main ci" [dir: path, --no-skips, --show-output] {
+    let dir = $dir | path expand
+    mkdir $dir
+    let script = $env.CURRENT_FILE
+    let build = (^nu $script build | complete)
+    $build.stdout | save -f ($dir | path join executables.txt)
+    $build.stderr | save -f ($dir | path join build-errors.log)
+    if $build.exit_code != 0 {
+        print -e $build.stderr
+        exit $build.exit_code
+    }
+    let exes = $build.stdout | lines | where {|e| not ($e | is-empty) }
+    if ($exes | is-empty) { error make --unspanned {msg: "cargo produced no test executables"} }
+    let smoke_log = $dir | path join smoke.log
+    let smoke = (^bash -c 'timeout --kill-after=10 90 darling shell uname -a </dev/null >"$1" 2>&1' bash $smoke_log | complete)
+    print (open --raw $smoke_log)
+    if $smoke.exit_code != 0 { exit $smoke.exit_code }
+    # Cargo embeds absolute workspace paths in CARGO_BIN_EXE_*. Map those paths
+    # into the prefix after the smoke test has initialized it.
+    let prefix = $env.DPREFIX? | default ($env.HOME | path join .darling)
+    let workspace = $env.PWD
+    let link = $prefix | path join ($workspace | str replace -r '^/' '')
+    mkdir ($link | path dirname)
+    let mapped = (^ln -sfn $"/Volumes/SystemRoot($workspace)" $link | complete)
+    if $mapped.exit_code != 0 {
+        error make --unspanned {msg: $"could not map workspace into Darling: ($mapped.stderr | str trim)"}
+    }
+    let flags = (if $no_skips { [--no-skips] } else { [] }) | append (if $show_output { [--show-output] } else { [] })
+    let run = (^nu $script run ...$exes ...$flags | complete)
+    $run.stdout | save -f ($dir | path join results.log)
+    $run.stderr | save -f ($dir | path join results-errors.log)
+    print $run.stdout
+    if ($run.stderr | is-not-empty) { print -e $run.stderr }
+    if $run.exit_code != 0 { exit $run.exit_code }
+}
+
+def main [] { print "nu scripts/ci/darling_tests.nu install | build | run <exe>... | ci <dir> | docker <dir>" }

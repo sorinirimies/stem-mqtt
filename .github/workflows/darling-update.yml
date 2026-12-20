@@ -1,0 +1,22 @@
+name: Darling toolchain update check
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: '0.116.1'
+      - name: Check Darling pins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: nu scripts/ci/darling_update.nu check
