@@ -37,23 +37,24 @@ CI runs on Gitea (`.gitea/workflows/ci.yml`, Linux runner; also mirrored in
 `test-bindings-runtime` job per language, the Kotlin Gradle test, and one `test-packaging` job per
 package. A weekly scheduled run catches upstream generator drift.
 
-### Experimental macOS tests on Linux
+### Darling as the macOS stand-in
 
-GitHub's `test-darling` job cross-compiles Rust tests for `x86_64-apple-darwin`
-with cargo-zigbuild and tries them on Linux with [Darling](https://github.com/darlinghq/darling).
-This non-blocking trial explores faster feedback when macOS runners are queued; it
-has not yet been verified on GitHub-hosted runners and does not replace the real
-`macos-latest` test job. The job uploads its executable list, test output and
-runner diagnostics as the `darling-trial-results` artifact, including when a
-setup or build step fails. Darling's user namespaces and overlayfs requirements
-may not be available on the runner.
+GitHub's blocking `test-darling` job cross-compiles Rust tests for
+`x86_64-apple-darwin` with cargo-zigbuild and runs them single-threaded under
+[Darling](https://github.com/darlinghq/darling) in a pinned Docker image on
+`ubuntu-24.04`. On pushes and PRs it stands in for `macos-latest`, which still
+runs on the weekly schedule and manual dispatch. Gitea CI remains Linux-only.
 
-Darling runs Intel (`x86_64`) macOS binaries, not Apple Silicon (`arm64`). Linux
-filesystems are commonly case-sensitive, unlike default macOS volumes, and
-Darling's emulated OS facilities such as kqueue and FSEvents can behave
-differently from real macOS. Passing here does not establish macOS compatibility.
-The Gitea test job is Linux-only and uses different runner setup; this trial is
-not mirrored there.
+The smoke step creates and checks the workspace symlink **inside Darling** before
+running tests. Cargo embeds absolute workspace paths in `CARGO_BIN_EXE_*`, which
+the broker CLI tests use to spawn the binary. Darling exposes the container's
+files under `/Volumes/SystemRoot`; writing to the overlay's upper directory
+from Linux after startup can leave the symlink invisible to the guest. Build,
+smoke, and test diagnostics are uploaded as `darling-trial-results`.
+
+Known gaps live in [`scripts/ci/darling_skip.toml`](../scripts/ci/darling_skip.toml).
+Native macOS remains the authority for Apple Silicon, filesystem and kernel
+behaviour. See [Darling toolchain updates](darling-updates.md) for image upkeep.
 
 ## Nushell scripts
 
@@ -80,9 +81,3 @@ just release <version>   # preflight + bump + quality gate + tag + push
 
 See the [`justfile`](../justfile) for the multi-remote (GitHub + Gitea) workflow: `just bump`, `just release-all`,
 `just sync-gitea`, `just migrate-gitea`, …
-
-### Darling as the macOS stand-in
-
-On pushes and pull requests the native `macos-latest` runner is skipped; `test-darling` (ubuntu-24.04) cross-compiles the `x86_64-apple-darwin` tests with cargo-zigbuild and runs them under Darling, single-threaded. The weekly schedule and manual (`workflow_dispatch`) runs still use the real macOS runner, which remains the authority for arm64 and kernel behaviour.
-
-Known gaps live in `scripts/ci/darling_skip.toml` (each entry has a reason). Needs `ubuntu-24.04` and `kernel.apparmor_restrict_unprivileged_userns=0`. Details: the `mac-runner-darling` skill.

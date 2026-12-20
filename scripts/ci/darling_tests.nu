@@ -263,6 +263,26 @@ def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/da
     if $s.failed > 0 and not $allow_fail { exit 1 }
 }
 
+# Cargo embeds absolute workspace paths in CARGO_BIN_EXE_*. Create the mapping
+# through the guest mount: modifying the overlay upperdir from Linux while it
+# is mounted can leave the new symlink invisible to the guest.
+export def workspace_smoke_args [workspace: string, mounted_workspace: string]: nothing -> list<string> {
+    let script = r#'workspace=$1
+mounted_workspace=$2
+if [ -e "$workspace" ] && [ ! -L "$workspace" ]; then
+    echo "cannot map workspace over existing guest path: $workspace" >&2
+    exit 1
+fi
+mkdir -p "$(dirname "$workspace")"
+ln -sfn "$mounted_workspace" "$workspace"
+if [ ! -r "$workspace/Cargo.toml" ]; then
+    echo "workspace mapping is not readable: $workspace" >&2
+    exit 1
+fi
+uname -a'#
+    [shell /bin/sh -eu -c $script sh $workspace $mounted_workspace]
+}
+
 # Run CI with files for diagnostics: darlingserver can inherit pipes, so smoke's
 # stdin and output go to files. DPREFIX must be on an overlay-compatible filesystem.
 def "main ci" [dir: path, --no-skips, --show-output] {
@@ -279,19 +299,11 @@ def "main ci" [dir: path, --no-skips, --show-output] {
     let exes = $build.stdout | lines | where {|e| not ($e | is-empty) }
     if ($exes | is-empty) { error make --unspanned {msg: "cargo produced no test executables"} }
     let smoke_log = $dir | path join smoke.log
-    let smoke = (^bash -c 'timeout --kill-after=10 90 darling shell uname -a </dev/null >"$1" 2>&1' bash $smoke_log | complete)
+    let workspace = $env.PWD
+    let smoke_args = workspace_smoke_args $workspace $"/Volumes/SystemRoot($workspace)"
+    let smoke = (^bash -c 'log=$1; shift; exec timeout --kill-after=10 90 darling "$@" </dev/null >"$log" 2>&1' bash $smoke_log ...$smoke_args | complete)
     print (open --raw $smoke_log)
     if $smoke.exit_code != 0 { exit $smoke.exit_code }
-    # Cargo embeds absolute workspace paths in CARGO_BIN_EXE_*. Map those paths
-    # into the prefix after the smoke test has initialized it.
-    let prefix = $env.DPREFIX? | default ($env.HOME | path join .darling)
-    let workspace = $env.PWD
-    let link = $prefix | path join ($workspace | str replace -r '^/' '')
-    mkdir ($link | path dirname)
-    let mapped = (^ln -sfn $"/Volumes/SystemRoot($workspace)" $link | complete)
-    if $mapped.exit_code != 0 {
-        error make --unspanned {msg: $"could not map workspace into Darling: ($mapped.stderr | str trim)"}
-    }
     let flags = (if $no_skips { [--no-skips] } else { [] }) | append (if $show_output { [--show-output] } else { [] })
     let run = (^nu $script run ...$exes ...$flags | complete)
     $run.stdout | save -f ($dir | path join results.log)
