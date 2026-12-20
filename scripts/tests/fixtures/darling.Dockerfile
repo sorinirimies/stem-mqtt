@@ -3,7 +3,7 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive \
     PATH=/root/.cargo/bin:/opt/zig:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl git xz-utils unzip ca-certificates build-essential clang jq \
+    curl git xz-utils unzip ca-certificates build-essential clang \
     && rm -rf /var/lib/apt/lists/*
 
 # Pin the user-space tools; the release and its debs target Ubuntu noble.
@@ -21,12 +21,11 @@ RUN curl -fsSL --retry 3 https://github.com/nushell/nushell/releases/download/0.
     && tar -xzf /tmp/nu.tar.gz -C /tmp \
     && install /tmp/nu-0.116.1-x86_64-unknown-linux-musl/nu /usr/local/bin/nu \
     && rm -rf /tmp/nu*
-RUN curl -fsSL --retry 3 https://api.github.com/repos/darlinghq/darling/releases/tags/v0.1.20260608 -o /tmp/release.json \
-    && url="$(jq -er '[.assets[] | select(.name | test("^debs_.*\\.zip$")) | .browser_download_url] | if length == 1 then .[0] else error("expected one debs asset") end' /tmp/release.json)" \
-    && curl -fsSL --retry 3 "$url" -o /tmp/debs.zip \
+# A direct release asset avoids GitHub's unauthenticated REST API limit.
+RUN curl -fsSL --retry 3 https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip -o /tmp/debs.zip \
     && echo '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd  /tmp/debs.zip' | sha256sum -c - \
     && mkdir /tmp/debs && unzip -q /tmp/debs.zip -d /tmp/debs \
     && apt-get update && find /tmp/debs -name '*.deb' -print0 | xargs -0 apt-get install -y \
     && darling --version \
-    && rm -rf /tmp/debs /tmp/debs.zip /tmp/release.json /var/lib/apt/lists/*
+    && rm -rf /tmp/debs /tmp/debs.zip /var/lib/apt/lists/*
 WORKDIR /workspace

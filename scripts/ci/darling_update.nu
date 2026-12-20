@@ -15,13 +15,15 @@ def one [text: string, pattern: string, label: string]: nothing -> string {
 
 # Reject ambiguous or inconsistent repeated versions instead of rewriting a partial pin.
 export def parse_pins [text: string]: nothing -> record {
+    let darling_url = one $text '(?<value>https://github\.com/darlinghq/darling/releases/download/v[A-Za-z0-9._-]+/debs_[A-Za-z0-9._-]+\.zip) -o /tmp/debs\.zip' darling-url
+    let darling_tag = $darling_url | split row '/' | last 2 | first
     let zig = one $text 'zig-(?:x86_64-linux-)?(?<value>\d+\.\d+\.\d+)(?:-x86_64-linux)?\.tar\.xz' zig
     let zig_dir = one $text 'ziglang\.org/download/(?<value>\d+\.\d+\.\d+)/' zig-directory
     let nu_ver = one $text 'nu-(?<value>\d+\.\d+\.\d+)-x86_64-unknown-linux-musl' nushell
     let nu_release = one $text 'nushell/releases/download/(?<value>\d+\.\d+\.\d+)/' nushell-release
     if $zig != $zig_dir or $nu_ver != $nu_release { error make --unspanned {msg: 'inconsistent Dockerfile version references'} }
     {
-        darling: {version: (one $text 'darling/releases/tags/(?<value>v[^\s]+)' darling), sha256: (one $text "echo '(?<value>[0-9a-f]{64})  /tmp/debs\\.zip'" darling-hash)}
+        darling: {version: $darling_tag, url: $darling_url, sha256: (one $text "echo '(?<value>[0-9a-f]{64})  /tmp/debs\\.zip'" darling-hash)}
         zig: {version: $zig, sha256: (one $text "echo '(?<value>[0-9a-f]{64})  /tmp/zig\\.tar\\.xz'" zig-hash)}
         nushell: {version: $nu_ver, sha256: (one $text "echo '(?<value>[0-9a-f]{64})  /tmp/nu\\.tar\\.gz'" nushell-hash)}
         cargo-zigbuild: {version: (one $text 'cargo install cargo-zigbuild --version (?<value>\d+\.\d+\.\d+)' cargo-zigbuild)}
@@ -41,7 +43,7 @@ export def rewrite_pins [text: string, updates: record]: nothing -> string {
             error make --unspanned {msg: $"no valid sha256 for ($tool)"}
         }
         if $tool == darling {
-            $out = $out | str replace $"darling/releases/tags/($before.version)" $"darling/releases/tags/($new.version)"
+            $out = $out | str replace $before.url $new.url
         } else if $tool == zig {
             $out = $out | str replace --all $"download/($before.version)/" $"download/($new.version)/" | str replace --all $"zig-x86_64-linux-($before.version).tar.xz" $"zig-x86_64-linux-($new.version).tar.xz"
         } else if $tool == nushell {
@@ -194,7 +196,8 @@ def "main apply" [...tools: string, --only: string] {
             print $"Downloading ($tool) ($info.version) to establish sha256..."
             let hash = download_hash $info.url
             if $tool == zig and $hash != $info.sha256 { error make --unspanned {msg: 'Zig download does not match published shasum'} }
-            {version: $info.version, sha256: $hash}
+            let pin = {version: $info.version, sha256: $hash}
+            if $tool == darling { $pin | insert url $info.url } else { $pin }
         } else { {version: $info.version} }
         $updates = $updates | insert $tool $new
     }

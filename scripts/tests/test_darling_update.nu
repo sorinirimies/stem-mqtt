@@ -11,11 +11,20 @@ def "test updater: shipped Dockerfile parses and agrees with the CI Nushell pin"
     let workflow = open ($root | path join .github workflows ci.yml)
     assert equal $pins.nushell.version (repo_nu $workflow)
 }
+def "test updater: Docker build downloads the pinned Darling asset without release API metadata" [] {
+    let dockerfile = open --raw ($env.FILE_PWD | path join ../../scripts/ci/darling/Dockerfile)
+    let download = $dockerfile | lines | where {|line| $line | str contains ' -o /tmp/debs.zip' } | first
+    assert ($download =~ '^RUN curl .* https://github\.com/darlinghq/darling/releases/download/v[^/\s]+/debs_[^/\s]+\.zip -o /tmp/debs\.zip')
+    assert not ($dockerfile | str contains 'api.github.com/repos/darlinghq/darling/releases')
+    assert ($dockerfile | str contains "  /tmp/debs.zip' | sha256sum -c -")
+}
+
 def latest [] { {darling: {version: v0.1.20260608}, zig: {version: '0.14.1'}, nushell: {version: '0.116.1'}, cargo-zigbuild: {version: '0.25.0'}, rust: {version: '1.100.1'}} }
 
 def "test updater: parses all pins and hashes" [] {
     let p = parse_pins (fixture)
     assert equal $p.darling.version 'v0.1.20260608'
+    assert equal $p.darling.url 'https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip'
     assert equal $p.zig.version '0.14.1'
     assert equal $p.nushell.version '0.116.1'
     assert equal $p.rust.version '1.100.1'
@@ -30,7 +39,7 @@ def "test updater: malformed or inconsistent pins fail closed" [] {
     assert error { parse_pins ((fixture) | str replace '27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd' 'bad') }
 }
 def "test updater: rewrite all pins, then idempotent" [] {
-    let updates = {darling: {version: 'v0.1.3', sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}, zig: {version: '0.15.2', sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'}, nushell: {version: '0.117.0', sha256: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'}, cargo-zigbuild: {version: '0.25.1'}, rust: {version: '1.101.0'}}
+    let updates = {darling: {version: 'v0.1.3', url: 'https://github.com/darlinghq/darling/releases/download/v0.1.3/debs_noble_amd64.zip', sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}, zig: {version: '0.15.2', sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'}, nushell: {version: '0.117.0', sha256: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'}, cargo-zigbuild: {version: '0.25.1'}, rust: {version: '1.101.0'}}
     let out = rewrite_pins (fixture) $updates
     assert equal (parse_pins $out) $updates
     assert ($out | str contains '/tmp/nu-0.117.0-x86_64-unknown-linux-musl/nu')
@@ -40,6 +49,8 @@ def "test updater: rewrite all pins, then idempotent" [] {
 def "test updater: reject missing hash and partial rewrite" [] {
     assert error { rewrite_pins (fixture) {zig: {version: '1.2.3', sha256: 'bad'}} }
     assert error { rewrite_pins (fixture) {wat: {version: '1'}} }
+    let bad_darling = {version: 'v0.1.3', url: 'https://github.com/darlinghq/darling/releases/download/v0.1.4/debs_noble.zip', sha256: ('a' | fill -w 64 -c a)}
+    assert error { rewrite_pins (fixture) {darling: $bad_darling} }
     let old_style = (fixture) | str replace 'zig-x86_64-linux-0.14.1.tar.xz' 'zig-0.14.1-x86_64-linux.tar.xz'
     assert error { rewrite_pins $old_style {zig: {version: '0.15.0', sha256: 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd'}} }
 }
@@ -131,7 +142,12 @@ fi
     r#'
 #!/bin/sh
 case "$*" in
-  *darlinghq*) printf '%s' '{"tag_name":"v0.1.20260608","assets":[{"name":"debs_1.zip","browser_download_url":"https://example.invalid/debs.zip"}]}' ;;
+  *darlinghq*)
+    if [ "$NEW_DARLING" = yes ]; then
+      printf '%s' '{"tag_name":"v0.1.3","assets":[{"name":"debs_noble_amd64.zip","browser_download_url":"https://github.com/darlinghq/darling/releases/download/v0.1.3/debs_noble_amd64.zip"}]}'
+    else
+      printf '%s' '{"tag_name":"v0.1.20260608","assets":[{"name":"debs_20260608.zip","browser_download_url":"https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip"}]}'
+    fi ;;
   *) echo offline >&2; exit 1 ;;
 esac
 '# | str trim -l | save -f ($bin | path join gh)
@@ -146,5 +162,11 @@ esac
     assert ((open --raw $summary) | str contains '| zig |')
     let strict = with-env {PATH: ([$bin] | append $env.PATH)} { ^nu $script check --strict | complete }
     assert equal $strict.exit_code 1
+    let darling = with-env {PATH: ([$bin] | append $env.PATH), NEW_DARLING: yes} { ^nu $script apply --only darling | complete }
+    assert equal $darling.exit_code 0 $darling.stderr
+    let pin = (parse_pins (open --raw $dfile)).darling
+    assert equal $pin.version 'v0.1.3'
+    assert equal $pin.url 'https://github.com/darlinghq/darling/releases/download/v0.1.3/debs_noble_amd64.zip'
+    assert equal $pin.sha256 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     rm -rf $dir
 }
