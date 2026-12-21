@@ -47,14 +47,14 @@ jobs:
         run: nu scripts/ci/darling_tests.nu docker darling-update-results --rebuild
       - name: Upload verification logs
         if: ${{ always() && steps.pins.outputs.changed == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: darling-update-results
           path: darling-update-results/
           if-no-files-found: warn
       - name: Upload verified pin change
         if: steps.pins.outputs.changed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: darling-pin-change
           path: ${{ runner.temp }}/darling.patch

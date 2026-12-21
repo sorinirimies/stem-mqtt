@@ -121,7 +121,7 @@ jobs:
 
       - name: Upload Darling trial results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: darling-trial-results
           path: darling-trial/

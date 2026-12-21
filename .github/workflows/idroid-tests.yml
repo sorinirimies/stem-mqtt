@@ -15,7 +15,7 @@ jobs:
           targets: aarch64-apple-ios
       - uses: hustcer/setup-nu@v3
       - run: nu scripts/ci/idroid_tests.nu build bundle
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ios-tests
           path: bundle
