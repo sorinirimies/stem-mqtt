@@ -127,4 +127,28 @@ def "test darling tests: run_one kills a hung launcher and its children, no 24 m
     rm $l
 }
 
+# A launcher can exit while a guest child remains alive in the same process group.
+# Such a child can interfere with the next attempt even though run_one has returned.
+def "test darling tests: completed launcher does not leave children for the next run" [] {
+    let scratch = (mktemp -d -t darling-child-XXXXXX)
+    let launcher = ($scratch | path join launcher)
+    '#!/bin/sh
+(sleep 3; touch "$1") &
+case "$1" in */failure) exit 3 ;; *) exit 0 ;; esac
+' | save -f $launcher
+    chmod +x $launcher
+    let success_marker = ($scratch | path join success)
+    let failure_marker = ($scratch | path join failure)
+    let success = run_one $success_marker [] 1 5 --launcher $launcher
+    let failure = run_one $failure_marker [] 1 5 --launcher $launcher
+    sleep 4sec
+    let success_leaked = ($success_marker | path exists)
+    let failure_leaked = ($failure_marker | path exists)
+    rm -rf $scratch
+    assert equal $success.exit_code 0
+    assert equal $failure.exit_code 3
+    assert (not $success_leaked) "successful launcher child survived into the next test run"
+    assert (not $failure_leaked) "failed launcher child survived into the next retry"
+}
+
 def main [] { run-tests }

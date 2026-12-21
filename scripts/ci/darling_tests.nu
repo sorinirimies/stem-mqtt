@@ -192,8 +192,8 @@ export def binary_skipped [exe: string, file: path]: nothing -> bool {
 }
 
 # Run one test binary under Darling in its own session (setsid), output to files, and kill the
-# whole process group on timeout. A plain `timeout` only signals `darling`: its mldr children
-# keep the output pipe open and `complete` then waits for them forever (seen: a 24 minute hang).
+# whole process group on completion or timeout. A plain `timeout` only signals `darling`: its
+# mldr children can outlive it and contaminate subsequent runs or hold output pipes open.
 export def run_one [abs: string, skips: list<string>, threads: int, secs: int, --launcher: string = "darling"]: nothing -> record {
     let out = (mktemp -t darling-out-XXXXXX)
     let err = (mktemp -t darling-err-XXXXXX)
@@ -214,7 +214,11 @@ while kill -0 $pid 2>/dev/null; do
   fi
   sleep 1; n=$((n+1))
 done
-wait $pid; echo $?'#
+wait $pid; code=$?
+# The launcher may exit while descendants remain. Do not let them leak into the next test.
+kill -KILL -- -$pid 2>/dev/null
+pkill -KILL -s $pid 2>/dev/null
+echo "$code"'#
     # Darling can exit during a panic before libtest flushes its captured output.
     let code = (^bash -c $script bash $out $err ($secs | into string) $launcher $abs --nocapture --test-threads ($threads | into string) ...$skips | str trim | into int)
     let r = { exit_code: $code, stdout: (open --raw $out), stderr: (open --raw $err) }

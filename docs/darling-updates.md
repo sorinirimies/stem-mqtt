@@ -12,6 +12,14 @@ enabled; branch protection still applies. The publish job uses the repository's
 `GH_PAT` secret to trigger normal PR CI. The Docker job has no PAT. Other
 versions and the skip list are not auto-updated.
 
+The test runner cleans up the launcher's process group after a normal exit as well
+as on timeout, so guest children in that group cannot leak into subsequent runs.
+This was verified with a local fake launcher, not with Darling itself. It is not a
+confirmed fix for the blocking-client TLS stalls in run `50647793244`: those
+need a hosted Darling reproduction, with the three stalled tests exercised without
+additional skips, before its effect can be established. Native macOS still covers
+those tests.
+
 Gitea CI is Linux-only and does not run Darling or a second Darling updater.
 Gitea copies receive pin changes when synced from GitHub.
 
