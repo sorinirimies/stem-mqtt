@@ -1126,7 +1126,7 @@ jobs:
 
       - name: Restore generator cache
         if: env.HAS_TOKEN == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.bindgens
           key: bindgens-${{ matrix.language }}-${{ hashFiles('scripts/bindings/spec.nu', 'packaging/haskell/uniffi-bindgen-haskell.patch') }}
