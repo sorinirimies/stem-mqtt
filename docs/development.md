@@ -42,8 +42,8 @@ package. A weekly scheduled run catches upstream generator drift.
 GitHub's blocking `test-darling` job cross-compiles Rust tests for
 `x86_64-apple-darwin` with cargo-zigbuild and runs them single-threaded under
 [Darling](https://github.com/darlinghq/darling) in a pinned Docker image on
-`ubuntu-24.04`. On pushes and PRs it stands in for `macos-latest`, which still
-runs on the weekly schedule and manual dispatch. Gitea CI remains Linux-only.
+`ubuntu-24.04`. It stands in for native macOS on all GitHub CI events,
+including manual dispatch. Gitea CI remains Linux-only.
 
 The smoke step creates and checks the workspace symlink **inside Darling** before
 running tests. Cargo embeds absolute workspace paths in `CARGO_BIN_EXE_*`, which
@@ -53,8 +53,9 @@ from Linux after startup can leave the symlink invisible to the guest. Build,
 smoke, and test diagnostics are uploaded as `darling-trial-results`.
 
 Known gaps live in [`scripts/ci/darling_skip.toml`](../scripts/ci/darling_skip.toml).
-Native macOS remains the authority for Apple Silicon, filesystem and kernel
-behaviour. See [Darling toolchain updates](darling-updates.md) for image upkeep.
+CI does not cover Apple Silicon or native macOS filesystem and kernel behaviour;
+test on native macOS separately when needed. See [Darling toolchain updates](darling-updates.md)
+for image upkeep.
 
 ## Nushell scripts
 

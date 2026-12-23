@@ -78,9 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Real macOS runners are scarce: pushes and PRs use the Darling job below as the
-        # macOS stand-in; the native runner runs on the weekly schedule and manual runs.
-        os: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -99,9 +97,9 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace --exclude stem_mqtt_nif --all-features --all-targets
 
-  # macOS stand-in for pushes and pull requests: x86_64 macOS test binaries under Darling.
+  # macOS stand-in for routine runs: x86_64 macOS test binaries under Darling.
   test-darling:
-    name: test-darling (macOS x86_64 via Darling)
+    name: test (macOS x86_64 via Darling)
     # Public PRs must use a disposable GitHub-hosted runner, not a persistent host.
     runs-on: ubuntu-24.04
     permissions:

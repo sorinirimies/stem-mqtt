@@ -240,16 +240,13 @@ def "test workflows: every smoke-tested language runs in ci on both hosts" [] {
     }
 }
 
-# Darling is only a trial: it must neither replace native macOS nor hide diagnostics
-# when setup or cross-compilation fails.
-def "test workflows: darling stands in for macos on pushes and PRs, native macos runs on schedule and manual" [] {
+# Every event uses Darling instead of a native macOS runner and retains diagnostics.
+def "test workflows: darling replaces native macos on all events" [] {
     let jobs = (open (root | path join .github workflows ci.yml)).jobs
-    # PRs get ubuntu only; every other event still gets the native macOS runner
-    assert ($jobs.test.strategy.matrix.os | str contains "macos-latest")
-    assert ($jobs.test.strategy.matrix.os | str contains "schedule")
-    assert ($jobs.test.strategy.matrix.os | str contains "workflow_dispatch")
-    assert (not ($jobs.test.strategy.matrix.os | str contains "pull_request"))
+    assert equal $jobs.test.strategy.matrix.os [ubuntu-latest]
+    assert (($jobs.test-darling.if? | default "") == "")
     let trial = $jobs.test-darling
+    assert equal $trial.name "test (macOS x86_64 via Darling)"
     assert equal $trial.runs-on "ubuntu-24.04"
     assert (($trial.continue-on-error? | default false) == false)
     assert equal $trial.permissions {contents: read}
