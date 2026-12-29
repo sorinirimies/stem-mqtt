@@ -136,14 +136,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Temporary: newer nightly fails to compile transitive asn1-rs 0.7.2 (E0308).
+      # Remove this pin when upstream resolves the incompatibility.
       - name: Install Rust nightly
         run: |
           for attempt in 1 2 3 4 5; do
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --default-toolchain nightly && break
+              | sh -s -- -y --default-toolchain nightly-2026-12-01 && break
             echo "rustup install failed (attempt $attempt); retrying in 20s"; sleep 20
           done
           [ -x "$HOME/.cargo/bin/cargo" ] || { echo "rustup could not be installed"; exit 1; }
+          "$HOME/.cargo/bin/rustup" toolchain install nightly-2026-12-01 --profile minimal
+          "$HOME/.cargo/bin/rustup" override set nightly-2026-12-01
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - uses: Swatinem/rust-cache@v2

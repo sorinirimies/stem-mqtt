@@ -159,8 +159,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Temporary: newer nightly fails to compile transitive asn1-rs 0.7.2 (E0308).
+      # Remove this pin when upstream resolves the incompatibility.
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-01
 
       - uses: Swatinem/rust-cache@v2
 
