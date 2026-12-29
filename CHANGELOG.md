@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.4] - 2026-12-29
+### 🐛 Bug Fixes
+- map Cargo workspace paths inside Darling
+- download Darling from its pinned release asset
+- clean up Darling children after launcher exit
+- pin docs nightly around asn1-rs regression
+### 📚 Documentation
+- show downloads per registry in the README
+- one package table with version, downloads and docs
+- per-package cached download badges, total over all languages, guide links
+- skill renamed to mac-runner-darling
+### 🔄 CI
+- experimental run of the iOS test binaries on iDroid's ikernel
+- run macOS tests under Darling on PRs (stand-in for scarce macOS runners) (#23)
+- native macOS only on schedule and manual runs; pushes use Darling
+- retry a Darling binary up to 3 times; flakes are logged as warnings
+- kill a hung Darling binary and its children (24 min hang), with tests
+- verify and auto-merge Darling release updates
+- bump actions/upload-artifact from 4 to 7 (#24)
+- bump actions/cache from 4 to 6 (#25)
+- bump actions/download-artifact from 4 to 8 (#26)
+**Full Changelog**: https://github.com/sorinirimies/stem-mqtt/compare/v0.10.3...v0.10.4
 ## [0.10.3] - 2026-12-14
 ### 🐛 Bug Fixes
 - explicit ring provider for the rustls client config (builder() is deprecated); update deps
