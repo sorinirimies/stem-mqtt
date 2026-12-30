@@ -179,7 +179,7 @@ jobs:
           path: |
             mqtt-broker-*.tar.gz
             mqtt-broker-*.zip
-          retention-days: 1
+          retention-days: 30
 
   # ── 3. mqtt-client native library (cdylib + staticlib), standalone ──────────
   # Same target matrix as mqtt-broker, but packages the client's compiled
@@ -273,7 +273,7 @@ jobs:
           path: |
             mqtt-client-*.tar.gz
             mqtt-client-*.zip
-          retention-days: 1
+          retention-days: 30
 
   # ── 3b. Precompiled NIFs for the stem_mqtt Hex package (crates/mqtt-beam) ─────
   # Named as RustlerPrecompiled expects; attached to the release by the release job
@@ -321,7 +321,7 @@ jobs:
         with:
           name: nif-${{ matrix.target }}
           path: "*stem_mqtt_nif-v*.tar.gz"
-          retention-days: 1
+          retention-days: 30
 
   # ── 4. UniFFI source bindings (official backends, C, C++, Zig, Lua) ──────────
   bindings:
@@ -379,7 +379,7 @@ jobs:
           name: bindings-${{ matrix.language }}
           path: bindings-${{ matrix.language }}.zip
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
 
   # ── 5. Python wheels (client + broker, desktop platforms) ─────────────────────
   build-python:
@@ -412,7 +412,7 @@ jobs:
           name: python-${{ matrix.crate }}-${{ matrix.runner }}
           path: target/wheels/*.whl
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
 
   test-python:
     name: Test Python wheels — ${{ matrix.runner }}
@@ -535,7 +535,7 @@ jobs:
             stem-mqtt-kotlin-*.jar
             stem-mqtt-android-*.aar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
 
   # ── 7. GitHub Release ──────────────────────────────────────────────────────────
   release:
@@ -918,7 +918,7 @@ jobs:
           name: stage-${{ matrix.language }}-${{ matrix.runner }}
           path: dist/${{ matrix.language }}
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
 
   publish-github-packages:
     name: Publish ${{ matrix.language }} to GitHub Packages

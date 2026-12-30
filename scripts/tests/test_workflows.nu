@@ -72,6 +72,17 @@ def "test workflows: staging dart installs the dart sdk" [] {
     assert equal ($dart | first | get if) "matrix.language == 'dart'"
 }
 
+# Regression: rerunning v0.10.4 after one day lost every Python wheel artifact.
+def "test workflows: release artifacts survive delayed reruns" [] {
+    let jobs = (open (root | path join .github workflows release.yml)).jobs
+    let uploads = $jobs | values | each {|j| $j.steps? | default [] } | flatten | where {|s| ($s.uses? | default "") starts-with "actions/upload-artifact@" }
+    assert ($uploads | is-not-empty)
+    for upload in $uploads {
+        let days = $upload.with?.retention-days? | default 90
+        assert ($days >= 30) $"release artifact ($upload.with.name? | default 'unnamed') expires before delayed reruns"
+    }
+}
+
 # A newer release run cancelled v0.4.1 mid-run; releases queue instead.
 def "test workflows: releases are never cancelled" [] {
     for wf in (workflows | where {|p| ($p | path basename) == "release.yml" }) {

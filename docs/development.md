@@ -82,3 +82,8 @@ just release <version>   # preflight + bump + quality gate + tag + push
 
 See the [`justfile`](../justfile) for the multi-remote (GitHub + Gitea) workflow: `just bump`, `just release-all`,
 `just sync-gitea`, `just migrate-gitea`, …
+
+GitHub release build artifacts are retained for 30 days to support delayed job reruns.
+After they expire, rerun the complete workflow to rebuild artifacts; rerunning only a
+failed consumer cannot restore them. A manual release can select a fixed `source` ref
+while retaining the original tag, provided the workspace version still matches.
