@@ -1825,3 +1825,43 @@ test "MQTT 5 bridge explicit expiry appears in its CONNECT write" {
         assert(seconds == 60u32)
     }
 }
+
+test "MQTT 5 session expiry controls real broker resumption through Blood" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let publisher = f_Client_new("127.0.0.1", port, "blood-expiry-publisher", true, 1u32)?
+        defer close_client_quiet(move publisher)
+        f_Client_connect(publisher)?
+        for variant in 0..3u64 {
+            let id = if variant == 0 { "blood-expiry-default" } else if variant == 1 { "blood-expiry-zero" } else { "blood-expiry-positive" }
+            let topic = if variant == 0 { "blood/expiry/default" } else if variant == 1 { "blood/expiry/zero" } else { "blood/expiry/positive" }
+            let options = f_client_options("127.0.0.1", port, id, true, 4u32)?
+            options.f_clean_start = false
+            let client = f_Client_with_options(options)?
+            defer close_client_quiet(move client)
+            if variant == 1 { f_Client_set_session_expiry_interval(client, .Some(0u32))? }
+            if variant == 2 { f_Client_set_session_expiry_interval(client, .Some(60u32))? }
+            let first = f_Client_connect(client)?
+            assert(!first.f_session_present)
+            assert(f_Client_subscribe(client, topic, 1u8)? == 1)
+            f_Client_disconnect(client)?
+            let second = f_Client_connect(client)?
+            assert(second.f_session_present == (variant == 2))
+            let payload = Vec.new<u8>(); payload.push(42u8)
+            f_Client_publish(publisher, topic, payload, 1u8, false)?
+            let received = f_Client_next_message(client, if variant == 2 { 2000u32 } else { 200u32 })?
+            if variant == 2 {
+                let .Some(message) = received else { assert(false); return }
+                assert(message.f_topic == topic && message.f_payload.len() == 1 && message.f_payload.view_of()[0] == 42u8)
+            } else {
+                assert(received is .None)
+            }
+            f_Client_disconnect(client)?
+        }
+        f_Client_disconnect(publisher)?
+        f_Broker_stop(broker)?
+    }
+}
