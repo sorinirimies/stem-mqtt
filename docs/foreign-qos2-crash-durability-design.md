@@ -8,10 +8,20 @@ claim of crash recovery.
 
 A private, Linux-only append-only journal experiment exists in
 `foreign_qos2_journal.rs`; it is not wired to the session, not exposed to Blood,
-and has no compaction. Its strict truncation handling, advisory locking and
-synchronization are preliminary and require independent review. It does not
-provide durable MQTT recovery, application acknowledgement, rollback
-protection or a production storage guarantee.
+and has no compaction. First creation is exclusive and uses mode 0600 (subject
+to umask); recovery is a separate open-existing operation that never creates a
+missing file. An incomplete first creation fails closed. The parent directory
+must already be durably linked, under exclusive application control. Creator
+locking can block. Recovery after an unclean exit or I/O error requires an
+independent storage remediation/revalidation, explicitly asserted by its
+caller; the assertion itself is not evidence that recovery is safe. Reading
+cached bytes or syncing a newly opened descriptor does not repair Linux
+writeback EIO. After fork, a child must close inherited journal descriptors:
+they retain the shared open-file-description lock, and copied PID-fenced
+journal state may not be used. The current PID test simulates a mismatch; it is
+not an actual-fork test. These preliminary measures require independent review.
+They do not provide durable MQTT recovery, application acknowledgement,
+rollback protection or a production storage guarantee.
 
 ## Objective and limits
 
