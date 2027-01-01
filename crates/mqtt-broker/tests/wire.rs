@@ -239,6 +239,7 @@ async fn retain_handling_controls_retained_delivery() {
 struct HeldWillObserver {
     entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     release: Mutex<std::sync::mpsc::Receiver<()>>,
+    released: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
 }
 
 impl mqtt_broker::MqttMessageObserver for HeldWillObserver {
@@ -247,58 +248,99 @@ impl mqtt_broker::MqttMessageObserver for HeldWillObserver {
             if let Some(entered) = self.entered.lock().unwrap().take() {
                 let _ = entered.send(());
             }
-            let _ = self
+            // Bound the synchronous callback even if the async test fails.
+            // Report whether release was explicit, so a timeout cannot make
+            // the test pass after the callback already resumed.
+            let released = self
                 .release
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5));
+                .recv_timeout(Duration::from_secs(30))
+                .is_ok();
+            if let Some(done) = self.released.lock().unwrap().take() {
+                let _ = done.send(released);
+            }
         }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn admitted_will_callback_may_complete_after_broker_restart() {
-    let (b, port) = start(|_| {}).await;
+    let (b, port) = timeout(Duration::from_secs(5), start(|_| {}))
+        .await
+        .expect("initial broker start timed out");
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (released_tx, released_rx) = tokio::sync::oneshot::channel();
     b.set_message_observer(Arc::new(HeldWillObserver {
         entered: Mutex::new(Some(entered_tx)),
         release: Mutex::new(release_rx),
+        released: Mutex::new(Some(released_tx)),
     }));
-    let dying = Raw::connect_with(
-        port,
-        "dying",
-        Some(Will {
-            topic: "lwt/committed".into(),
-            payload: Bytes::from_static(b"gone"),
-            qos: QoS::AtMostOnce,
-            retain: false,
-            properties: Properties::new(),
-            delay_interval: 0,
-        }),
+    let dying = timeout(
+        Duration::from_secs(5),
+        Raw::connect_with(
+            port,
+            "dying",
+            Some(Will {
+                topic: "lwt/committed".into(),
+                payload: Bytes::from_static(b"gone"),
+                qos: QoS::AtMostOnce,
+                retain: false,
+                properties: Properties::new(),
+                delay_interval: 0,
+            }),
+        ),
     )
-    .await;
+    .await
+    .expect("will client handshake timed out");
     drop(dying);
     timeout(Duration::from_secs(5), entered_rx)
         .await
-        .unwrap()
+        .expect("will observer was not entered after peer close")
+        .expect("will observer dropped entry signal");
+    timeout(Duration::from_secs(5), b.stop())
+        .await
+        .expect("broker stop blocked by will callback")
         .unwrap();
-    b.stop().await.unwrap();
-    b.start().await.unwrap();
-    let mut watcher = Raw::connect(b.bound_port().unwrap(), "new-watcher").await;
-    watcher
-        .send(subscribe(
+    timeout(Duration::from_secs(5), b.start())
+        .await
+        .expect("broker restart blocked by will callback")
+        .unwrap();
+    let mut watcher = timeout(
+        Duration::from_secs(5),
+        Raw::connect(b.bound_port().unwrap(), "new-watcher"),
+    )
+    .await
+    .expect("watcher handshake timed out after restart");
+    timeout(
+        Duration::from_secs(5),
+        watcher.send(subscribe(
             1,
             vec![SubscribeFilter::new("lwt/committed", QoS::AtMostOnce)],
-        ))
-        .await;
+        )),
+    )
+    .await
+    .expect("watcher subscribe write timed out");
     assert!(matches!(watcher.recv().await, Some(Packet::SubAck(_))));
-    release_tx.send(()).unwrap();
+    release_tx
+        .send(())
+        .expect("will observer already stopped waiting");
+    assert!(
+        timeout(Duration::from_secs(5), released_rx)
+            .await
+            .expect("will observer did not report release")
+            .expect("will observer dropped release result"),
+        "will observer timed out before explicit release"
+    );
     let Some(Packet::Publish(message)) = watcher.recv().await else {
         panic!("expected committed will")
     };
     assert_eq!(&message.payload[..], b"gone");
-    b.stop().await.unwrap();
+    timeout(Duration::from_secs(5), b.stop())
+        .await
+        .expect("final broker stop timed out")
+        .unwrap();
 }
 
 #[tokio::test]
