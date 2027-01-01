@@ -650,7 +650,9 @@ impl SessionRegistry {
 
     /// Resend MQTT 3.1.1 outgoing QoS 1/2 packets awaiting an acknowledgement
     /// for longer than `min_age`. PUBLISH carries DUP=1; PUBREL is unchanged.
-    /// MQTT 5 skips this sweep and replays only on session resume.
+    /// MQTT 5 skips this sweep and replays only on session resume. During
+    /// backlog replay, only entries sent on the current generation are due;
+    /// reaping entries wakes the pump so it can admit a queued front.
     /// Packets that have already been retried [`MAX_REDELIVERY_ATTEMPTS`]
     /// times are dropped instead (best-effort QoS beyond that point, to
     /// bound memory for a peer that's gone for good but whose session
@@ -662,25 +664,41 @@ impl SessionRegistry {
         let sessions = self.sessions.read_safe();
         for session in sessions.values() {
             let mut guard = session.lock_safe();
-            if !guard.delivery_ready() || guard.version.is_v5() {
+            if guard.version.is_v5() {
                 continue;
             }
+            let Some(generation) = guard
+                .conn
+                .as_ref()
+                .filter(|conn| !conn.delivery_failed)
+                .map(|conn| conn.id)
+            else {
+                continue;
+            };
+            let mut expired = Vec::new();
             let due: Vec<(u16, PendingRedelivery)> = guard
                 .pending_redelivery
                 .iter_mut()
+                .filter(|(_, entry)| entry.sent_generation == Some(generation))
                 .filter(|(_, entry)| now.duration_since(entry.last_sent) >= min_age)
                 .filter_map(|(id, entry)| {
                     if entry.attempts >= MAX_REDELIVERY_ATTEMPTS {
-                        return None; // reaped below instead of resent
+                        expired.push(*id);
+                        return None;
                     }
                     entry.attempts += 1;
                     entry.last_sent = now;
                     Some((*id, entry.kind.clone()))
                 })
                 .collect();
-            guard
-                .pending_redelivery
-                .retain(|_, entry| entry.attempts < MAX_REDELIVERY_ATTEMPTS);
+            for id in &expired {
+                guard.pending_redelivery.remove(id);
+            }
+            if !expired.is_empty()
+                && let Some(conn) = &guard.conn
+            {
+                conn.wake.notify_one();
+            }
 
             for (packet_id, kind) in due {
                 let packet = match kind {
@@ -689,12 +707,11 @@ impl SessionRegistry {
                     }
                     PendingRedelivery::PubRel => Packet::PubRel(SimpleAck::success(packet_id)),
                 };
-                let generation = guard.conn.as_ref().map(|conn| conn.id);
                 if guard.send_packet(&packet)
                     && let Some(entry) = guard.pending_redelivery.get_mut(&packet_id)
                 {
                     entry.enqueued = true;
-                    entry.sent_generation = generation;
+                    entry.sent_generation = Some(generation);
                 }
             }
         }
@@ -1424,6 +1441,187 @@ mod tests {
             peer.shutdown_rx.try_recv(),
             Ok(ShutdownReason::DeliveryFailure)
         );
+    }
+
+    #[tokio::test]
+    async fn mqtt311_full_replay_window_retries_sent_entries_and_wakes_on_expiry() {
+        let registry = SessionRegistry::new();
+        let (mut req, mut peer) = request("full-v311", false, 0);
+        req.version = MqttVersion::V311;
+        let outbound = crate::session::ConnectionOutbound::new(
+            "full-v311".into(),
+            req.sender.clone(),
+            req.budget.clone(),
+            req.version,
+        );
+        let attached = registry.attach(req).unwrap();
+        let wake = registry
+            .replay_wake_for("full-v311", attached.conn_id)
+            .unwrap();
+        let old = Instant::now() - Duration::from_secs(2);
+        registry.with_session("full-v311", |s| {
+            for id in 1..=u16::MAX {
+                s.pending_redelivery.insert(
+                    id,
+                    RedeliveryEntry {
+                        kind: PendingRedelivery::Publish(message("t", QoS::AtLeastOnce)),
+                        attempts: if id == 2 { MAX_REDELIVERY_ATTEMPTS } else { 0 },
+                        last_sent: if id <= 2 { old } else { Instant::now() },
+                        order: u64::from(id),
+                        enqueued: true,
+                        sent_generation: if id == 2 {
+                            None
+                        } else {
+                            Some(attached.conn_id)
+                        },
+                    },
+                );
+            }
+            s.enqueue_offline(message("queued", QoS::AtLeastOnce));
+        });
+        assert_eq!(
+            registry.with_session("full-v311", |s| s.delivery_ready()),
+            Some(false)
+        );
+        registry.retry_pending(Duration::from_secs(1));
+        let bytes = peer
+            .writer_rx
+            .try_recv()
+            .expect("already replayed entry must retry while replay is blocked");
+        let mut frame = bytes::BytesMut::from(&bytes[..]);
+        assert!(
+            matches!(Packet::decode(&mut frame, MqttVersion::V311).unwrap(), Some(Packet::Publish(p)) if p.packet_id == Some(1) && p.dup)
+        );
+        assert!(
+            peer.writer_rx.try_recv().is_err(),
+            "not-yet-replayed entry must not be retried"
+        );
+        assert_eq!(
+            registry.with_session("full-v311", |s| s
+                .pending_redelivery
+                .get(&2)
+                .map(|e| e.attempts)),
+            Some(Some(MAX_REDELIVERY_ATTEMPTS)),
+            "unsent current-generation entry must not be reaped"
+        );
+        let Some(ReplayStep::Send(frame)) = registry.next_replay_for("full-v311", attached.conn_id)
+        else {
+            panic!("expected unreplayed entry")
+        };
+        assert!(matches!(&frame.packet, Packet::Publish(p) if p.packet_id == Some(2)));
+        let reserved = outbound.reserve_packet(&frame.packet).await.unwrap();
+        assert!(registry.commit_replay_for("full-v311", attached.conn_id, &frame, reserved));
+        assert!(peer.writer_rx.try_recv().is_ok());
+        assert!(matches!(
+            registry.next_replay_for("full-v311", attached.conn_id),
+            Some(ReplayStep::Wait)
+        ));
+        assert_eq!(
+            registry.with_session("full-v311", |s| s.queued.len()),
+            Some(1)
+        );
+        registry.with_session("full-v311", |s| {
+            let entry = s.pending_redelivery.get_mut(&1).unwrap();
+            entry.attempts = MAX_REDELIVERY_ATTEMPTS;
+            entry.last_sent = old;
+        });
+        let notification = wake.notified();
+        tokio::pin!(notification);
+        notification.as_mut().enable();
+        registry.retry_pending(Duration::from_secs(1));
+        assert!(
+            peer.writer_rx.try_recv().is_err(),
+            "expired entry must not enqueue a stale retry before its packet ID is reused"
+        );
+        tokio::time::timeout(Duration::from_secs(1), &mut notification)
+            .await
+            .expect("expiry freeing an ID must wake replay");
+        let Some(ReplayStep::Send(frame)) = registry.next_replay_for("full-v311", attached.conn_id)
+        else {
+            panic!("queued front should progress after timer frees an ID")
+        };
+        assert!(matches!(&frame.packet, Packet::Publish(p) if p.topic == "queued" && !p.dup));
+        assert_eq!(
+            registry.with_session("full-v311", |s| s.queued.len()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn mqtt311_final_retry_stays_tracked_until_the_next_due_sweep() {
+        let registry = SessionRegistry::new();
+        let (mut req, mut peer) = request("v311-last-retry", false, 0);
+        req.version = MqttVersion::V311;
+        let attached = registry.attach(req).unwrap();
+        registry.with_session("v311-last-retry", |s| {
+            s.pending_redelivery.insert(
+                7,
+                RedeliveryEntry {
+                    kind: PendingRedelivery::Publish(message("t", QoS::AtLeastOnce)),
+                    attempts: MAX_REDELIVERY_ATTEMPTS - 1,
+                    last_sent: Instant::now() - Duration::from_secs(2),
+                    order: 1,
+                    enqueued: true,
+                    sent_generation: Some(attached.conn_id),
+                },
+            );
+        });
+        registry.retry_pending(Duration::from_secs(1));
+        assert!(peer.writer_rx.try_recv().is_ok(), "last retry is sent");
+        assert_eq!(
+            registry.with_session("v311-last-retry", |s| s
+                .pending_redelivery
+                .get(&7)
+                .map(|e| e.attempts)),
+            Some(Some(MAX_REDELIVERY_ATTEMPTS)),
+            "final sent retry must remain tracked"
+        );
+        registry.retry_pending(Duration::from_secs(1));
+        assert_eq!(
+            registry.with_session("v311-last-retry", |s| s.pending_redelivery.contains_key(&7)),
+            Some(true),
+            "the peer gets a full retry interval to acknowledge"
+        );
+        registry.retry_pending(Duration::ZERO);
+        assert!(
+            peer.writer_rx.try_recv().is_err(),
+            "expiry must not enqueue another retry"
+        );
+        assert_eq!(
+            registry.with_session("v311-last-retry", |s| s.pending_redelivery.contains_key(&7)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn mqtt311_timer_skips_exchange_sent_on_previous_generation() {
+        let registry = SessionRegistry::new();
+        let (mut req, mut peer) = request("stale-v311", false, 0);
+        req.version = MqttVersion::V311;
+        let attached = registry.attach(req).unwrap();
+        registry.with_session("stale-v311", |s| {
+            s.pending_redelivery.insert(
+                7,
+                RedeliveryEntry {
+                    kind: PendingRedelivery::Publish(message("t", QoS::AtLeastOnce)),
+                    attempts: MAX_REDELIVERY_ATTEMPTS,
+                    last_sent: Instant::now() - Duration::from_secs(2),
+                    order: 1,
+                    enqueued: true,
+                    sent_generation: Some(attached.conn_id + 1),
+                },
+            );
+        });
+        registry.retry_pending(Duration::from_secs(1));
+        assert!(peer.writer_rx.try_recv().is_err());
+        assert_eq!(
+            registry.with_session("stale-v311", |s| s.pending_redelivery.contains_key(&7)),
+            Some(true)
+        );
+        assert!(matches!(
+            registry.next_replay_for("stale-v311", attached.conn_id),
+            Some(ReplayStep::Send(_))
+        ));
     }
 
     #[tokio::test]
