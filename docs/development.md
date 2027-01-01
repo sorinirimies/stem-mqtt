@@ -57,6 +57,15 @@ other Darling exceptions. Public-repository hosted runners are free under
 GitHub's standard runner policy; repository visibility and billing settings
 are not changed by this workflow.
 
+In run `53143943300`, Darling timed out three times even with the Will
+callback/restart test isolated, and could not unwind the intentional mutex
+poison in the owner-ID test. These two named cases also run in the mandatory
+native macOS job, with exact discovery and one-test result checks. The owner-ID
+concurrency, uniqueness, and exhaustion assertions remain a separate test
+that still runs under Darling and on Linux; the Will restart assertions are
+unchanged and also run on Linux. Other Darling exclusions are not covered by
+this targeted native job.
+
 The smoke step creates and checks the workspace symlink **inside Darling** before
 running tests. Cargo embeds absolute workspace paths in `CARGO_BIN_EXE_*`, which
 the broker CLI tests use to spawn the binary. Darling exposes the container's

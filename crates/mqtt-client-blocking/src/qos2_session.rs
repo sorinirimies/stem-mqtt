@@ -1371,6 +1371,10 @@ mod tests {
         assert_eq!(next_owner(&exhausted), Ok(u64::MAX));
         assert_eq!(next_owner(&exhausted), Err(SessionError::OwnerExhausted));
         assert_eq!(next_owner(&exhausted), Err(SessionError::OwnerExhausted));
+    }
+
+    #[test]
+    fn owner_ids_fail_closed_when_counter_mutex_is_poisoned() {
         let poisoned = Mutex::new(0);
         std::thread::scope(|scope| {
             let _ = scope

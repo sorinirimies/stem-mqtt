@@ -1,6 +1,6 @@
 # Tests skipped under Darling (macOS-on-Linux) due to documented emulator
-# limitations. Matched as libtest `--skip <substring>`. The two client auth
-# panic cases below are also mandatory on native macOS; other gaps remain as noted.
+# limitations. Matched as libtest `--skip <substring>`. The explicitly marked
+# client panic and Will restart cases also run on native macOS; other gaps remain.
 
 [[skip]]
 test = "reconnect_supervisor_retries_then_stops_on_disconnect"
@@ -45,6 +45,14 @@ why = "Darling cannot reliably unwind the intentional verifier panic; mandatory 
 [[skip]]
 test = "exchange_factory_refusal_panic_and_static_conflict_fail_closed"
 why = "Darling cannot reliably unwind the intentional factory panic; mandatory native macOS job runs it"
+
+[[skip]]
+test = "qos2_session::tests::owner_ids_fail_closed_when_counter_mutex_is_poisoned"
+why = "Darling cannot unwind the intentional mutex-poison panic; mandatory native macOS job runs it"
+
+[[skip]]
+test = "admitted_will_callback_may_complete_after_broker_restart"
+why = "Darling repeatedly hangs during this peer-close/restart test, including isolated runs; mandatory native macOS job runs it"
 
 # Whole test binaries Darling cannot start. Matched against the executable file name
 # (without the cargo hash suffix).

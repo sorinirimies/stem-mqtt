@@ -354,6 +354,49 @@ def "test workflows: native macos runs the exact darling panic exceptions" [] {
     assert (not ($skips.skip | any {|s| $nonpanic | str contains $s.test }))
 }
 
+# Only the deliberate poison and the observed Darling-incompatible Will
+# restart case move to native macOS; owner uniqueness and exhaustion stay on Darling.
+def "test workflows: native macos runs the exact poison and will exceptions" [] {
+    let wf = open (root | path join .github workflows ci.yml)
+    let job = $wf.jobs.test-macos-panic
+    assert equal $job.runs-on macos-latest
+    assert (($job.if? | default '') == '')
+    assert (($job.needs? | default []) | is-empty)
+    assert (($job.continue-on-error? | default false) == false)
+    let steps = $job.steps | where name? == 'Verify and run mutex-poison and Will restart regressions'
+    assert equal ($steps | length) 1
+    let step = $steps | first
+    assert (($step.if? | default '') == '')
+    assert (($step.continue-on-error? | default false) == false)
+    let commands = $step.run
+    let poison = 'qos2_session::tests::owner_ids_fail_closed_when_counter_mutex_is_poisoned'
+    let will = 'admitted_will_callback_may_complete_after_broker_restart'
+    assert ($commands | str contains 'set -o pipefail')
+    assert ($commands | str contains $"owner='($poison)'")
+    assert ($commands | str contains $"will='($will)'")
+    assert ($commands | str contains 'cargo test --locked -p stem-mqtt-client-blocking --all-features --lib -- --list')
+    assert ($commands | str contains 'cargo test --locked -p stem-mqtt-client-blocking --all-features --lib -- --exact "$owner"')
+    assert ($commands | str contains 'cargo test --locked -p stem-mqtt-broker --all-features --test wire -- --list')
+    assert ($commands | str contains 'cargo test --locked -p stem-mqtt-broker --all-features --test wire -- --exact "$will"')
+    assert ($commands | str contains 'grep -Fx "$owner: test"')
+    assert ($commands | str contains 'grep -Fx "$will: test"')
+    assert equal (($commands | lines | where {|line| $line | str contains "grep -E '^test result: ok\\. 1 passed; 0 failed; 0 ignored;'" }) | length) 2
+    assert (not ($commands | str contains '--skip'))
+    let skips = open (root | path join scripts ci darling_skip.toml)
+    for test in [$poison $will] {
+        assert equal (($skips.skip | where test == $test) | length) 1
+    }
+    let nonpanic = 'qos2_session::tests::owner_ids_are_unique_concurrently_and_fail_closed_at_exhaustion'
+    assert (not ($skips.skip | any {|s| $nonpanic | str contains $s.test }))
+    let owner_src = open --raw (root | path join crates mqtt-client-blocking src qos2_session.rs)
+    let will_src = open --raw (root | path join crates mqtt-broker tests wire.rs)
+    assert ($owner_src | str contains 'fn owner_ids_are_unique_concurrently_and_fail_closed_at_exhaustion()')
+    assert ($owner_src | str contains 'fn owner_ids_fail_closed_when_counter_mutex_is_poisoned()')
+    assert ($will_src | str contains $"async fn ($will)()")
+    assert (not ($owner_src | str contains '#[ignore]'))
+    assert (not ($will_src | str contains '#[ignore]'))
+}
+
 def "test workflows: darling updates require hosted verification before publishing" [] {
     let wf = open (root | path join .github workflows darling-update.yml)
     let verify = $wf.jobs.verify
