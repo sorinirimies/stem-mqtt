@@ -11,6 +11,10 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod client;
+#[doc(hidden)]
+pub mod decision_queue;
+#[doc(hidden)]
+pub mod queued_auth;
 pub mod support;
 
 /// The MQTT wire protocol codec (the `stem-mqtt-proto` crate, re-exported).
@@ -24,8 +28,9 @@ pub mod error {
 }
 
 pub use client::{
-    ConnectOptions, ConnectResult, MqttAuthHandler, MqttClient, MqttMessage, MqttMessageListener,
-    TlsOptions, WillOptions,
+    ConnectOptions, ConnectResult, MqttAuthData, MqttAuthExchange, MqttAuthExchangeFactory,
+    MqttAuthHandler, MqttAuthVerifier, MqttClient, MqttMessage, MqttMessageListener, TlsOptions,
+    WillOptions,
 };
 pub use mqtt_proto::redacted_debug;
 pub use mqtt_proto::{MqttError, MqttVersion, QoS};

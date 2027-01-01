@@ -25,12 +25,13 @@ mod tls;
 mod types;
 
 pub use types::{
-    ConnectOptions, ConnectResult, MqttAuthHandler, MqttMessage, MqttMessageListener,
-    SubscribeResult, TlsOptions, WillOptions,
+    ConnectOptions, ConnectResult, MqttAuthData, MqttAuthExchange, MqttAuthExchangeFactory,
+    MqttAuthHandler, MqttAuthVerifier, MqttMessage, MqttMessageListener, SubscribeResult,
+    TlsOptions, WillOptions,
 };
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -43,7 +44,7 @@ use crate::protocol::{
     QoS,
     ack::SimpleAck,
     packet::{AuthPacket, DisconnectPacket, Packet},
-    properties::Properties,
+    properties::{Properties, Property},
     publish::PublishPacket,
     subscribe::{SubAckReasonCode, SubscribeFilter, SubscribePacket, UnsubscribePacket},
     topic::{is_valid_filter, is_valid_topic_name},
@@ -79,9 +80,29 @@ const REASON_FAILURE_THRESHOLD: u8 = 0x80;
 /// out from `MqttClient` itself so the supervisor can hold a [`Weak`]
 /// reference to it — a *strong* `Arc` would keep the whole client (and its
 /// socket) alive forever even after the last real handle to it is dropped.
+#[derive(Default)]
+struct AuthHooks {
+    handler: Option<Arc<dyn MqttAuthHandler>>,
+    verifier: Option<Arc<dyn MqttAuthVerifier>>,
+    exchange: Option<Arc<dyn MqttAuthExchange>>,
+    factory: Option<Arc<dyn MqttAuthExchangeFactory>>,
+}
+
 struct ClientShared {
     options: ConnectOptions,
     inner: AsyncMutex<Option<Arc<Inner>>>,
+    /// Only admission is serialized; no state lock is held during handshake I/O.
+    connecting: AtomicBool,
+    /// Invalidates an uncommitted attempt when disconnect or drop wins.
+    connection_generation: Mutex<Arc<()>>,
+    connection_cancelled: tokio::sync::Notify,
+    queued_auth: Arc<
+        crate::decision_queue::DecisionQueue<
+            crate::queued_auth::Request,
+            crate::queued_auth::Response,
+        >,
+    >,
+    next_auth_attempt: AtomicU64,
     /// The registered message listener. One slot shared with every `Inner`
     /// this client ever creates, so registering it never races with
     /// `connect()` and it survives reconnects.
@@ -92,8 +113,12 @@ struct ClientShared {
     /// QoS is what was originally requested, not necessarily what was
     /// granted.
     subscriptions: Mutex<HashMap<String, QoS>>,
-    /// Answers broker challenges during MQTT 5 enhanced authentication.
-    auth_handler: Mutex<Option<Arc<dyn MqttAuthHandler>>>,
+    /// Both hooks are snapshotted together at the start of each handshake.
+    auth_hooks: Mutex<AuthHooks>,
+    /// A timed-out foreign callback retains its slot until it actually returns.
+    auth_callback_slot: Arc<tokio::sync::Semaphore>,
+    /// A legacy static initial-data value must never be written twice.
+    legacy_initial_used: AtomicBool,
     /// Set by `disconnect()` so the reconnect supervisor (if running)
     /// knows this loss was deliberate and should stop instead of
     /// reconnecting.
@@ -149,9 +174,16 @@ impl MqttClient {
             shared: Arc::new(ClientShared {
                 options,
                 inner: AsyncMutex::new(None),
+                connecting: AtomicBool::new(false),
+                connection_generation: Mutex::new(Arc::new(())),
+                connection_cancelled: tokio::sync::Notify::new(),
+                queued_auth: Arc::new(crate::decision_queue::DecisionQueue::default()),
+                next_auth_attempt: AtomicU64::new(0),
                 delivery: Arc::new(Delivery::default()),
                 subscriptions: Mutex::new(HashMap::new()),
-                auth_handler: Mutex::new(None),
+                auth_hooks: Mutex::new(AuthHooks::default()),
+                auth_callback_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                legacy_initial_used: AtomicBool::new(false),
                 user_disconnected: AtomicBool::new(false),
                 supervisor_running: AtomicBool::new(false),
             }),
@@ -166,9 +198,91 @@ impl MqttClient {
 
     /// Register the handler that answers the broker's authentication
     /// challenges when [`ConnectOptions::auth_method`] is set (MQTT 5.0
-    /// enhanced authentication). Must be set before `connect()`.
+    /// enhanced authentication). Selects legacy callback mode, clearing any
+    /// exchange for future attempts. Must be set before `connect()`.
     pub fn set_auth_handler(&self, handler: Arc<dyn MqttAuthHandler>) {
-        *self.shared.auth_handler.lock_safe() = Some(handler);
+        let old = {
+            let mut hooks = self.shared.auth_hooks.lock_safe();
+            (
+                hooks.handler.replace(handler),
+                hooks.exchange.take(),
+                hooks.factory.take(),
+            )
+        };
+        drop(old);
+    }
+
+    /// Register the final-data verifier for legacy enhanced authentication,
+    /// selecting legacy mode and clearing any exchange for future attempts.
+    /// Handler and verifier are snapshotted together at each handshake; changes
+    /// during a handshake apply later. To replace both without an intermediate
+    /// combination being observed, use [`Self::set_enhanced_auth_callbacks`].
+    pub fn set_auth_verifier(&self, verifier: Arc<dyn MqttAuthVerifier>) {
+        let old = {
+            let mut hooks = self.shared.auth_hooks.lock_safe();
+            (
+                hooks.verifier.replace(verifier),
+                hooks.exchange.take(),
+                hooks.factory.take(),
+            )
+        };
+        drop(old);
+    }
+
+    /// Atomically select legacy mode and replace both callbacks for later
+    /// handshakes. Existing handshakes keep their already-snapshotted pair.
+    pub fn set_enhanced_auth_callbacks(
+        &self,
+        handler: Arc<dyn MqttAuthHandler>,
+        verifier: Arc<dyn MqttAuthVerifier>,
+    ) {
+        let old = {
+            let mut hooks = self.shared.auth_hooks.lock_safe();
+            (
+                hooks.handler.replace(handler),
+                hooks.verifier.replace(verifier),
+                hooks.exchange.take(),
+                hooks.factory.take(),
+            )
+        };
+        drop(old);
+    }
+
+    /// Atomically install one presence-aware enhanced-auth exchange, reused
+    /// across this client's attempts, replacing other auth callbacks for future
+    /// handshakes. Its `initial` must reset state on each attempt. Do not share
+    /// a stateful instance across clients; prefer a per-attempt factory.
+    /// Requires `ConnectOptions.auth_data` to be absent: initial data comes
+    /// from the exchange. A handshake already in progress keeps its snapshot.
+    /// Calling a legacy auth setter later selects legacy mode again.
+    pub fn set_auth_exchange(&self, exchange: Arc<dyn MqttAuthExchange>) {
+        let old = {
+            let mut hooks = self.shared.auth_hooks.lock_safe();
+            (
+                hooks.exchange.replace(exchange),
+                hooks.handler.take(),
+                hooks.verifier.take(),
+                hooks.factory.take(),
+            )
+        };
+        drop(old);
+    }
+
+    /// Atomically install an exchange factory for subsequent handshakes,
+    /// replacing any direct exchange or legacy callbacks. The factory must
+    /// return a fresh, independent exchange for every attempt. Its output is
+    /// snapshotted for the entire handshake. Static `auth_data` is incompatible.
+    pub fn set_auth_exchange_factory(&self, factory: Arc<dyn MqttAuthExchangeFactory>) {
+        let old = {
+            let mut hooks = self.shared.auth_hooks.lock_safe();
+            (
+                hooks.factory.replace(factory),
+                hooks.exchange.take(),
+                hooks.handler.take(),
+                hooks.verifier.take(),
+            )
+        };
+        drop(old);
     }
 
     /// Pull-style alternative to [`set_message_listener`](Self::set_message_listener)
@@ -199,7 +313,9 @@ impl MqttClient {
 
     /// Open the TCP connection and complete the CONNECT/CONNACK handshake.
     /// Safe to call again after a connection loss (including one this
-    /// client is still in the middle of auto-reconnecting from).
+    /// client is still in the middle of auto-reconnecting from). Only one
+    /// handshake may be in flight: a concurrent call returns an error rather
+    /// than waiting. Disconnect invalidates an uncommitted attempt.
     ///
     /// If [`ConnectOptions::auto_reconnect`] is set, a background
     /// supervisor is started (once) that automatically re-runs this same
@@ -208,10 +324,7 @@ impl MqttClient {
     /// replays every topic this client is currently subscribed to.
     pub async fn connect(&self) -> MqttResult<ConnectResult> {
         self.shared.options.validate()?;
-        self.shared
-            .user_disconnected
-            .store(false, Ordering::Relaxed);
-        let result = connect_once(&self.shared).await?;
+        let result = connect_once(&self.shared, true).await?;
         if self.shared.options.auto_reconnect {
             spawn_reconnect_supervisor(&self.shared);
         }
@@ -374,8 +487,18 @@ impl MqttClient {
     /// running — this is a deliberate disconnect, not a connection loss to
     /// recover from.
     pub async fn disconnect(&self) -> MqttResult<()> {
-        self.shared.user_disconnected.store(true, Ordering::Relaxed);
-        let Some(inner) = self.shared.inner.lock().await.take() else {
+        {
+            let mut generation = self.shared.connection_generation.lock_safe();
+            self.shared.user_disconnected.store(true, Ordering::Relaxed);
+            self.shared.queued_auth.invalidate();
+            *generation = Arc::new(());
+        }
+        self.shared.connection_cancelled.notify_waiters();
+        // Keep the old inner reachable until shutdown completes. If this
+        // future is cancelled, a later disconnect or Drop can finish teardown.
+        // Never hold the state mutex over send_packet: an error can invoke a
+        // foreign disconnect listener which may re-enter this client.
+        let Some(inner) = self.shared.inner.lock().await.as_ref().cloned() else {
             return Ok(());
         };
         if inner.is_connected() {
@@ -383,7 +506,55 @@ impl MqttClient {
             let _ = send_packet(&inner, &disconnect).await;
         }
         inner.shutdown().await;
+        let mut guard = self.shared.inner.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &inner))
+        {
+            guard.take();
+        }
         Ok(())
+    }
+}
+
+// Native-only, not yet exposed to UniFFI. Queue mode overrides callback mode;
+// changing it fences any in-flight handshake. Consumer-owned request copies
+// and pre-admission parsing are excluded from logical reservation accounting.
+impl MqttClient {
+    #[doc(hidden)]
+    pub fn configure_queued_enhanced_auth(&self, enabled: bool) {
+        {
+            let mut generation = self.shared.connection_generation.lock_safe();
+            self.shared.queued_auth.configure(usize::from(enabled));
+            *generation = Arc::new(());
+        }
+        self.shared.connection_cancelled.notify_waiters();
+    }
+
+    #[doc(hidden)]
+    pub async fn next_queued_enhanced_auth(
+        &self,
+        timeout_ms: u32,
+    ) -> Option<(u64, crate::queued_auth::Request)> {
+        self.shared
+            .queued_auth
+            .next(Duration::from_millis(u64::from(timeout_ms)))
+            .await
+    }
+
+    #[doc(hidden)]
+    pub fn resolve_queued_enhanced_auth(
+        &self,
+        id: u64,
+        response: crate::queued_auth::Response,
+    ) -> bool {
+        let len = response.data.as_ref().map_or(0, Vec::len);
+        let capacity = response.data.as_ref().map_or(0, Vec::capacity);
+        if len > u16::MAX as usize || capacity > u16::MAX as usize {
+            return false;
+        }
+        let charge = capacity.saturating_add(std::mem::size_of::<crate::queued_auth::Response>());
+        self.shared.queued_auth.resolve(id, response, charge)
     }
 }
 
@@ -404,10 +575,30 @@ impl MqttClient {
 /// supervisor's next `Weak::upgrade()` simply fails and it exits.
 impl Drop for MqttClient {
     fn drop(&mut self) {
+        {
+            let mut generation = self.shared.connection_generation.lock_safe();
+            self.shared.user_disconnected.store(true, Ordering::Relaxed);
+            self.shared.queued_auth.invalidate();
+            *generation = Arc::new(());
+        }
+        self.shared.connection_cancelled.notify_waiters();
         let Ok(mut guard) = self.shared.inner.try_lock() else {
             return;
         };
         if let Some(inner) = guard.take() {
+            inner.shutdown_now();
+        }
+    }
+}
+
+// The last client handle can be dropped while a supervisor holds `inner`
+// during a cancellable replacement. Its nonblocking Drop then cannot take the
+// old connection. Once all users of the shared state are gone, get_mut does
+// not need the async mutex and closes that last teardown gap. In particular,
+// aborting the read loop breaks its Arc<Inner> ownership cycle.
+impl Drop for ClientShared {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.get_mut().take() {
             inner.shutdown_now();
         }
     }
@@ -438,128 +629,539 @@ fn subscribe_packet(packet_id: u16, topic_filter: &str, qos: QoS) -> Packet {
 /// completely fresh client) — without this, a client could never be
 /// reconnected at all once its first connection dropped, auto-reconnect
 /// or not.
-async fn connect_once(shared: &Arc<ClientShared>) -> MqttResult<ConnectResult> {
-    let mut guard = shared.inner.lock().await;
-    if guard.as_ref().is_some_and(|i| i.is_connected()) {
-        return Err(MqttError::AlreadyConnected);
+async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<ConnectResult> {
+    // Admit under the lifecycle gate. The manual lifecycle transition below
+    // uses this generation token, so a rejected or superseded attempt never
+    // undoes a deliberate disconnect; a supervisor attempt never clears it.
+    let generation = {
+        let generation = shared.connection_generation.lock_safe();
+        if shared.connecting.swap(true, Ordering::AcqRel) {
+            return Err(MqttError::ConnectionRefused(
+                "connection attempt already in progress".into(),
+            ));
+        }
+        if !manual && shared.user_disconnected.load(Ordering::Relaxed) {
+            shared.connecting.store(false, Ordering::Release);
+            return Err(MqttError::ConnectionRefused(
+                "connection attempt cancelled".into(),
+            ));
+        }
+        generation.clone()
+    };
+    struct Attempt<'a>(&'a AtomicBool);
+    impl Drop for Attempt<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _attempt = Attempt(&shared.connecting);
+    {
+        let guard = shared.inner.lock().await;
+        if guard.as_ref().is_some_and(|i| i.is_connected()) {
+            return Err(MqttError::AlreadyConnected);
+        }
+        // If a disconnect won after admission, it must not be undone. A
+        // manual attempt re-enables reconnect only after proving it can start.
+        let current = shared.connection_generation.lock_safe();
+        if !Arc::ptr_eq(&generation, &current) {
+            return Err(MqttError::ConnectionRefused(
+                "connection attempt cancelled".into(),
+            ));
+        }
+        if manual {
+            shared.user_disconnected.store(false, Ordering::Relaxed);
+        } else if shared.user_disconnected.load(Ordering::Relaxed) {
+            return Err(MqttError::ConnectionRefused(
+                "connection attempt cancelled".into(),
+            ));
+        }
     }
 
-    let options = &shared.options;
-    let connect_timeout = options.connect_timeout();
-    let max_packet_size = options.max_packet_size();
-    let stream: Box<dyn tls::Transport> =
-        tokio::time::timeout(connect_timeout, tls::connect_transport(options))
-            .await
-            .map_err(|_| MqttError::Timeout)??;
-
-    let (mut reader, mut writer) = tokio::io::split(stream);
-
-    let encoded = Packet::Connect(build_connect_packet(options))
-        .encode(options.version)
-        .map_err(|e| MqttError::Protocol(e.to_string()))?;
-    writer.write_all(&encoded).await?;
-
-    let mut buf = BytesMut::with_capacity(1024);
-    // CONNACK normally follows CONNECT directly; with enhanced authentication
-    // the broker first sends AUTH challenges, each answered in turn.
-    let mut auth_rounds = 0;
-    let connack = loop {
-        let packet = read_one_packet(
-            &mut reader,
-            &mut buf,
-            options.version,
-            connect_timeout,
-            max_packet_size,
-        )
-        .await?;
-        match packet {
-            Packet::ConnAck(ack) => break ack,
-            Packet::Auth(auth) if auth.reason_code == AuthPacket::CONTINUE => {
-                auth_rounds += 1;
-                if auth_rounds > MAX_AUTH_ROUNDS {
-                    return Err(MqttError::ConnectionRefused(
-                        "broker kept sending authentication challenges".into(),
-                    ));
-                }
-                let response = answer_challenge(shared, &auth).await?;
-                let method = auth
+    let queued_ticket = shared
+        .options
+        .auth_method
+        .as_ref()
+        .and_then(|_| shared.queued_auth.ticket());
+    let queued_deadline = queued_ticket
+        .as_ref()
+        .map(|_| tokio::time::Instant::now() + Duration::from_secs(30));
+    let handshake = async {
+        let options = &shared.options;
+        let (auth_handler, auth_verifier, direct_exchange, auth_factory) = {
+            let hooks = shared.auth_hooks.lock_safe();
+            (
+                hooks.handler.clone(),
+                hooks.verifier.clone(),
+                hooks.exchange.clone(),
+                hooks.factory.clone(),
+            )
+        };
+        let has_exchange =
+            direct_exchange.is_some() || auth_factory.is_some() || queued_ticket.is_some();
+        if options.auth_method.is_some() && options.auto_reconnect && !has_exchange {
+            return Err(MqttError::Protocol(
+                "enhanced-auth auto-reconnect requires MqttAuthExchange per-attempt initial data"
+                    .into(),
+            ));
+        }
+        if has_exchange && options.auth_data.is_some() {
+            return Err(MqttError::Protocol(
+                "static auth_data cannot be combined with MqttAuthExchange".into(),
+            ));
+        }
+        if !has_exchange
+            && options.auth_data.is_some()
+            && shared.legacy_initial_used.load(Ordering::Acquire)
+        {
+            return Err(MqttError::Protocol(
+            "static enhanced-auth initial data is single-use; create a new client with fresh options".into(),
+        ));
+        }
+        if options.auth_method.is_some() && auth_verifier.is_none() && !has_exchange {
+            return Err(MqttError::ConnectionRefused(
+                "enhanced authentication requires an MqttAuthVerifier".into(),
+            ));
+        }
+        let auth_exchange = if queued_ticket.is_some() {
+            None
+        } else if let (Some(method), Some(factory)) = (&options.auth_method, auth_factory) {
+            let method = method.clone();
+            Some(
+                run_auth_callback(shared, "auth_exchange_factory", move || {
+                    factory.create(method)
+                })
+                .await?
+                .ok_or_else(|| {
+                    MqttError::ConnectionRefused("authentication exchange factory refused".into())
+                })?,
+            )
+        } else {
+            direct_exchange
+        };
+        let queued_attempt = if let Some(ticket) = queued_ticket {
+            let id = next_queued_attempt(&shared.next_auth_attempt).ok_or_else(|| {
+                MqttError::ConnectionRefused("queued authentication attempt IDs exhausted".into())
+            })?;
+            Some((ticket, id))
+        } else {
+            None
+        };
+        let queued_base = if queued_attempt.is_some() {
+            queued_retained_base(options)
+        } else {
+            0
+        };
+        let _queued_lease = if let Some((ticket, _)) = &queued_attempt {
+            let charge = queued_base.saturating_add(crate::queued_auth::frame_reservation());
+            Some(
+                shared
+                    .queued_auth
+                    .reserve_attempt(ticket, charge)
+                    .ok_or_else(|| {
+                        MqttError::ConnectionRefused(
+                            "queued authentication capacity or bytes exhausted".into(),
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let mut connect_packet = build_connect_packet(options);
+        if let (Some(method), Some((ticket, attempt_id))) = (&options.auth_method, &queued_attempt)
+        {
+            let answer = ask_queued_auth(
+                shared,
+                ticket,
+                *attempt_id,
+                crate::queued_auth::Phase::Initial,
+                method,
+                None,
+                0,
+            )
+            .await?;
+            if let Some(data) = answer.data {
+                connect_packet
                     .properties
-                    .auth_method()
-                    .unwrap_or_default()
-                    .to_string();
-                let reply = Packet::Auth(AuthPacket::continue_with(&method, Bytes::from(response)))
-                    .encode(options.version)
-                    .map_err(|e| MqttError::Protocol(e.to_string()))?;
-                writer.write_all(&reply).await?;
+                    .push(Property::AuthenticationData(Bytes::from(data)));
             }
-            other => {
-                return Err(MqttError::MalformedPacket(format!(
-                    "expected CONNACK, got {other:?}"
-                )));
+        } else if let (Some(method), Some(exchange)) = (&options.auth_method, &auth_exchange) {
+            let callback_method = method.clone();
+            let exchange = exchange.clone();
+            let initial = run_auth_callback(shared, "auth_initial", move || {
+                exchange.initial(callback_method)
+            })
+            .await?
+            .ok_or_else(|| {
+                MqttError::ConnectionRefused("authentication aborted by the client".into())
+            })?;
+            if let Some(data) = initial.data {
+                connect_packet
+                    .properties
+                    .push(Property::AuthenticationData(Bytes::from(data)));
             }
         }
+        let connect_timeout = options.connect_timeout();
+        let max_packet_size = options.max_packet_size();
+        let stream: Box<dyn tls::Transport> =
+            tokio::time::timeout(connect_timeout, tls::connect_transport(options))
+                .await
+                .map_err(|_| MqttError::Timeout)??;
+
+        let (mut reader, mut writer) = tokio::io::split(stream);
+
+        let encoded = Packet::Connect(connect_packet)
+            .encode(options.version)
+            .map_err(|e| MqttError::Protocol(e.to_string()))?;
+        if auth_exchange.is_none()
+            && options.auth_data.is_some()
+            && shared.legacy_initial_used.swap(true, Ordering::AcqRel)
+        {
+            return Err(MqttError::Protocol(
+                "static enhanced-auth initial data already used".into(),
+            ));
+        }
+        writer.write_all(&encoded).await?;
+        drop(encoded);
+
+        let mut buf = BytesMut::with_capacity(1024);
+        // CONNACK normally follows CONNECT directly; with enhanced authentication
+        // the broker first sends AUTH challenges, each answered in turn.
+        let mut auth_rounds = 0;
+        let connack = loop {
+            let packet = read_one_packet(
+                &mut reader,
+                &mut buf,
+                options.version,
+                connect_timeout,
+                if queued_attempt.is_some() {
+                    max_packet_size.min(crate::queued_auth::MAX_FRAME_BYTES)
+                } else {
+                    max_packet_size
+                },
+            )
+            .await?;
+            match packet {
+                Packet::ConnAck(ack) => break ack,
+                Packet::Auth(auth) if auth.reason_code == AuthPacket::CONTINUE => {
+                    auth_rounds += 1;
+                    if auth_rounds > MAX_AUTH_ROUNDS {
+                        return Err(MqttError::ConnectionRefused(
+                            "broker kept sending authentication challenges".into(),
+                        ));
+                    }
+                    let expected = options.auth_method.as_deref().ok_or_else(|| {
+                        MqttError::MalformedPacket("unsolicited authentication challenge".into())
+                    })?;
+                    let (method, challenge) = auth.properties.checked_auth()?.ok_or_else(|| {
+                        MqttError::MalformedPacket("authentication challenge lacks method".into())
+                    })?;
+                    if method != expected {
+                        return Err(MqttError::MalformedPacket(
+                            "authentication method changed".into(),
+                        ));
+                    }
+                    let method = expected.to_owned();
+                    let challenge = challenge.map(|d| d.to_vec());
+                    let response = if let Some((ticket, attempt_id)) = &queued_attempt {
+                        let retained = 0;
+                        ask_queued_auth(
+                            shared,
+                            ticket,
+                            *attempt_id,
+                            crate::queued_auth::Phase::Challenge,
+                            &method,
+                            challenge,
+                            retained,
+                        )
+                        .await?
+                        .data
+                    } else if let Some(exchange) = auth_exchange.clone() {
+                        let callback_method = method.clone();
+                        run_auth_callback(shared, "auth_exchange_respond", move || {
+                            exchange.respond(callback_method, challenge)
+                        })
+                        .await?
+                        .ok_or_else(|| {
+                            MqttError::ConnectionRefused(
+                                "authentication aborted by the client".into(),
+                            )
+                        })?
+                        .data
+                    } else {
+                        Some(
+                            answer_challenge(
+                                shared,
+                                auth_handler.clone(),
+                                method.clone(),
+                                challenge.unwrap_or_default(),
+                            )
+                            .await?,
+                        )
+                    };
+                    let reply = Packet::Auth(AuthPacket {
+                        reason_code: AuthPacket::CONTINUE,
+                        properties: Properties::with_auth(&method, response.map(Bytes::from)),
+                    })
+                    .encode(options.version)
+                    .map_err(|e| MqttError::Protocol(e.to_string()))?;
+                    writer.write_all(&reply).await?;
+                }
+                Packet::Auth(_) => {
+                    return Err(MqttError::MalformedPacket(
+                        "unexpected AUTH reason code".into(),
+                    ));
+                }
+                other => {
+                    return Err(MqttError::MalformedPacket(format!(
+                        "expected CONNACK, got {other:?}"
+                    )));
+                }
+            }
+        };
+        if !connack.reason_code.is_success() {
+            return Err(MqttError::ConnectionRefused(format!(
+                "reason code 0x{:02X}",
+                connack.reason_code.0
+            )));
+        }
+
+        match (
+            options.auth_method.as_deref(),
+            connack.properties.checked_auth()?,
+        ) {
+            (None, None) => {}
+            (Some(expected), Some((method, data))) if method == expected => {
+                let method = expected.to_owned();
+                let data = data.map(|d| d.to_vec());
+                let verified = if let Some((ticket, attempt_id)) = &queued_attempt {
+                    let retained = 0;
+                    let answer = ask_queued_auth(
+                        shared,
+                        ticket,
+                        *attempt_id,
+                        crate::queued_auth::Phase::Verify,
+                        &method,
+                        data,
+                        retained,
+                    )
+                    .await?;
+                    answer.data.is_none()
+                } else if let Some(exchange) = auth_exchange {
+                    run_auth_callback(shared, "auth_exchange_verify", move || {
+                        exchange.verify(method, data)
+                    })
+                    .await?
+                } else {
+                    let verifier = auth_verifier.ok_or_else(|| {
+                        MqttError::ConnectionRefused(
+                            "enhanced authentication requires an MqttAuthVerifier".into(),
+                        )
+                    })?;
+                    run_auth_callback(shared, "auth_verifier", move || {
+                        verifier.verify(method, data)
+                    })
+                    .await?
+                };
+                if !verified {
+                    return Err(MqttError::ConnectionRefused(
+                        "server authentication verification failed".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(MqttError::MalformedPacket(
+                    "unexpected or changed CONNACK authentication method".into(),
+                ));
+            }
+        }
+
+        // No handshake I/O or foreign decision is performed under this lock.
+        // Release whatever the previous (dead) connection still holds.
+        let mut guard = shared.inner.lock().await;
+        if let Some(old) = guard.as_ref().cloned() {
+            // Cancellation while shutdown waits must leave the old inner
+            // reachable for a later disconnect or Drop to finish teardown.
+            old.shutdown().await;
+            guard.take();
+        }
+
+        let inner = Arc::new(Inner::new(
+            options.version,
+            writer,
+            shared.delivery.clone(),
+            options.operation_timeout(),
+        ));
+
+        // Reserve the new task slots before taking the synchronous generation
+        // gate. Disconnect/drop can invalidate until the exact activation point.
+        let mut read_slot = inner.read_task.lock().await;
+        let mut keepalive_slot = inner.keepalive_task.lock().await;
+        {
+            let current = shared.connection_generation.lock_safe();
+            if !Arc::ptr_eq(&generation, &current)
+                || shared.user_disconnected.load(Ordering::Relaxed)
+            {
+                return Err(MqttError::ConnectionRefused(
+                    "connection attempt cancelled".into(),
+                ));
+            }
+            *read_slot = Some(tokio::spawn(read_loop(
+                inner.clone(),
+                reader,
+                buf,
+                max_packet_size,
+            )));
+            if options.keep_alive_secs > 0 {
+                *keepalive_slot = Some(tokio::spawn(keepalive_loop(
+                    inner.clone(),
+                    options.keep_alive_secs,
+                )));
+            }
+            *guard = Some(inner.clone());
+        }
+
+        Ok(ConnectResult {
+            session_present: connack.session_present,
+            reason_code: connack.reason_code.0,
+        })
     };
-    if !connack.reason_code.is_success() {
-        return Err(MqttError::ConnectionRefused(format!(
-            "reason code 0x{:02X}",
-            connack.reason_code.0
-        )));
+    tokio::select! {
+        biased;
+        () = wait_for_connection_cancel(shared, &generation) => Err(MqttError::ConnectionRefused("connection attempt cancelled".into())),
+        () = async { match queued_deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => Err(MqttError::Timeout),
+        result = handshake => result,
     }
-
-    // Release whatever the previous (dead) connection still holds — its
-    // read task keeps the old socket half alive otherwise.
-    if let Some(old) = guard.take() {
-        old.shutdown().await;
-    }
-
-    let inner = Arc::new(Inner::new(
-        options.version,
-        writer,
-        shared.delivery.clone(),
-        options.operation_timeout(),
-    ));
-
-    let read_handle = tokio::spawn(read_loop(inner.clone(), reader, buf, max_packet_size));
-    *inner.read_task.lock().await = Some(read_handle);
-
-    if options.keep_alive_secs > 0 {
-        let ka_handle = tokio::spawn(keepalive_loop(inner.clone(), options.keep_alive_secs));
-        *inner.keepalive_task.lock().await = Some(ka_handle);
-    }
-
-    *guard = Some(inner);
-
-    Ok(ConnectResult {
-        session_present: connack.session_present,
-        reason_code: connack.reason_code.0,
-    })
 }
 
-/// Ask the registered [`MqttAuthHandler`] to answer one broker challenge.
-async fn answer_challenge(shared: &Arc<ClientShared>, auth: &AuthPacket) -> MqttResult<Vec<u8>> {
-    let handler = shared.auth_handler.lock_safe().clone().ok_or_else(|| {
+async fn wait_for_connection_cancel(shared: &ClientShared, generation: &Arc<()>) {
+    loop {
+        let notified = shared.connection_cancelled.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !Arc::ptr_eq(generation, &shared.connection_generation.lock_safe()) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+fn next_queued_attempt(counter: &AtomicU64) -> Option<u64> {
+    let mut previous = counter.load(Ordering::Relaxed);
+    loop {
+        let next = previous.checked_add(1)?;
+        match counter.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
+            Err(observed) => previous = observed,
+        }
+    }
+}
+
+fn queued_retained_base(options: &ConnectOptions) -> usize {
+    // Count the retained options, the decoded CONNECT copy and an encoded
+    // copy without serializing or cloning attacker-sized fields pre-admission.
+    let mut fields = options
+        .host
+        .capacity()
+        .saturating_add(options.client_id.capacity())
+        .saturating_add(options.username.as_ref().map_or(0, String::capacity))
+        .saturating_add(options.password.as_ref().map_or(0, Vec::capacity))
+        .saturating_add(options.auth_method.as_ref().map_or(0, String::capacity))
+        .saturating_add(options.auth_data.as_ref().map_or(0, Vec::capacity));
+    if let Some(will) = &options.will {
+        fields = fields
+            .saturating_add(will.topic.capacity())
+            .saturating_add(will.payload.capacity());
+    }
+    let mut bytes = fields.saturating_mul(3).saturating_add(4096);
+    if let Some(tls) = &options.tls {
+        bytes = bytes
+            .saturating_add(1024 * 1024)
+            .saturating_add(tls.ca_cert_pem.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(tls.client_cert_pem.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(tls.client_key_pem.as_ref().map_or(0, Vec::capacity));
+    }
+    bytes
+}
+
+async fn ask_queued_auth(
+    shared: &ClientShared,
+    ticket: &crate::decision_queue::Ticket,
+    attempt_id: u64,
+    phase: crate::queued_auth::Phase,
+    method: &str,
+    data: Option<Vec<u8>>,
+    retained: usize,
+) -> MqttResult<crate::queued_auth::Response> {
+    let retained = retained
+        .saturating_add(method.len())
+        .saturating_add(data.as_ref().map_or(0, Vec::capacity))
+        .saturating_add(std::mem::size_of::<crate::queued_auth::Request>());
+    let request = crate::queued_auth::Request {
+        attempt_id,
+        phase,
+        method: method.to_owned(),
+        data,
+    };
+    let response = shared
+        .queued_auth
+        .ask(ticket, request, retained)
+        .await
+        .ok_or_else(|| {
+            MqttError::ConnectionRefused(
+                "queued authentication unavailable, cancelled or timed out".into(),
+            )
+        })?;
+    if !response.accept {
+        return Err(MqttError::ConnectionRefused(
+            "queued authentication rejected".into(),
+        ));
+    }
+    Ok(response)
+}
+
+/// Run one callback off async workers. Timeout/cancellation does not stop a
+/// blocking callback: its permit stays held until the closure really returns,
+/// so retries on this client cannot accumulate blocking tasks indefinitely.
+async fn run_auth_callback<T: Send + 'static>(
+    shared: &Arc<ClientShared>,
+    name: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> MqttResult<T> {
+    let permit = shared
+        .auth_callback_slot
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            MqttError::ConnectionRefused("previous authentication callback is still running".into())
+        })?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        guard_callback(name, f)
+    });
+    tokio::time::timeout(shared.options.connect_timeout(), task)
+        .await
+        .map_err(|_| MqttError::Timeout)?
+        .ok()
+        .flatten()
+        .ok_or_else(|| MqttError::ConnectionRefused("authentication callback failed".into()))
+}
+
+/// Ask the snapshotted handler to answer a method-checked broker challenge.
+async fn answer_challenge(
+    shared: &Arc<ClientShared>,
+    handler: Option<Arc<dyn MqttAuthHandler>>,
+    method: String,
+    challenge: Vec<u8>,
+) -> MqttResult<Vec<u8>> {
+    let handler = handler.ok_or_else(|| {
         MqttError::ConnectionRefused(
             "broker requested enhanced authentication but no MqttAuthHandler is registered".into(),
         )
     })?;
-    let method = auth
-        .properties
-        .auth_method()
-        .unwrap_or_default()
-        .to_string();
-    let challenge = auth
-        .properties
-        .auth_data()
-        .map(|d| d.to_vec())
-        .unwrap_or_default();
-    // Foreign code may block (a key-derivation, an HSM call): keep it off the
-    // async workers, and treat a panic/exception as "abort".
-    tokio::task::spawn_blocking(move || {
-        guard_callback("auth_handler", || handler.respond(method, challenge)).flatten()
+    run_auth_callback(shared, "auth_handler", move || {
+        handler.respond(method, challenge)
     })
-    .await
-    .ok()
-    .flatten()
+    .await?
     .ok_or_else(|| MqttError::ConnectionRefused("authentication aborted by the client".into()))
 }
 
@@ -657,7 +1259,7 @@ async fn reconnect_supervisor(shared: &Weak<ClientShared>) {
             if strong.user_disconnected.load(Ordering::Relaxed) {
                 return;
             }
-            match connect_once(&strong).await {
+            match connect_once(&strong, false).await {
                 Ok(_) => {
                     replay_subscriptions(&strong).await;
                     break;
@@ -670,5 +1272,440 @@ async fn reconnect_supervisor(shared: &Weak<ClientShared>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_regressions {
+    use super::*;
+    use crate::protocol::MqttVersion;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_manual_connect_cannot_undo_disconnect_while_attempt_is_admitted() {
+        struct Held {
+            entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl MqttAuthExchangeFactory for Held {
+            fn create(&self, _: String) -> Option<Arc<dyn MqttAuthExchange>> {
+                if let Some(tx) = self.entered.lock_safe().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock_safe().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(3));
+                }
+                None
+            }
+        }
+        let mut options =
+            ConnectOptions::new("127.0.0.1", 1, "single-flight-barrier", MqttVersion::V5);
+        options.auth_method = Some("X".into());
+        options.auto_reconnect = true;
+        let client = Arc::new(MqttClient::new(options));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        client.set_auth_exchange_factory(Arc::new(Held {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        }));
+        let c = client.clone();
+        let first = tokio::spawn(async move { c.connect().await });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        client.disconnect().await.unwrap();
+        // Current-thread execution is a barrier: the cancelled first task is
+        // still admitted until this test yields, while connect() polls inline.
+        assert!(client.shared.connecting.load(Ordering::Acquire));
+        let second = client.connect().await;
+        let stopped = client.shared.user_disconnected.load(Ordering::Relaxed);
+        let _ = release_tx.send(());
+        assert!(first.await.unwrap().is_err());
+        assert!(
+            matches!(second, Err(MqttError::ConnectionRefused(ref msg)) if msg.contains("already in progress"))
+        );
+        assert!(
+            stopped,
+            "a rejected connect must not clear explicit disconnect"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disconnect_between_admission_and_state_check_invalidates_manual_attempt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = Arc::new(MqttClient::new(ConnectOptions::new(
+            "127.0.0.1",
+            port,
+            "admission-fence",
+            MqttVersion::V5,
+        )));
+        let blocked_state = client.shared.inner.lock().await;
+        let c = client.clone();
+        let connecting = tokio::spawn(async move { c.connect().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.shared.connecting.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let c = client.clone();
+        let closing = tokio::spawn(async move { c.disconnect().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.shared.user_disconnected.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(blocked_state);
+        assert!(connecting.await.unwrap().is_err());
+        closing.await.unwrap().unwrap();
+        assert!(client.shared.user_disconnected.load(Ordering::Relaxed));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn already_connected_refusal_during_disconnect_does_not_restart_supervisor() {
+        let client = Arc::new(MqttClient::new(ConnectOptions::new(
+            "127.0.0.1",
+            1,
+            "disconnect-race",
+            MqttVersion::V5,
+        )));
+        let (socket, _peer) = tokio::io::duplex(64);
+        let transport: Box<dyn tls::Transport> = Box::new(socket);
+        let (_reader, writer) = tokio::io::split(transport);
+        let old = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            client.shared.delivery.clone(),
+            Duration::from_secs(1),
+        ));
+        let blocked_writer = old.writer.lock().await;
+        *client.shared.inner.lock().await = Some(old.clone());
+        let c = client.clone();
+        let closing = tokio::spawn(async move { c.disconnect().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.shared.user_disconnected.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let result = client.connect().await;
+        let stopped = client.shared.user_disconnected.load(Ordering::Relaxed);
+        drop(blocked_writer);
+        closing.await.unwrap().unwrap();
+        assert!(matches!(result, Err(MqttError::AlreadyConnected)));
+        assert!(
+            stopped,
+            "an already-connected refusal must not undo disconnect"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn old_disconnect_cannot_remove_a_newly_committed_inner() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut input = [0u8; 1024];
+            assert!(socket.read(&mut input).await.unwrap() > 0);
+            socket.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+            let _ = ack_tx.send(());
+            let _ = socket.read(&mut input).await;
+        });
+        let client = Arc::new(MqttClient::new(ConnectOptions::new(
+            "127.0.0.1",
+            port,
+            "old-disconnect",
+            MqttVersion::V5,
+        )));
+        let (socket, _peer) = tokio::io::duplex(64);
+        let transport: Box<dyn tls::Transport> = Box::new(socket);
+        let (_reader, writer) = tokio::io::split(transport);
+        let old = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            client.shared.delivery.clone(),
+            Duration::from_secs(1),
+        ));
+        old.connected.store(false, Ordering::Relaxed);
+        let blocked_writer = old.writer.lock().await;
+        *client.shared.inner.lock().await = Some(old.clone());
+        let c = client.clone();
+        let closing = tokio::spawn(async move { c.disconnect().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.shared.user_disconnected.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+        })
+        .await
+        .unwrap();
+        let c = client.clone();
+        let replacement = tokio::spawn(async move { c.connect().await });
+        tokio::time::timeout(Duration::from_secs(2), ack_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.shared.inner.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(blocked_writer);
+        replacement.await.unwrap().unwrap();
+        closing.await.unwrap().unwrap();
+        assert!(
+            client.is_connected(),
+            "old disconnect must not remove replacement"
+        );
+        client.disconnect().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_disconnect_retains_old_inner_for_later_shutdown() {
+        let client = Arc::new(MqttClient::new(ConnectOptions::new(
+            "127.0.0.1",
+            1,
+            "disconnect-cancel",
+            MqttVersion::V5,
+        )));
+        let (socket, _peer) = tokio::io::duplex(64);
+        let transport: Box<dyn tls::Transport> = Box::new(socket);
+        let (_reader, writer) = tokio::io::split(transport);
+        let old = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            client.shared.delivery.clone(),
+            Duration::from_secs(1),
+        ));
+        old.connected.store(false, Ordering::Relaxed);
+        let read_task = tokio::spawn(std::future::pending::<()>());
+        let read_abort = read_task.abort_handle();
+        *old.read_task.lock().await = Some(read_task);
+        let blocked_writer = old.writer.lock().await;
+        *client.shared.inner.lock().await = Some(old.clone());
+        let c = client.clone();
+        let closing = tokio::spawn(async move { c.disconnect().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.shared.user_disconnected.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+        })
+        .await
+        .unwrap();
+        closing.abort();
+        assert!(closing.await.unwrap_err().is_cancelled());
+        let reachable = client
+            .shared
+            .inner
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|inner| Arc::ptr_eq(inner, &old));
+        drop(blocked_writer);
+        if reachable {
+            client.disconnect().await.unwrap();
+        } else {
+            old.shutdown().await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !read_abort.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            reachable,
+            "cancelled disconnect must leave inner reachable for teardown"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_last_client_during_blocked_replacement_aborts_old_read_and_closes_socket() {
+        let replacement_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = replacement_listener.local_addr().unwrap().port();
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let replacement_peer = tokio::spawn(async move {
+            let (mut socket, _) = replacement_listener.accept().await.unwrap();
+            let mut input = [0u8; 1024];
+            assert!(socket.read(&mut input).await.unwrap() > 0);
+            socket.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+            let _ = ack_tx.send(());
+            let _ = socket.read(&mut input).await;
+        });
+        let client = MqttClient::new(ConnectOptions::new(
+            "127.0.0.1",
+            port,
+            "drop-replacement",
+            MqttVersion::V5,
+        ));
+        let old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpStream::connect(old_listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut old_peer, _) = old_listener.accept().await.unwrap();
+        let transport: Box<dyn tls::Transport> = Box::new(socket);
+        let (reader, writer) = tokio::io::split(transport);
+        let old = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            client.shared.delivery.clone(),
+            Duration::from_secs(1),
+        ));
+        old.connected.store(false, Ordering::Relaxed);
+        // Model the read loop's ownership: it retains both the old inner and
+        // the read half until aborted, creating the cycle under investigation.
+        let task_inner = old.clone();
+        let read_task = tokio::spawn(async move {
+            let (_inner, _reader) = (task_inner, reader);
+            std::future::pending::<()>().await;
+        });
+        let read_abort = read_task.abort_handle();
+        *old.read_task.lock().await = Some(read_task);
+        let blocked_writer = old.writer.lock().await;
+        *client.shared.inner.lock().await = Some(old.clone());
+        let weak_shared = Arc::downgrade(&client.shared);
+        // A supervisor owns ClientShared, not an MqttClient handle.
+        let shared = client.shared.clone();
+        let replacement = tokio::spawn(async move { connect_once(&shared, false).await });
+        tokio::time::timeout(Duration::from_secs(2), ack_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.shared.inner.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        assert!(replacement.await.unwrap().is_err());
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "supervisor must release shared state"
+        );
+        let terminated = tokio::time::timeout(Duration::from_millis(250), async {
+            while !read_abort.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        // Clean up even on the pre-fix failure so the TCP assertion is bounded.
+        if !terminated {
+            read_abort.abort();
+        }
+        drop(blocked_writer);
+        drop(old);
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), old_peer.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        replacement_peer.await.unwrap();
+        assert!(
+            terminated,
+            "last shared-state drop must abort the orphaned read loop"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_replacement_retains_old_inner_until_blocked_shutdown_completes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut input = [0u8; 1024];
+            assert!(socket.read(&mut input).await.unwrap() > 0);
+            socket.write_all(&[0x20, 3, 0, 0, 0]).await.unwrap();
+            let _ = sent_tx.send(());
+            let _ = socket.read(&mut input).await;
+        });
+        let client = Arc::new(MqttClient::new(ConnectOptions::new(
+            "127.0.0.1",
+            port,
+            "old-inner",
+            MqttVersion::V5,
+        )));
+        let (socket, _peer) = tokio::io::duplex(64);
+        let transport: Box<dyn tls::Transport> = Box::new(socket);
+        let (_reader, writer) = tokio::io::split(transport);
+        let old = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            client.shared.delivery.clone(),
+            Duration::from_secs(1),
+        ));
+        old.connected.store(false, Ordering::Relaxed);
+        let read_task = tokio::spawn(std::future::pending::<()>());
+        let read_abort = read_task.abort_handle();
+        *old.read_task.lock().await = Some(read_task);
+        let blocked_writer = old.writer.lock().await;
+        *client.shared.inner.lock().await = Some(old.clone());
+        let c = client.clone();
+        let replacement = tokio::spawn(async move { c.connect().await });
+        tokio::time::timeout(Duration::from_secs(2), sent_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if client.shared.inner.try_lock().is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        replacement.abort();
+        assert!(replacement.await.unwrap_err().is_cancelled());
+        let reachable = client
+            .shared
+            .inner
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|inner| Arc::ptr_eq(inner, &old));
+        drop(blocked_writer);
+        if reachable {
+            client.disconnect().await.unwrap();
+        } else {
+            old.shutdown().await;
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !read_abort.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        peer.await.unwrap();
+        assert!(
+            reachable,
+            "cancelled replacement must leave old inner reachable for teardown"
+        );
     }
 }

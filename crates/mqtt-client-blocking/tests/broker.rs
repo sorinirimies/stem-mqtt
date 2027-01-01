@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use mqtt_broker::{MqttAuthProvider, MqttBroker, MqttBrokerConfig};
 use mqtt_client::{ConnectOptions, MqttClient, MqttVersion as AsyncVersion, QoS as AsyncQoS};
-use mqtt_client_blocking::{Client, Error, Options, QoS, WillMessage};
+use mqtt_client_blocking::{Client, ClientLimits, Error, Options, QoS, WillMessage};
 
 async fn start_broker() -> (MqttBroker, u16) {
     let broker = MqttBroker::new(MqttBrokerConfig::new("127.0.0.1", 0));
@@ -70,6 +70,44 @@ async fn publish_and_subscribe_at_qos0_and_qos1() {
         assert!(
             publ.stats().bytes_tx > 0 && publ.stats().packets_rx >= 3,
             "CONNACK and two PUBACKs came back"
+        );
+    })
+    .await;
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opt_in_frame_limit_rejects_oversize_from_real_broker() {
+    let (broker, port) = start_broker().await;
+    blocking(move || {
+        let io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut sub = Client::connect_with_limits(
+            io,
+            Options::new("limited-sub"),
+            ClientLimits {
+                max_incoming_packet_size: 64,
+                max_inbox_messages: 4,
+                max_inbox_bytes: 64,
+            },
+        )
+        .unwrap();
+        sub.subscribe("limit/topic", QoS::AtMostOnce).unwrap();
+        let mut publisher = connect(port, Options::new("limited-publisher")).unwrap();
+        publisher
+            .publish("limit/topic", &[42; 256], QoS::AtMostOnce, false)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "oversize packet did not arrive");
+            match sub.poll(Duration::from_millis(100)) {
+                Err(Error::Protocol(mqtt_client::protocol::MqttError::PacketTooLarge(_))) => break,
+                Ok(None) => continue,
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        assert!(
+            sub.publish("limit/topic", b"should not send", QoS::AtMostOnce, false)
+                .is_err()
         );
     })
     .await;

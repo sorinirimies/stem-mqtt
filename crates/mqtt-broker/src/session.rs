@@ -158,6 +158,65 @@ impl OutboundBudget {
     }
 }
 
+/// A writer bound to one particular connection, never looked up by client ID.
+/// It can safely outlive that connection's attachment without redirecting a
+/// late acknowledgement to a replacement connection.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectionOutbound {
+    client_id: String,
+    sender: mpsc::Sender<Bytes>,
+    budget: OutboundBudget,
+    version: MqttVersion,
+}
+
+impl ConnectionOutbound {
+    pub fn new(
+        client_id: String,
+        sender: mpsc::Sender<Bytes>,
+        budget: OutboundBudget,
+        version: MqttVersion,
+    ) -> Self {
+        Self {
+            client_id,
+            sender,
+            budget,
+            version,
+        }
+    }
+
+    pub fn send_packet(&self, packet: &Packet) -> bool {
+        match packet.encode(self.version) {
+            Ok(bytes) => enqueue(&self.client_id, &self.sender, &self.budget, bytes.freeze()),
+            Err(_) => false,
+        }
+    }
+}
+
+fn enqueue(
+    client_id: &str,
+    sender: &mpsc::Sender<Bytes>,
+    budget: &OutboundBudget,
+    bytes: Bytes,
+) -> bool {
+    let len = bytes.len();
+    if !budget.try_reserve(len) {
+        tracing::debug!(%client_id, "outbound byte budget spent; dropping packet");
+        return false;
+    }
+    match sender.try_send(bytes) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            budget.release(len);
+            tracing::debug!(%client_id, "outbound queue full; dropping packet");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            budget.release(len);
+            false
+        }
+    }
+}
+
 /// The live network connection currently attached to a [`Session`].
 #[derive(Debug)]
 pub struct LiveConn {
@@ -265,23 +324,7 @@ impl Session {
         let Some(conn) = &self.conn else {
             return false;
         };
-        let len = bytes.len();
-        if !conn.budget.try_reserve(len) {
-            tracing::debug!(client_id = %self.client_id, "outbound byte budget spent; dropping packet");
-            return false;
-        }
-        match conn.sender.try_send(bytes) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                conn.budget.release(len);
-                tracing::debug!(client_id = %self.client_id, "outbound queue full; dropping packet");
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                conn.budget.release(len);
-                false
-            }
-        }
+        enqueue(&self.client_id, &conn.sender, &conn.budget, bytes)
     }
 
     /// Encode `packet` for this session's protocol version and queue it.

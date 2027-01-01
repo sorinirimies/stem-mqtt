@@ -1,0 +1,79 @@
+// This checks only a callback-free record/error boundary, not MQTT networking.
+test "MQTT-shaped message roundtrips" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        for qos in 0..3u64 {
+            let payload = Vec.new<u8>()
+            payload.push(0u8); payload.push(128u8); payload.push(255u8)
+            let result = f_roundtrip_message(Record_ProbeMessage {
+                f_topic: "sensor/é", f_payload: payload, f_qos: qos.to_u8(), f_retain: true,
+            })?
+            assert(result.f_topic == "sensor/é" && result.f_retain && result.f_qos == qos.to_u8())
+            assert(result.f_payload.len() == 3)
+            assert(result.f_payload.view_of()[0] == 0 && result.f_payload.view_of()[1] == 128 && result.f_payload.view_of()[2] == 255)
+        }
+        let empty = f_roundtrip_message(Record_ProbeMessage {
+            f_topic: "x", f_payload: Vec.new<u8>(), f_qos: 0u8, f_retain: false,
+        })?
+        assert(empty.f_payload.len() == 0 && !empty.f_retain)
+    }
+}
+
+test "invalid topic and qos remain distinct errors" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let topic = try {
+            f_roundtrip_message(Record_ProbeMessage { f_topic: "x/+", f_payload: Vec.new<u8>(), f_qos: 0u8, f_retain: false })?
+            false
+        } catch {
+            Error_ProbeError { value } => match value {
+                .V_InvalidTopic { message } => message == "invalid MQTT topic name"
+                .V_InvalidQos { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(topic)
+        let qos = try {
+            f_roundtrip_message(Record_ProbeMessage { f_topic: "x", f_payload: Vec.new<u8>(), f_qos: 3u8, f_retain: false })?
+            false
+        } catch {
+            Error_ProbeError { value } => match value {
+                .V_InvalidQos { message } => message == "invalid MQTT QoS"
+                .V_InvalidTopic { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(qos)
+    }
+}
+
+test "one mebibyte binary payload roundtrips" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let payload = std.bytes.Bytes.zeroed(1048576).into_vec()
+        let result = f_roundtrip_message(Record_ProbeMessage {
+            f_topic: "large", f_payload: payload, f_qos: 1u8, f_retain: false,
+        })?
+        assert(result.f_payload.len() == 1048576)
+        assert(result.f_payload.view_of()[0] == 0 && result.f_payload.view_of()[1048575] == 0)
+    }
+}
+
+test "blocking wrapper for async record and declared error" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let result = f_roundtrip_message_async(Record_ProbeMessage {
+            f_topic: "async", f_payload: Vec.new<u8>(), f_qos: 2u8, f_retain: false,
+        })?
+        assert(result.f_topic == "async" && result.f_qos == 2)
+        let failed = try {
+            f_roundtrip_message_async(Record_ProbeMessage {
+                f_topic: "async/#", f_payload: Vec.new<u8>(), f_qos: 0u8, f_retain: false,
+            })?
+            false
+        } catch {
+            Error_ProbeError { value } => match value {
+                .V_InvalidTopic { message } => message == "invalid MQTT topic name"
+                .V_InvalidQos { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(failed)
+    }
+}

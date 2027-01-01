@@ -4,6 +4,7 @@ members = [
     "crates/mqtt-client",
     "crates/mqtt-client-blocking",
     "crates/mqtt-broker",
+    "crates/mqtt-blood-facade",
     "crates/mqtt-beam",
     "demo/dashboard",
 ]

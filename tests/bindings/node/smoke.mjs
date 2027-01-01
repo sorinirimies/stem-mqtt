@@ -102,6 +102,7 @@ const eauth = new mqtt.MqttClient(
   withPort("node-eauth", { auth_method: "X-ADD-ONE", auth_data: new TextEncoder().encode("hello") }),
 );
 eauth.set_auth_handler({ respond: (_method, challenge) => challenge.map((b) => b + 1) });
+eauth.set_auth_verifier({ verify: (method, data) => method === "X-ADD-ONE" && data != null && new TextDecoder().decode(data) === "welcome" });
 await eauth.connect();
 must(eauth.is_connected(), "enhanced auth connected");
 await eauth.disconnect();

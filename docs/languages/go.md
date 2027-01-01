@@ -151,7 +151,7 @@ A refused client makes `Connect()` return an error: test with
 `errors.Is(err, mqtt_client.ErrMqttErrorConnectionRefused)`. Enhanced authentication: implement
 `MqttEnhancedAuthProvider.Step(clientId, method string, data *[]byte, round uint32) EnhancedAuthStep`
 (broker) and `MqttAuthHandler.Respond(method string, challenge []byte) []byte` (client, with
-`AuthMethod` / `AuthData` set).
+`AuthMethod` / `AuthData` set). Register an `MqttAuthVerifier` to validate server-final data before the client connects.
 
 ## TLS
 

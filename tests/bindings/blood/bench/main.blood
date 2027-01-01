@@ -1,0 +1,38 @@
+namespace mqtt_bench
+
+priv fn close_client_quiet(move client: stem_mqtt.Object_Client) needs { stem_mqtt.UniffiFfi } {
+    let _ignored = try stem_mqtt.close_Client(move client)
+}
+priv fn close_broker_quiet(move broker: stem_mqtt.Object_Broker) needs { stem_mqtt.UniffiFfi } {
+    let _ignored = try stem_mqtt.close_Broker(move broker)
+}
+
+priv fn roundtrip(client: stem_mqtt.Object_Client, qos: u8) needs { stem_mqtt.UniffiFfi, stem_mqtt.UniffiBloodCopy, stem_mqtt.UniffiBloodAsync } fails { stem_mqtt.UniffiError, stem_mqtt.Error_FacadeError } {
+    let payload = std.bytes.Bytes.zeroed(32).into_vec()
+    stem_mqtt.f_Client_publish(client, "bench/loopback", payload, qos, false)?
+    let .Some(message) = stem_mqtt.f_Client_next_message(client, 2000u32)? else { assert(false); return }
+    assert(message.f_topic == "bench/loopback" && message.f_payload.len() == 32 && message.f_qos == qos)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, stem_mqtt.UniffiError, stem_mqtt.Error_FacadeError } {
+    provide { stem_mqtt.UniffiFfi, stem_mqtt.UniffiBloodCopy, stem_mqtt.UniffiBloodAsync } {
+        let broker = stem_mqtt.f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        stem_mqtt.f_Broker_start(broker)?
+        let .Some(port) = stem_mqtt.f_Broker_bound_port(broker)? else { assert(false); return }
+        let client = stem_mqtt.f_Client_new("127.0.0.1", port, "blood-bench", true, 4u32)?
+        defer close_client_quiet(move client)
+        let connected = stem_mqtt.f_Client_connect(client)?
+        assert(connected.f_reason_code == 0)
+        assert(stem_mqtt.f_Client_subscribe(client, "bench/#", 2u8)? == 2)
+        for qos in 0..3u64 {
+            for _ in 0..20u64 { roundtrip(client, qos.to_u8())? }
+            let start = std.perf.now_ns()
+            for _ in 0..200u64 { roundtrip(client, qos.to_u8())? }
+            let elapsed = std.perf.now_ns() - start
+            std.sys.Stdio.write_out(std.bytes.of_str("qos=$qos iterations=200 payload_bytes=32 elapsed_ns=$elapsed ns_per_roundtrip=${elapsed / 200u64}\n"))?
+        }
+        stem_mqtt.f_Client_disconnect(client)?
+        stem_mqtt.f_Broker_stop(broker)?
+    }
+}

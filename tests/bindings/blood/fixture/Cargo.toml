@@ -1,0 +1,15 @@
+[package]
+name = "blood-mqtt-boundary-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# An isolated test-only producer, not a package or public MQTT API.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mqtt-client = { package = "stem-mqtt-client", path = "../../../../crates/mqtt-client" }
+uniffi = "=0.33.0"

@@ -35,11 +35,16 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
-      # What every job checks out: the tag, or `source` when re-publishing.
-      ref: ${{ github.event.inputs.source || steps.resolve.outputs.tag }}
+      # Immutable commit actually checked out and validated in this job.
+      ref: ${{ steps.source.outputs.sha }}
       version: ${{ steps.resolve.outputs.version }}
     steps:
+      # Tag pushes use the immutable event SHA, not a possibly moved tag.
+      # Manual runs resolve the selected source once; later jobs use its SHA.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || github.event.inputs.source || github.event.inputs.tag || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Nushell
         run: |
@@ -51,20 +56,26 @@ jobs:
           test -x /tmp/nu-$V-x86_64-unknown-linux-gnu/nu
           sudo install -m 0755 /tmp/nu-$V-x86_64-unknown-linux-gnu/nu /usr/local/bin/nu || install -m 0755 /tmp/nu-$V-x86_64-unknown-linux-gnu/nu "$HOME/.cargo/bin/nu"
           nu --version
-      - name: Resolve and validate tag
+      - name: Capture the checked-out source commit
+        id: source
+        run: nu scripts/ci/release_source.nu >> "$GITHUB_OUTPUT"
+      - name: Validate tag against the selected source workspace
         id: resolve
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          nu scripts/ci/validate_tag.nu "$TAG" --check-workspace >> "$GITHUB_OUTPUT"
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: nu scripts/ci/validate_tag.nu "$RELEASE_TAG" --check-workspace >> "$GITHUB_OUTPUT"
+
+  # Gate generated Blood sources and consumers at the exact release ref.
+  blood:
+    needs: validate
+    uses: ./.github/workflows/blood-gate.yml
+    with:
+      ref: ${{ needs.validate.outputs.ref }}
 
   # ── 1. Quality gate ───────────────────────────────────────────────────────────
   test:
     name: Test & lint
-    needs: validate
+    needs: [validate, blood]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -569,6 +580,14 @@ jobs:
           path: artifacts/
           merge-multiple: true
 
+      # The check and API write are not atomic; protected immutable release
+      # tags remain required. Only an explicit manual source override skips it.
+      - name: Verify remote tag before publishing release assets
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !github.event.inputs.source)
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.validate.outputs.ref }}
+        run: nu scripts/ci/verify_remote_tag.nu "$RELEASE_TAG" "$RELEASE_SHA"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:

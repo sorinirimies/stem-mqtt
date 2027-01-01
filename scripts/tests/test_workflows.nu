@@ -188,10 +188,64 @@ def "test workflows: release jobs check out the resolved ref" [] {
     for h in [.github .gitea] {
         let wf = open (root | path join $h workflows release.yml)
         assert ($wf.on.workflow_dispatch.inputs | columns | any {|c| $c == source }) $"($h): no source input"
-        let refs = $wf.jobs | values | each {|j| $j.steps? | default [] } | flatten | where {|s| ($s.uses? | default "") starts-with "actions/checkout" } | each {|s| $s.with?.ref? } | compact
-        assert ($refs | is-not-empty)
-        assert ($refs | all {|r| $r == '${{ needs.validate.outputs.ref }}' }) $"($h): a job checks out something else"
+        let validate = $wf.jobs.validate
+        assert equal $validate.outputs.ref '${{ steps.source.outputs.sha }}'
+        let source_checkout = ($validate.steps | where {|s| ($s.uses? | default "") starts-with "actions/checkout" } | first)
+        assert equal $source_checkout.with.ref "${{ github.event_name == 'push' && github.sha || github.event.inputs.source || github.event.inputs.tag || github.sha }}"
+        let steps = $validate.steps | enumerate
+        let checkout_at = ($steps | where {|s| ($s.item.uses? | default "") starts-with "actions/checkout" } | first | get index)
+        let sha_at = ($steps | where {|s| ($s.item.id? | default "") == "source" } | first | get index)
+        let tag_at = ($steps | where {|s| ($s.item.id? | default "") == "resolve" } | first | get index)
+        assert ($checkout_at < $sha_at and $sha_at < $tag_at) $"($h): source must be checked out before SHA capture and version validation"
+        assert ($validate.steps | any {|s| ($s.run? | default "") | str contains 'nu scripts/ci/release_source.nu' })
+        assert ($validate.steps | any {|s| ($s.run? | default "") | str contains 'nu scripts/ci/validate_tag.nu "$RELEASE_TAG" --check-workspace' })
+        let other_jobs = ($wf.jobs | transpose name job | where name != validate)
+        let checkouts = ($other_jobs | each {|j| $j.job.steps? | default [] } | flatten | where {|s| ($s.uses? | default "") starts-with "actions/checkout" })
+        assert ($checkouts | is-not-empty)
+        assert ($checkouts | all {|s| ($s.with?.ref? | default "") == '${{ needs.validate.outputs.ref }}' }) $"($h): a job checks out something other than the immutable validated SHA"
+        let delegated = ($other_jobs | where {|j| ($j.job.uses? | default "") != "" })
+        assert ($delegated | all {|j| ($j.job.with?.ref? | default "") == '${{ needs.validate.outputs.ref }}' }) $"($h): a reusable job does not receive the validated SHA"
     }
+    let blood = (open (root | path join .github workflows blood-gate.yml)).jobs.blood.steps
+    let blood_source = ($blood | where {|s| ($s.uses? | default "") starts-with "actions/checkout" } | first)
+    assert equal $blood_source.with.ref '${{ inputs.ref || github.sha }}'
+    let native = (open (root | path join .github workflows native-libs.yml)).jobs.build.steps
+    let native_source = ($native | where {|s| ($s.uses? | default "") starts-with "actions/checkout" } | first)
+    assert equal $native_source.with.ref '${{ inputs.ref }}'
+}
+
+def "test workflows: push and tag-only dispatch verify remote tag before publication" [] {
+    for h in [.github .gitea] {
+        let steps = ((open (root | path join $h workflows release.yml)).jobs.release.steps | enumerate)
+        let publishing = ($steps | where {|s| ($s.item.name? | default "") in ['Create GitHub Release' 'Create Gitea Release'] } | first)
+        let verify = ($steps | where {|s| ($s.item.name? | default "") == 'Verify remote tag before publishing release assets' } | first)
+        assert equal ($verify.index + 1) $publishing.index
+        # The source override is the sole manual-dispatch exception; an empty
+        # or absent source on a tag-only dispatch still runs verification.
+        assert equal $verify.item.if "github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !github.event.inputs.source)"
+        assert equal $verify.item.env.RELEASE_TAG '${{ needs.validate.outputs.tag }}'
+        assert equal $verify.item.env.RELEASE_SHA '${{ needs.validate.outputs.ref }}'
+        assert ($verify.item.run | str contains 'nu scripts/ci/verify_remote_tag.nu')
+    }
+}
+
+def "test workflows: both release paths require the strict Blood gate" [] {
+    let github = (open (root | path join .github workflows release.yml)).jobs
+    assert equal $github.blood.with.ref '${{ needs.validate.outputs.ref }}'
+    assert ('blood' in $github.test.needs)
+    let gitea = (open (root | path join .gitea workflows release.yml)).jobs
+    let steps = $gitea.test.steps
+    assert ($steps | any {|s| ($s.run? | default "") | str contains 'nu scripts/ci/blood_setup.nu' })
+    assert ($steps | any {|s| ($s.run? | default "") | str contains 'nu scripts/ci/blood_fetch_generator.nu' })
+    assert ($steps | any {|s| ($s.run? | default "") | str contains 'nu scripts/ci/blood_gate.nu' })
+    for job in [build-linux build-windows] { assert ('test' in ($gitea | get $job | get needs)) }
+    let just = (open --raw (root | path join justfile))
+    assert ($just | str contains 'push-release-all: _check-nu')
+    assert ($just | str contains 'nu scripts/ci/push_release_all.nu')
+    let push = (open --raw (root | path join scripts ci push_release_all.nu))
+    assert ($push | str contains '^just check-release')
+    assert ($push | str contains '--untracked-files=all')
+    assert ($push | str contains 'ensure_unchanged $before')
 }
 
 # GitHub publishes to PyPI with Trusted Publishing; the PyPI projects trust exactly

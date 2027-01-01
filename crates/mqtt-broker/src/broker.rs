@@ -10,7 +10,6 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mqtt_client::QoS;
 use mqtt_client::support::LockExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -36,17 +35,49 @@ use crate::ws::WsByteStream;
 /// self-contained type that can be understood (and tested) on its own.
 /// `BrokerState` itself only holds the config plus the handful of
 /// operations that need to coordinate two subsystems at once.
+/// Serializes lifecycle epochs and connection attachment/teardown. Future
+/// queued-policy commits must take this lock before checking an epoch and a
+/// connection ID. Lock order: commit -> session map -> session -> index;
+/// retained-store locks, when needed, are acquired after the commit gate. Never
+/// hold this guard across an await, foreign callback, or socket I/O.
+#[derive(Default)]
+pub(crate) struct CommitState {
+    pub epoch: u64,
+    pub running: bool,
+    pub policy_generation: Arc<()>,
+    pub auth_generation: Arc<()>,
+    pub enhanced_auth_generation: Arc<()>,
+}
+
+/// Snapshot of both broker policy mode and queue lifecycle, held across a
+/// decision and checked again at commit.
+pub(crate) struct TopicPolicyTicket {
+    pub policy_generation: Arc<()>,
+    pub queue_generation: Arc<()>,
+    pub timeout: Duration,
+}
+
 pub(crate) struct BrokerState {
+    pub commit: Mutex<CommitState>,
     pub config: MqttBrokerConfig,
     pub sessions: SessionRegistry,
     pub retained: RetainStore,
     pub auth_provider: Mutex<Option<SharedAuthProvider>>,
     pub enhanced_auth: Mutex<Option<SharedEnhancedAuth>>,
+    pub queued_enhanced_auth: Arc<
+        mqtt_client::decision_queue::DecisionQueue<
+            crate::queued_auth::Request,
+            crate::EnhancedAuthStepV2,
+        >,
+    >,
+    /// Retained through callback completion, even if an exchange times out.
+    pub enhanced_auth_callbacks: Arc<Semaphore>,
     pub authorizer: Mutex<Option<crate::config::SharedAuthorizer>>,
     pub observer: Mutex<Option<crate::config::SharedObserver>>,
     pub events: EventHub,
     /// Pull-style authentication (see [`crate::auth_queue`]).
     pub auth_requests: AuthQueue,
+    pub topic_requests: Arc<crate::topic_queue::TopicQueue>,
     /// Bounds sockets that haven't completed CONNECT yet (see
     /// [`MAX_UNAUTHENTICATED_CONNECTIONS`]).
     pub handshakes: Arc<Semaphore>,
@@ -61,18 +92,22 @@ impl std::fmt::Debug for BrokerState {
 }
 
 impl BrokerState {
-    fn new(config: MqttBrokerConfig) -> Self {
+    pub(crate) fn new(config: MqttBrokerConfig) -> Self {
         let retained = RetainStore::new(config.max_retained_messages);
         BrokerState {
+            commit: Mutex::new(CommitState::default()),
             config,
             sessions: SessionRegistry::new(),
             retained,
             auth_provider: Mutex::new(None),
             enhanced_auth: Mutex::new(None),
+            queued_enhanced_auth: Arc::new(mqtt_client::decision_queue::DecisionQueue::default()),
+            enhanced_auth_callbacks: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_CONNECTIONS)),
             authorizer: Mutex::new(None),
             observer: Mutex::new(None),
             events: EventHub::new(),
             auth_requests: AuthQueue::default(),
+            topic_requests: Arc::new(crate::topic_queue::TopicQueue::default()),
             handshakes: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_CONNECTIONS)),
         }
     }
@@ -81,16 +116,19 @@ impl BrokerState {
         self.sessions.client_count()
     }
 
-    /// Send every retained message matching `filter` to `client_id`,
-    /// downgrading each to at most `max_qos` — the QoS just granted for
-    /// that subscription. Spans [`RetainStore`] (lookup) and
-    /// [`SessionRegistry`] (delivery), so it lives here rather than on
-    /// either subsystem alone.
-    pub fn send_matching_retained(&self, client_id: &str, filter: &str, max_qos: QoS) {
-        for (topic, msg) in self.retained.matching(filter) {
-            self.sessions
-                .send_retained(client_id, topic, msg.payload, msg.qos.min(max_qos));
+    /// Capture queued-policy mode and its lifecycle under the commit gate.
+    pub fn topic_policy_ticket(&self, epoch: u64) -> Option<TopicPolicyTicket> {
+        let commit = self.commit.lock_safe();
+        if !commit.running || commit.epoch != epoch {
+            return None;
         }
+        self.topic_requests
+            .ticket()
+            .map(|(queue_generation, timeout)| TopicPolicyTicket {
+                policy_generation: commit.policy_generation.clone(),
+                queue_generation,
+                timeout,
+            })
     }
 
     /// Detach `client_id`'s connection (delegating the session
@@ -103,8 +141,16 @@ impl BrokerState {
     /// `conn_id` identifies the *connection* being torn down: if a newer
     /// connection has since taken the client id over, this is a no-op (see
     /// [`SessionRegistry::detach`]).
-    pub fn detach_session(&self, client_id: &str, conn_id: u64, graceful: bool) {
-        let Some(will) = self.sessions.detach(client_id, conn_id, graceful) else {
+    pub fn detach_session(&self, client_id: &str, conn_id: u64, epoch: u64, graceful: bool) {
+        let will = {
+            let commit = self.commit.lock_safe();
+            // A detach first committed after stop/restart cannot admit a
+            // will. A will admitted before stop may finish its callback and
+            // fan-out after stop or restart; neither runs under this gate.
+            let graceful = graceful || !commit.running || commit.epoch != epoch;
+            self.sessions.detach(client_id, conn_id, graceful)
+        };
+        let Some(will) = will else {
             return;
         };
 
@@ -223,13 +269,28 @@ impl MqttBroker {
     /// [`start`](Self::start) to affect connections made right away, but
     /// may be replaced at any time.
     pub fn set_auth_provider(&self, provider: Arc<dyn MqttAuthProvider>) {
-        *self.state.auth_provider.lock_safe() = Some(provider);
+        let old = {
+            let mut commit = self.state.commit.lock_safe();
+            let old = self.state.auth_provider.lock_safe().replace(provider);
+            self.state.auth_requests.invalidate();
+            commit.auth_generation = Arc::new(());
+            old
+        };
+        drop(old);
     }
 
     /// Register topic authorisation (see [`MqttAuthorizer`](crate::MqttAuthorizer)); may be replaced at any time. With
     /// none registered every authenticated client may use every topic.
     pub fn set_authorizer(&self, authorizer: Arc<dyn crate::MqttAuthorizer>) {
-        *self.state.authorizer.lock_safe() = Some(authorizer);
+        let old = {
+            let mut commit = self.state.commit.lock_safe();
+            let old = self.state.authorizer.lock_safe().replace(authorizer);
+            self.state.topic_requests.disable();
+            commit.policy_generation = Arc::new(());
+            old
+        };
+        // A foreign object's destructor must not run under the commit gate.
+        drop(old);
     }
 
     /// Register an observer that sees every accepted message with its payload (see
@@ -243,11 +304,16 @@ impl MqttBroker {
     /// provider set — every CONNECT is queued as an [`AuthRequest`](crate::AuthRequest)
     /// for [`next_auth_request`](Self::next_auth_request); answer it with
     /// [`resolve_auth_request`](Self::resolve_auth_request). A request left
-    /// unanswered for 10 seconds, or dropped because more than `capacity` are
-    /// waiting, is **denied**. `0` disables the queue (and denies anything
-    /// waiting); the broker then falls back to `allow_anonymous`.
+    /// unanswered for 10 seconds or exceeding the outstanding count or byte
+    /// budget is **denied**. Capacity counts pulled and resolved-but-not-reaped
+    /// requests, is clamped to 4096, and the shared logical byte budget is
+    /// 64 MiB. `0` disables the queue (and denies anything waiting); the broker
+    /// then falls back to `allow_anonymous`. Reconfiguration invalidates pending
+    /// decisions. The byte budget is not a total-memory bound.
     pub fn enable_auth_queue(&self, capacity: u32) {
+        let mut commit = self.state.commit.lock_safe();
         self.state.auth_requests.enable(capacity as usize);
+        commit.auth_generation = Arc::new(());
     }
 
     /// The next CONNECT awaiting a decision, waiting up to `timeout_ms`
@@ -269,8 +335,44 @@ impl MqttBroker {
     /// Register the MQTT 5.0 enhanced-authentication provider (multi-round
     /// challenge/response during CONNECT). Without one, a CONNECT that names
     /// an `Authentication Method` is refused with "Bad authentication method".
+    /// Replacing the provider fences an old result that has not attached yet.
+    /// A callback already running may continue after timeout or replacement;
+    /// its global enhanced-auth callback slot is held until it returns, and
+    /// saturation denies new steps.
     pub fn set_enhanced_auth_provider(&self, provider: Arc<dyn MqttEnhancedAuthProvider>) {
-        *self.state.enhanced_auth.lock_safe() = Some(provider);
+        let old = {
+            let mut commit = self.state.commit.lock_safe();
+            let old = self
+                .state
+                .enhanced_auth
+                .lock_safe()
+                .replace(crate::config::SharedEnhancedAuth::Legacy(provider));
+            self.state.queued_enhanced_auth.configure(0);
+            commit.enhanced_auth_generation = Arc::new(());
+            old
+        };
+        drop(old);
+    }
+
+    /// Register a presence-aware enhanced-authentication provider, replacing
+    /// either kind of previous provider. Pending old results are fenced exactly
+    /// as with [`Self::set_enhanced_auth_provider`].
+    pub fn set_enhanced_auth_provider_v2(
+        &self,
+        provider: Arc<dyn crate::MqttEnhancedAuthProviderV2>,
+    ) {
+        let old = {
+            let mut commit = self.state.commit.lock_safe();
+            let old = self
+                .state
+                .enhanced_auth
+                .lock_safe()
+                .replace(crate::config::SharedEnhancedAuth::PresenceAware(provider));
+            self.state.queued_enhanced_auth.configure(0);
+            commit.enhanced_auth_generation = Arc::new(());
+            old
+        };
+        drop(old);
     }
 
     /// Register a listener for connect/disconnect/publish events.
@@ -311,7 +413,6 @@ impl MqttBroker {
             return Err(MqttBrokerError::AlreadyRunning);
         }
         let config = &self.state.config;
-        self.state.sessions.reopen();
         if config.allow_anonymous
             && self.state.auth_provider.lock_safe().is_none()
             && self.state.enhanced_auth.lock_safe().is_none()
@@ -344,6 +445,23 @@ impl MqttBroker {
             None => None,
         };
 
+        // Bind first, then publish the new epoch and reopen atomically with
+        // respect to old handshakes and shutdown. Refuse rather than reuse an
+        // epoch if the sequence is ever exhausted.
+        let epoch = {
+            let mut commit = self.state.commit.lock_safe();
+            let epoch = commit
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| MqttBrokerError::Io("broker lifecycle epoch exhausted".into()))?;
+            self.state.sessions.reopen();
+            self.state.auth_requests.start();
+            self.state.topic_requests.start();
+            commit.epoch = epoch;
+            commit.running = true;
+            epoch
+        };
+
         let mut running = Running {
             tasks: Vec::new(),
             port: tcp.as_ref().map(|l| local_port(l, config.port)),
@@ -360,7 +478,15 @@ impl MqttBroker {
                 "tcp",
                 limiter.clone(),
                 move |stream, peer, permit| {
-                    handle_connection(state.clone(), stream, peer, permit, crate::tls::Peer::Plain)
+                    handle_connection(
+                        state.clone(),
+                        stream,
+                        peer,
+                        permit,
+                        crate::tls::Peer::Plain,
+                        epoch,
+                        0,
+                    )
                 },
             ));
         }
@@ -372,7 +498,7 @@ impl MqttBroker {
                 "ws",
                 limiter.clone(),
                 move |stream, peer, permit| {
-                    accept_ws_connection(state.clone(), stream, peer, permit)
+                    accept_ws_connection(state.clone(), stream, peer, permit, epoch)
                 },
             ));
         }
@@ -384,7 +510,14 @@ impl MqttBroker {
                 "tls",
                 limiter.clone(),
                 move |stream, peer, permit| {
-                    accept_tls_connection(state.clone(), acceptor.clone(), stream, peer, permit)
+                    accept_tls_connection(
+                        state.clone(),
+                        acceptor.clone(),
+                        stream,
+                        peer,
+                        permit,
+                        epoch,
+                    )
                 },
             ));
         }
@@ -418,6 +551,11 @@ impl MqttBroker {
     /// across disconnects (`clean_start = false`) are kept in memory, so a
     /// later [`start`](Self::start) resumes them. Calling `stop()` on a
     /// broker that isn't running is a no-op.
+    ///
+    /// Stop prevents new packet commits and Will admission for the old
+    /// lifecycle, but does not wait for foreign callbacks or fan-out that
+    /// were already admitted. Such work, including a Will admitted before
+    /// stop, may finish after stop or after a subsequent restart.
     pub async fn stop(&self) -> MqttBrokerResult<()> {
         let _lifecycle = self.lifecycle.lock().await;
         self.shutdown();
@@ -452,9 +590,107 @@ impl MqttBroker {
 }
 
 impl MqttBroker {
+    /// Native-only experimental queue. Zero disables; enabling replaces any
+    /// callback provider and mode changes fence in-flight authentication.
+    #[doc(hidden)]
+    pub fn configure_queued_enhanced_auth(&self, capacity: u32) {
+        let old = {
+            let mut commit = self.state.commit.lock_safe();
+            self.state.queued_enhanced_auth.configure(capacity as usize);
+            let replacement = (capacity > 0).then(|| {
+                crate::config::SharedEnhancedAuth::Queued(self.state.queued_enhanced_auth.clone())
+            });
+            let old = std::mem::replace(&mut *self.state.enhanced_auth.lock_safe(), replacement);
+            commit.enhanced_auth_generation = Arc::new(());
+            old
+        };
+        drop(old);
+    }
+
+    #[doc(hidden)]
+    pub async fn next_queued_enhanced_auth(
+        &self,
+        timeout_ms: u32,
+    ) -> Option<(u64, crate::queued_auth::Request)> {
+        self.state
+            .queued_enhanced_auth
+            .next(Duration::from_millis(u64::from(timeout_ms)))
+            .await
+    }
+
+    #[doc(hidden)]
+    pub fn resolve_queued_enhanced_auth(&self, id: u64, step: crate::EnhancedAuthStepV2) -> bool {
+        let len = step.data.as_ref().map_or(0, Vec::len);
+        let capacity = step.data.as_ref().map_or(0, Vec::capacity);
+        if len > u16::MAX as usize || capacity > u16::MAX as usize {
+            return false;
+        }
+        let charge = capacity.saturating_add(std::mem::size_of::<crate::EnhancedAuthStepV2>());
+        self.state.queued_enhanced_auth.resolve(id, step, charge)
+    }
+
+    /// Configure bounded pull-style topic authorization before starting.
+    ///
+    /// Returns false without changing the existing configuration if the broker
+    /// is running, a synchronous authorizer is installed, capacity is outside
+    /// 1..=4096, byte budget is outside 1..=64 MiB, or timeout is outside
+    /// 1..=30,000 milliseconds. The
+    /// byte budget charges each outstanding request, including requests
+    /// already pulled or resolved but not reaped, for twice the complete
+    /// wire-packet size, the current read-buffer capacity, 4097 bytes reserved for pipelined
+    /// read-ahead, decoded property/filter vector slots, transport buffering
+    /// reservations for TLS/WebSocket, and the request's client ID and topic
+    /// strings. This is not a total-memory bound: allocator overhead, other
+    /// decoded metadata, read-buffer spare-capacity growth, pre-admission parsing
+    /// and consumer copies are excluded.
+    /// Requests over capacity or byte budget, unresolved before timeout, cancelled, or
+    /// outstanding at stop are denied. A subsequent `set_authorizer` replaces
+    /// this mode and denies outstanding queued requests.
+    ///
+    /// This Rust-only API is deliberately separate from UniFFI callbacks.
+    pub fn configure_topic_queue(&self, capacity: u32, max_bytes: u32, timeout_ms: u32) -> bool {
+        let mut commit = self.state.commit.lock_safe();
+        if commit.running || self.state.authorizer.lock_safe().is_some() {
+            return false;
+        }
+        if !self.state.topic_requests.configure(
+            capacity as usize,
+            max_bytes as usize,
+            Duration::from_millis(u64::from(timeout_ms)),
+        ) {
+            return false;
+        }
+        commit.policy_generation = Arc::new(());
+        true
+    }
+
+    /// Pull one queued topic request, waiting at most `timeout_ms`. `None`
+    /// means no request arrived or the queue lifecycle changed.
+    pub async fn next_topic_request(&self, timeout_ms: u32) -> Option<crate::TopicRequest> {
+        self.state
+            .topic_requests
+            .next(Duration::from_millis(u64::from(timeout_ms)))
+            .await
+    }
+
+    /// Resolve a pulled request. Returns false if its ID is unknown, unread,
+    /// expired, cancelled or already resolved.
+    pub fn resolve_topic_request(&self, id: u64, allow: bool) -> bool {
+        self.state.topic_requests.resolve(id, allow)
+    }
+
     /// Synchronous core of `stop()`, shared with `Drop`.
     fn shutdown(&self) {
         if let Some(running) = self.running.lock_safe().take() {
+            // Invalidate before signalling: a handshake finishing after this
+            // point cannot attach, even if a subsequent start reopens sessions.
+            {
+                let mut commit = self.state.commit.lock_safe();
+                commit.running = false;
+                self.state.auth_requests.stop();
+                self.state.queued_enhanced_auth.invalidate();
+                self.state.topic_requests.stop();
+            }
             running.abort_tasks();
             self.state.sessions.shutdown_all();
         }
@@ -534,6 +770,7 @@ async fn accept_tls_connection(
     stream: TcpStream,
     peer: String,
     permit: HandshakePermit,
+    epoch: u64,
 ) {
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
         Ok(Ok(tls_stream)) => {
@@ -543,12 +780,21 @@ async fn accept_tls_connection(
                 .peer_certificates()
                 .and_then(|chain| chain.first())
                 .and_then(|leaf| crate::tls::peer_identity(leaf.as_ref()));
+            // TLS may buffer plaintext beyond what the MQTT reader has
+            // consumed. Reserve one maximum packet plus framing slack.
+            let transport_reservation = state
+                .config
+                .max_packet_size_bytes()
+                .saturating_add(1024)
+                .max(64 * 1024);
             handle_connection(
                 state,
                 tls_stream,
                 peer,
                 permit,
                 crate::tls::Peer::Tls(identity),
+                epoch,
+                transport_reservation,
             )
             .await;
         }
@@ -565,6 +811,7 @@ async fn accept_ws_connection(
     stream: TcpStream,
     peer: String,
     permit: HandshakePermit,
+    epoch: u64,
 ) {
     // Cap a single WebSocket message/frame at the MQTT packet limit (plus
     // slack for framing), so the transport can't be used to buffer more than
@@ -624,6 +871,8 @@ async fn accept_ws_connection(
         peer,
         permit,
         crate::tls::Peer::Plain,
+        epoch,
+        limit,
     )
     .await;
 }
@@ -662,6 +911,54 @@ mod tests {
         assert_eq!(n, 0, "third socket is dropped by the broker");
         drop((a, b));
         task.abort();
+    }
+
+    #[test]
+    fn stale_detach_after_restart_cannot_publish_its_will() {
+        use bytes::Bytes;
+        use mqtt_client::protocol::connect::Will;
+        use mqtt_client::protocol::properties::Properties;
+        use mqtt_client::{MqttVersion, QoS};
+        use tokio::sync::{mpsc, oneshot};
+
+        let state = BrokerState::new(MqttBrokerConfig::new("127.0.0.1", 0));
+        let attach = |client_id: &str| {
+            let (sender, _rx) = mpsc::channel(1);
+            let (shutdown, _shutdown_rx) = oneshot::channel();
+            state
+                .sessions
+                .attach(crate::registry::AttachRequest {
+                    client_id: client_id.into(),
+                    version: MqttVersion::V5,
+                    clean_start: true,
+                    will: Some(Will {
+                        topic: "test/will".into(),
+                        payload: Bytes::from_static(b"will"),
+                        qos: QoS::AtLeastOnce,
+                        retain: true,
+                        properties: Properties::new(),
+                        delay_interval: 0,
+                    }),
+                    max_queued: 0,
+                    max_clients: 0,
+                    sender,
+                    budget: crate::session::OutboundBudget::new(1024),
+                    shutdown,
+                })
+                .unwrap()
+                .conn_id
+        };
+        let old = attach("old");
+        {
+            let mut commit = state.commit.lock_safe();
+            commit.running = true;
+            commit.epoch = 2;
+        }
+        state.detach_session("old", old, 1, false);
+        assert!(state.retained.matching("test/will").is_empty());
+        let current = attach("current");
+        state.detach_session("current", current, 2, false);
+        assert_eq!(state.retained.matching("test/will").len(), 1);
     }
 
     #[test]

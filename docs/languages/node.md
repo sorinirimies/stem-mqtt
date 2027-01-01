@@ -123,8 +123,18 @@ broker.set_enhanced_auth_provider({
 const client = new mqtt.MqttClient({ ...options("node-eauth"), auth_method: "X-ADD-ONE",
                                      auth_data: new TextEncoder().encode("hello") });
 client.set_auth_handler({ respond: (_method, challenge) => challenge.map((b) => b + 1) });
+// Illustrative test protocol only, not a real mutual-authentication algorithm.
+client.set_auth_verifier({ verify: (method, data) => method === "X-ADD-ONE" && data != null && new TextDecoder().decode(data) === "welcome" });
 await client.connect();
 ```
+
+This legacy example uses single-use static initial data. Enhanced-auth
+reconnect requires an `MqttAuthExchange` to generate fresh method-specific
+initial data per attempt and validate the transcript; its challenge callback
+also preserves absent versus empty data. Prefer an `MqttAuthExchangeFactory`
+that returns an independent exchange per attempt; never share a stateful direct
+exchange across clients. `MqttEnhancedAuthProviderV2` exposes presence-aware
+broker decisions and per-attempt IDs; bound and expire provider-owned state.
 
 ## TLS
 

@@ -1,0 +1,13 @@
+// Test-only, staged with generated bindings and the native facade library.
+Package {
+    name: "blood_mqtt_facade_smoke"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["uniffi_mqtt_blood_facade_*", "ffi_mqtt_blood_facade_*", "uniffi_blood_copy_*", "uniffi_blood_wait_*"]
+        linux: Link {
+            c_sources: ["uniffi_blood_copy.c", "uniffi_blood_async.c"]
+            libs: ["mqtt_blood_facade", "pthread"]
+            lib_dirs: ["vendor"]
+        }
+    }
+}

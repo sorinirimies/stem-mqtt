@@ -1,0 +1,1343 @@
+priv fn close_client_quiet(move client: Object_Client) needs { UniffiFfi } {
+    let _ignored = try close_Client(move client)
+}
+priv fn close_broker_quiet(move broker: Object_Broker) needs { UniffiFfi } {
+    let _ignored = try close_Broker(move broker)
+}
+
+test "real MQTT 5 client and broker publish and receive" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        assert(!f_Broker_is_running(broker)?)
+        f_Broker_start(broker)?
+        assert(f_Broker_is_running(broker)?)
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let client = f_Client_new("127.0.0.1", port, "blood-smoke", true, 4u32)?
+        defer close_client_quiet(move client)
+        f_Client_enable_message_queue(client, 4u32)?
+        let .None = f_Client_last_disconnect_reason(client)? else { assert(false); return }
+        let connected = f_Client_connect(client)?
+        assert(connected.f_reason_code == 0)
+        assert(f_Client_is_connected(client)?)
+        assert(f_Client_subscribe(client, "blood/+", 2u8)? == 2)
+        for qos in 0..3u64 {
+            let payload = Vec.new<u8>()
+            payload.push(0u8); payload.push(128u8); payload.push(255u8)
+            f_Client_publish(client, "blood/test", payload, qos.to_u8(), false)?
+            let .Some(message) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+            assert(message.f_topic == "blood/test" && message.f_qos == qos.to_u8())
+            assert(message.f_payload.len() == 3 && message.f_payload.view_of()[1] == 128)
+        }
+        f_Client_unsubscribe(client, "blood/+")?
+        let .None = f_Client_next_message(client, 1u32)? else { assert(false); return }
+        let invalid = try {
+            f_Client_publish(client, "x", Vec.new<u8>(), 3u8, false)?
+            false
+        } catch {
+            Error_FacadeError { value } => match value {
+                .V_InvalidQos { message: _ } => true
+                .V_Client { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(invalid)
+        f_Client_disconnect(client)?
+        f_Broker_stop(broker)?
+    }
+}
+
+test "automatic reconnect replays subscriptions after broker restart" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let first = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move first)
+        f_Broker_start(first)?
+        let .Some(port) = f_Broker_bound_port(first)? else { assert(false); return }
+        let options = f_client_options("127.0.0.1", port, "blood-reconnect", true, 4u32)?
+        options.f_auto_reconnect = true
+        options.f_reconnect_backoff_secs = 1u32
+        options.f_reconnect_max_backoff_secs = 1u32
+        let subscriber = f_Client_with_options(options)?
+        defer close_client_quiet(move subscriber)
+        f_Client_connect(subscriber)?
+        assert(f_Client_subscribe(subscriber, "blood/reconnect", 1u8)? == 1)
+        f_Broker_stop(first)?
+        // Bounded polling uses the message queue's wait rather than busy-spin.
+        let disconnected = false
+        for _ in 0..100u64 {
+            if !f_Client_is_connected(subscriber)? { disconnected = true; break }
+            let _none = f_Client_next_message(subscriber, 50u32)?
+        }
+        assert(disconnected)
+        let second = f_Broker_new("127.0.0.1", port, true)?
+        defer close_broker_quiet(move second)
+        f_Broker_start(second)?
+        let reconnected = false
+        for _ in 0..160u64 {
+            if f_Client_is_connected(subscriber)? { reconnected = true; break }
+            let _none = f_Client_next_message(subscriber, 50u32)?
+        }
+        assert(reconnected)
+        let publisher = f_Client_new("127.0.0.1", port, "blood-publisher", true, 1u32)?
+        defer close_client_quiet(move publisher)
+        f_Client_connect(publisher)?
+        // Activation precedes subscription replay; retry until replay commits.
+        let delivered = false
+        for _ in 0..100u64 {
+            let payload = Vec.new<u8>(); payload.push(42u8)
+            f_Client_publish(publisher, "blood/reconnect", payload, 1u8, false)?
+            match f_Client_next_message(subscriber, 50u32)? {
+                .Some(message) => {
+                    assert(message.f_topic == "blood/reconnect" && message.f_payload.view_of()[0] == 42)
+                    delivered = true
+                    break
+                }
+                .None => {}
+            }
+        }
+        assert(delivered)
+        f_Client_disconnect(publisher)?
+        f_Client_disconnect(subscriber)?
+        f_Broker_stop(second)?
+    }
+}
+
+test "broker denies unauthenticated MQTT 3 client" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, false)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let client = f_Client_new("127.0.0.1", port, "blood-denied", false, 1u32)?
+        defer close_client_quiet(move client)
+        let denied = try { f_Client_connect(client)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(denied)
+        f_Broker_stop(broker)?
+    }
+}
+
+test "explicit options start TLS and WebSocket listeners and exchange MQTT over verified TLS" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let cert = std.sys.Fs.read("cert.pem")?
+        let key = std.sys.Fs.read("key.pem")?
+        let options = f_broker_options("127.0.0.1", 0u16)?
+        options.f_ws_port = .Some(0u16)
+        options.f_tls = .Some(Record_BrokerTls {
+            f_port: 0u16, f_cert_pem: cert.clone(), f_key_pem: key,
+            f_client_ca_pem: .None, f_bind_client_id: Enum_CertClientId.V_None, f_tls_only: true,
+        })
+        let broker = f_Broker_with_options(options)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .None = f_Broker_bound_port(broker)? else { assert(false); return }
+        let .Some(_ws_port) = f_Broker_bound_ws_port(broker)? else { assert(false); return }
+        let .Some(tls_port) = f_Broker_bound_tls_port(broker)? else { assert(false); return }
+        let untrusted_options = f_client_options("127.0.0.1", tls_port, "blood-untrusted", true, 1u32)?
+        untrusted_options.f_tls = .Some(Record_ClientTls {
+            f_ca_cert_pem: .None, f_client_cert_pem: .None,
+            f_client_key_pem: .None, f_insecure_skip_certificate_verification: false,
+        })
+        let untrusted = f_Client_with_options(untrusted_options)?
+        defer close_client_quiet(move untrusted)
+        let rejected = try { f_Client_connect(untrusted)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(rejected)
+        let client_options = f_client_options("127.0.0.1", tls_port, "blood-tls", true, 4u32)?
+        client_options.f_tls = .Some(Record_ClientTls {
+            f_ca_cert_pem: .Some(cert), f_client_cert_pem: .None,
+            f_client_key_pem: .None, f_insecure_skip_certificate_verification: false,
+        })
+        let client = f_Client_with_options(client_options)?
+        defer close_client_quiet(move client)
+        let result = f_Client_connect(client)?
+        assert(result.f_reason_code == 0)
+        assert(f_Client_subscribe(client, "blood/tls", 1u8)? == 1)
+        let payload = Vec.new<u8>(); payload.push(255u8)
+        f_Client_publish(client, "blood/tls", payload, 1u8, false)?
+        let .Some(message) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(message.f_payload.len() == 1 && message.f_payload.view_of()[0] == 255)
+        f_Client_disconnect(client)?
+        f_Broker_stop(broker)?
+    }
+}
+
+test "mutual TLS requires a client identity and exchanges MQTT" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let server_cert = std.sys.Fs.read("cert.pem")?
+        let server_key = std.sys.Fs.read("key.pem")?
+        let client_ca = std.sys.Fs.read("client-ca.pem")?
+        let client_cert = std.sys.Fs.read("client-cert.pem")?
+        let client_key = std.sys.Fs.read("client-key.pem")?
+        let options = f_broker_options("127.0.0.1", 0u16)?
+        options.f_tls = .Some(Record_BrokerTls {
+            f_port: 0u16, f_cert_pem: server_cert.clone(), f_key_pem: server_key,
+            f_client_ca_pem: .Some(client_ca), f_bind_client_id: Enum_CertClientId.V_None, f_tls_only: true,
+        })
+        let broker = f_Broker_with_options(options)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_tls_port(broker)? else { assert(false); return }
+        let denied_options = f_client_options("127.0.0.1", port, "without-certificate", true, 1u32)?
+        denied_options.f_tls = .Some(Record_ClientTls {
+            f_ca_cert_pem: .Some(server_cert.clone()), f_client_cert_pem: .None,
+            f_client_key_pem: .None, f_insecure_skip_certificate_verification: false,
+        })
+        let denied = f_Client_with_options(denied_options)?
+        defer close_client_quiet(move denied)
+        let missing_cert_rejected = try { f_Client_connect(denied)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(missing_cert_rejected)
+        let client_options = f_client_options("127.0.0.1", port, "with-certificate", true, 4u32)?
+        client_options.f_tls = .Some(Record_ClientTls {
+            f_ca_cert_pem: .Some(server_cert), f_client_cert_pem: .Some(client_cert),
+            f_client_key_pem: .Some(client_key), f_insecure_skip_certificate_verification: false,
+        })
+        let client = f_Client_with_options(client_options)?
+        defer close_client_quiet(move client)
+        assert(f_Client_connect(client)?.f_reason_code == 0)
+        assert(f_Client_subscribe(client, "blood/mtls", 1u8)? == 1)
+        let payload = Vec.new<u8>(); payload.push(171u8)
+        f_Client_publish(client, "blood/mtls", payload, 1u8, false)?
+        let .Some(message) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(message.f_payload.len() == 1 && message.f_payload.view_of()[0] == 171)
+        f_Client_disconnect(client)?
+        f_Broker_stop(broker)?
+    }
+}
+
+test "invalid option QoS and TLS listener failures are reported" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let options = f_broker_options("127.0.0.1", 0u16)?
+        options.f_max_qos = 3u8
+        let invalid = try {
+            let unexpected = f_Broker_with_options(options)?
+            close_broker_quiet(move unexpected)
+            false
+        } catch {
+            Error_FacadeError { value } => match value {
+                .V_InvalidQos { message: _ } => true
+                .V_Client { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(invalid)
+        let client_options = f_client_options("127.0.0.1", 1u16, "invalid-will", true, 1u32)?
+        client_options.f_will = .Some(Record_Will {
+            f_topic: "will", f_payload: Vec.new<u8>(), f_qos: 9u8, f_retain: false,
+        })
+        let invalid_will = try {
+            let unexpected = f_Client_with_options(client_options)?
+            close_client_quiet(move unexpected)
+            false
+        } catch {
+            Error_FacadeError { value } => match value {
+                .V_InvalidQos { message: _ } => true
+                .V_Client { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(invalid_will)
+        let options = f_broker_options("127.0.0.1", 0u16)?
+        options.f_tls = .Some(Record_BrokerTls {
+            f_port: 0u16, f_cert_pem: Vec.new<u8>(), f_key_pem: Vec.new<u8>(),
+            f_client_ca_pem: .None, f_bind_client_id: Enum_CertClientId.V_None, f_tls_only: false,
+        })
+        let broker = f_Broker_with_options(options)?
+        defer close_broker_quiet(move broker)
+        let failed = try { f_Broker_start(broker)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Broker { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Client { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(failed)
+        assert(f_Broker_bound_port(broker)? is .None)
+    }
+}
+
+test "exact topic ACL and bounded event observation" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let rules = Vec.new<Record_TopicRule>()
+        rules.push(Record_TopicRule {
+            f_client_id: "blood-acl", f_topic: "blood/ok", f_allow_publish: true, f_allow_subscribe: true,
+        })
+        let broker = f_Broker_with_acl(f_broker_options("127.0.0.1", 0u16)?, rules)?
+        defer close_broker_quiet(move broker)
+        f_Broker_enable_event_queue(broker, 8u32, 64u32)?
+        f_Broker_enable_observation_queue(broker, 1u32, 64u32)?
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let client = f_Client_new("127.0.0.1", port, "blood-acl", true, 4u32)?
+        defer close_client_quiet(move client)
+        f_Client_connect(client)?
+        let .Some(connected) = f_Broker_next_event(broker, 2000u32)? else { assert(false); return }
+        let is_connect = match connected {
+            .V_ClientConnected { f_0 } => f_0 == "blood-acl"
+            .V_ClientDisconnected { f_0: _, f_1: _ } => false
+            .V_MessagePublished { f_0: _, f_1: _, f_2: _ } => false
+        }
+        assert(is_connect)
+        assert(f_Client_subscribe(client, "blood/ok", 1u8)? == 1)
+        assert(f_Client_subscribe(client, "blood/#", 1u8)? == 135)
+        let payload = Vec.new<u8>(); payload.push(255u8)
+        f_Client_publish(client, "blood/ok", payload, 1u8, false)?
+        f_Client_publish(client, "blood/ok", Vec.new<u8>(), 1u8, false)?
+        assert(f_Broker_dropped_observations(broker)? == 1)
+        let .Some(observed) = f_Broker_next_observation(broker, 2000u32)? else { assert(false); return }
+        assert(observed.f_client_id == "blood-acl" && observed.f_topic == "blood/ok" && observed.f_qos == 1)
+        assert(observed.f_payload.len() == 1 && observed.f_payload.view_of()[0] == 255)
+        let .Some(published) = f_Broker_next_event(broker, 2000u32)? else { assert(false); return }
+        let is_publish = match published {
+            .V_MessagePublished { f_0, f_1, f_2 } => f_0 == "blood-acl" && f_1 == "blood/ok" && f_2 == 1
+            .V_ClientConnected { f_0: _ } => false
+            .V_ClientDisconnected { f_0: _, f_1: _ } => false
+        }
+        assert(is_publish)
+        let denied = try { f_Client_publish(client, "blood/no", Vec.new<u8>(), 1u8, false)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(denied)
+        let large = std.bytes.Bytes.zeroed(64).into_vec()
+        f_Client_publish(client, "blood/ok", large, 1u8, false)?
+        assert(f_Broker_dropped_observations(broker)? == 2)
+        let .None = f_Broker_next_observation(broker, 1u32)? else { assert(false); return }
+        f_Broker_enable_event_queue(broker, 1u32, 64u32)?
+        f_Client_publish(client, "blood/ok", Vec.new<u8>(), 1u8, false)?
+        f_Client_publish(client, "blood/ok", Vec.new<u8>(), 1u8, false)?
+        assert(f_Broker_dropped_events(broker)? == 1)
+        let .Some(_event) = f_Broker_next_event(broker, 2000u32)? else { assert(false); return }
+        f_Broker_set_topic_acl(broker, Vec.new<Record_TopicRule>())?
+        let empty_denies = try { f_Client_publish(client, "blood/ok", Vec.new<u8>(), 1u8, false)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(empty_denies)
+        f_Client_disconnect(client)?
+        f_Broker_stop(broker)?
+    }
+}
+
+test "dynamic topic queue is polled and resolved from Blood" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_configure_topic_queue(broker, 8u32, 16384u32, 500u32)?
+        f_Broker_enable_observation_queue(broker, 4u32, 4096u32)?
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let client = f_Client_new("127.0.0.1", port, "blood-dynamic", true, 4u32)?
+        defer close_client_quiet(move client)
+        f_Client_connect(client)?
+        let payload = Vec.new<u8>(); payload.push(7u8)
+        // QoS 0 has no acknowledgement, so the call returns while the broker
+        // is independently waiting for the policy decision.
+        f_Client_publish(client, "blood/dynamic", payload, 0u8, false)?
+        let .Some(req) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        assert(req.f_client_id == "blood-dynamic" && req.f_topic == "blood/dynamic")
+        assert(req.f_action is .V_Publish)
+        assert(f_Broker_resolve_topic_request(broker, req.f_id, true)?)
+        assert(!f_Broker_resolve_topic_request(broker, req.f_id, true)?)
+        let .Some(observed) = f_Broker_next_observation(broker, 2000u32)? else { assert(false); return }
+        assert(observed.f_payload.len() == 1 && observed.f_payload.view_of()[0] == 7u8)
+        f_Client_publish(client, "blood/denied", Vec.new<u8>(), 0u8, false)?
+        let .Some(denied) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        assert(denied.f_topic == "blood/denied")
+        assert(f_Broker_resolve_topic_request(broker, denied.f_id, false)?)
+        let .None = f_Broker_next_observation(broker, 100u32)? else { assert(false); return }
+        f_Client_publish(client, "blood/timeout", Vec.new<u8>(), 0u8, false)?
+        let .Some(expired) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        let .None = f_Broker_next_observation(broker, 700u32)? else { assert(false); return }
+        assert(!f_Broker_resolve_topic_request(broker, expired.f_id, true)?)
+        f_Client_disconnect(client)?
+        f_Broker_stop(broker)?
+    }
+}
+
+priv fn close_operation_quiet(move op: Object_ClientOperation) needs { UniffiFfi } {
+    let _ignored = try close_ClientOperation(move op)
+}
+
+test "single-thread started operations service authentication will and topic decisions" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, false)?
+        defer close_broker_quiet(move broker)
+        f_Broker_enable_auth_queue(broker, 4u32)?
+        f_Broker_configure_topic_queue(broker, 4u32, 32768u32, 3000u32)?
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let options = f_client_options("127.0.0.1", port, "blood-start", true, 4u32)?
+        options.f_username = .Some("blood-user")
+        let password = Vec.new<u8>(); password.push(7u8); password.push(255u8)
+        options.f_password = .Some(password)
+        options.f_will = .Some(Record_Will { f_topic: "blood/will", f_payload: Vec.new<u8>(), f_qos: 0u8, f_retain: false })
+        let client = f_Client_with_options(options)?
+        defer close_client_quiet(move client)
+        let connect = f_Client_start_connect(client)?
+        defer close_operation_quiet(move connect)
+        let .Some(auth) = f_Broker_next_auth_request(broker, 2000u32)? else { assert(false); return }
+        assert(auth.f_client_id == "blood-start")
+        let .Some(user) = auth.f_username else { assert(false); return }
+        assert(user == "blood-user")
+        let .Some(secret) = auth.f_password else { assert(false); return }
+        assert(secret.len() == 2 && secret.view_of()[1] == 255u8)
+        let .None = f_ClientOperation_poll(connect)? else { assert(false); return }
+        let .None = f_ClientOperation_wait(connect, 1u32)? else { assert(false); return }
+        let busy = try {
+            let unexpected = f_Client_start_connect(client)?
+            close_operation_quiet(move unexpected)
+            false
+        } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(busy)
+        assert(f_Broker_resolve_auth_request(broker, auth.f_id, true)?)
+        let .Some(will) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        assert(will.f_topic == "blood/will" && will.f_action is .V_Publish)
+        assert(f_Broker_resolve_topic_request(broker, will.f_id, true)?)
+        let .Some(result) = f_ClientOperation_wait(connect, 2000u32)? else { assert(false); return }
+        assert(result is .V_Connected)
+
+        let sub = f_Client_start_subscribe(client, "blood/concurrent/#", 2u8)?
+        defer close_operation_quiet(move sub)
+        let .Some(request) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        assert(request.f_topic == "blood/concurrent/#" && request.f_action is .V_Subscribe)
+        assert(f_Broker_resolve_topic_request(broker, request.f_id, true)?)
+        let .Some(subscribed) = f_ClientOperation_wait(sub, 2000u32)? else { assert(false); return }
+        assert(subscribed is .V_Subscribed)
+
+        let payload = Vec.new<u8>(); payload.push(1u8)
+        let pub1 = f_Client_start_publish(client, "blood/concurrent/one", payload, 1u8, false)?
+        defer close_operation_quiet(move pub1)
+        let .Some(req1) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        assert(req1.f_topic == "blood/concurrent/one")
+        assert(f_Broker_resolve_topic_request(broker, req1.f_id, true)?)
+        let .Some(sent1) = f_ClientOperation_wait(pub1, 2000u32)? else { assert(false); return }
+        assert(sent1 is .V_Published)
+        let .Some(msg1) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(msg1.f_qos == 1u8 && msg1.f_payload.view_of()[0] == 1u8)
+
+        let payload = Vec.new<u8>(); payload.push(2u8)
+        let pub2 = f_Client_start_publish(client, "blood/concurrent/two", payload, 2u8, false)?
+        defer close_operation_quiet(move pub2)
+        let .Some(req2) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        assert(req2.f_topic == "blood/concurrent/two")
+        assert(f_Broker_resolve_topic_request(broker, req2.f_id, true)?)
+        let .Some(sent2) = f_ClientOperation_wait(pub2, 2000u32)? else { assert(false); return }
+        assert(sent2 is .V_Published)
+        let .Some(msg2) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(msg2.f_qos == 2u8 && msg2.f_payload.view_of()[0] == 2u8)
+        let unsub = f_Client_start_unsubscribe(client, "blood/concurrent/#")?
+        defer close_operation_quiet(move unsub)
+        let .Some(unsubscribed) = f_ClientOperation_wait(unsub, 2000u32)? else { assert(false); return }
+        assert(unsubscribed is .V_Unsubscribed)
+        let after_unsub = f_Client_start_publish(client, "blood/concurrent/one", Vec.new<u8>(), 1u8, false)?
+        defer close_operation_quiet(move after_unsub)
+        let .Some(after_request) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        assert(f_Broker_resolve_topic_request(broker, after_request.f_id, true)?)
+        let .Some(after_sent) = f_ClientOperation_wait(after_unsub, 2000u32)? else { assert(false); return }
+        assert(after_sent is .V_Published)
+        let .None = f_Client_next_message(client, 100u32)? else { assert(false); return }
+        let denied = f_Client_start_publish(client, "blood/denied", Vec.new<u8>(), 1u8, false)?
+        defer close_operation_quiet(move denied)
+        let .Some(denied_request) = f_Broker_next_topic_request(broker, 2000u32)? else { assert(false); return }
+        assert(f_Broker_resolve_topic_request(broker, denied_request.f_id, false)?)
+        let rejected = try { let _result = f_ClientOperation_wait(denied, 2000u32)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(rejected)
+        f_Client_disconnect(client)?
+        let bad = f_Client_new("127.0.0.1", port, "blood-auth-denied", true, 1u32)?
+        defer close_client_quiet(move bad)
+        let bad_connect = f_Client_start_connect(bad)?
+        defer close_operation_quiet(move bad_connect)
+        let .Some(bad_auth) = f_Broker_next_auth_request(broker, 2000u32)? else { assert(false); return }
+        assert(f_Broker_resolve_auth_request(broker, bad_auth.f_id, false)?)
+        let auth_rejected = try { let _result = f_ClientOperation_wait(bad_connect, 2000u32)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(auth_rejected)
+        f_Broker_stop(broker)?
+    }
+}
+
+priv fn close_codec_poll_quiet(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    let _ignored = try std.sys.Poll.close(mut poll)
+}
+
+priv fn codec_recv(sock: std.os.Fd, mut poll: std.sys.Poller, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let events = Vec.new<std.sys.PollEvent>()
+    if std.sys.Poll.wait(mut poll, mut events, .Some(2000000000u64))? == 0 { return 0u64 }
+    std.sys.Net.recv_upto(sock, mut into, max)?
+}
+
+// Narrow test-only WebSocket binary framing for short MQTT packets; this is
+// deliberately not a reusable WebSocket implementation or production client.
+priv fn test_ws_send(sock: std.os.Fd, payload: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    assert(payload.len() <= 125)
+    let mask = [1u8, 2u8, 3u8, 4u8]
+    let frame = Vec.new<u8>()
+    frame.push(130u8); frame.push(128u8 | payload.len().to_u8())
+    for key in mask { frame.push(key) }
+    let index = 0u64
+    for byte in payload.view_of() { frame.push(byte ^ mask[index % 4u64]); index = index + 1u64 }
+    std.sys.Net.send(sock, frame.view_of())?
+}
+
+priv fn test_ws_recv(sock: std.os.Fd, mut poll: std.sys.Poller) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let header = std.bytes.Bytes.with_capacity(2)
+    while header.len() < 2 { assert(codec_recv(sock, mut poll, mut header, 2u64 - header.len())? > 0) }
+    assert(header.view_of()[0] == 130u8 && header.view_of()[1] <= 125u8)
+    let length = header.view_of()[1].to_u64()
+    let body = std.bytes.Bytes.with_capacity(length)
+    while body.len() < length { assert(codec_recv(sock, mut poll, mut body, length - body.len())? > 0) }
+    let output = Vec.new<u8>()
+    for byte in body.view_of() { output.push(byte) }
+    output
+}
+
+test "WebSocket broker exchanges MQTT packets with Blood raw socket" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let options = f_broker_options("127.0.0.1", 0u16)?
+        options.f_ws_port = .Some(0u16)
+        let broker = f_Broker_with_options(options)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(ws_port) = f_Broker_bound_ws_port(broker)? else { assert(false); return }
+        let .Some(tcp_port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let client = f_Client_new("127.0.0.1", tcp_port, "blood-ws-tcp", false, 4u32)?
+        defer close_client_quiet(move client)
+        f_Client_connect(client)?
+        f_Client_subscribe(client, "blood/ws", 1u8)?
+        let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(ws_port), .None)?
+        defer std.sys.Net.close_quiet(move sock)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        std.sys.Poll.register(mut poll, sock.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let request = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n"
+        let request_bytes = std.bytes.of_str(request)
+        std.sys.Net.send(sock, request_bytes.view_of())?
+        let response = std.bytes.Bytes.with_capacity(512)
+        loop {
+            assert(response.len() < 2048)
+            assert(codec_recv(sock, mut poll, mut response, 1u64)? > 0)
+            let n = response.len()
+            if n >= 4 && response.view_of()[n - 4] == 13 && response.view_of()[n - 3] == 10 && response.view_of()[n - 2] == 13 && response.view_of()[n - 1] == 10 { break }
+        }
+        assert(response.view_of()[9] == 49 && response.view_of()[10] == 48 && response.view_of()[11] == 49)
+        let connect = Vec.new<u8>()
+        for byte in [16u8, 13u8, 0u8, 4u8, 77u8, 81u8, 84u8, 84u8, 4u8, 2u8, 0u8, 0u8, 0u8, 1u8, 119u8] { connect.push(byte) }
+        test_ws_send(sock, connect)?
+        let ack = test_ws_recv(sock, mut poll)?
+        assert(ack.len() == 4 && ack.view_of()[0] == 32 && ack.view_of()[3] == 0)
+        let payload = Vec.new<u8>(); payload.push(99u8)
+        let frame = f_codec_encode_publish(Record_WirePublish {
+            f_dup: false, f_qos: 0u8, f_retain: false, f_topic: "blood/ws", f_packet_id: .None,
+            f_payload: payload, f_properties: Vec.new<u8>(),
+        }, false)?
+        test_ws_send(sock, frame)?
+        let .Some(message) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(message.f_topic == "blood/ws" && message.f_payload.view_of()[0] == 99)
+        let sub = Vec.new<u8>()
+        for byte in [130u8, 13u8, 0u8, 1u8, 0u8, 8u8, 98u8, 108u8, 111u8, 111u8, 100u8, 47u8, 119u8, 115u8, 0u8] { sub.push(byte) }
+        test_ws_send(sock, sub)?
+        let suback = test_ws_recv(sock, mut poll)?
+        assert(suback.len() == 5 && suback.view_of()[0] == 144 && suback.view_of()[4] == 0)
+        let payload = Vec.new<u8>(); payload.push(77u8)
+        f_Client_publish(client, "blood/ws", payload, 0u8, false)?
+        let mqtt = test_ws_recv(sock, mut poll)?
+        let .Some(decoded) = f_codec_decode_packet(mqtt, false, 4096u32)? else { assert(false); return }
+        let .Some(publish) = decoded.f_publish else { assert(false); return }
+        assert(publish.f_topic == "blood/ws" && publish.f_payload.view_of()[0] == 77)
+        f_Client_disconnect(client)?
+        f_Broker_stop(broker)?
+    }
+}
+
+test "codec publishes over a real raw MQTT socket in both directions" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let subscriber = f_Client_new("127.0.0.1", port, "codec-subscriber", false, 4u32)?
+        defer close_client_quiet(move subscriber)
+        f_Client_connect(subscriber)?
+        f_Client_subscribe(subscriber, "codec/raw", 1u8)?
+
+        let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move sock)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        std.sys.Poll.register(mut poll, sock.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        // CONNECT for MQTT 3.1.1, clean session, client ID 'a'.
+        let connect = Vec.new<u8>()
+        for b in [16u8, 13u8, 0u8, 4u8, 77u8, 81u8, 84u8, 84u8, 4u8, 2u8, 0u8, 0u8, 0u8, 1u8, 97u8] { connect.push(b) }
+        std.sys.Net.send(sock, connect.view_of())?
+        let ack = std.bytes.Bytes.with_capacity(4)
+        while ack.len() < 4 { assert(codec_recv(sock, mut poll, mut ack, 4)? > 0) }
+        assert(ack.view_of()[0] == 32 && ack.view_of()[3] == 0)
+
+        let payload = Vec.new<u8>(); payload.push(0u8); payload.push(128u8); payload.push(255u8)
+        let publish = Record_WirePublish {
+            f_dup: false, f_qos: 0u8, f_retain: false, f_topic: "codec/raw",
+            f_packet_id: .None, f_payload: payload, f_properties: Vec.new<u8>(),
+        }
+        let frame = f_codec_encode_publish(publish, false)?
+        let .Some(decoded) = f_codec_decode_packet(frame, false, 4096u32)? else { assert(false); return }
+        assert(decoded.f_packet_type == 3 && decoded.f_consumed.to_u64() == frame.len())
+        let .Some(parsed) = decoded.f_publish else { assert(false); return }
+        assert(parsed.f_topic == "codec/raw" && parsed.f_payload.view_of()[2] == 255)
+        std.sys.Net.send(sock, frame.view_of())?
+        let .Some(received) = f_Client_next_message(subscriber, 2000u32)? else { assert(false); return }
+        assert(received.f_topic == "codec/raw" && received.f_payload.len() == 3 && received.f_payload.view_of()[1] == 128)
+
+        // Subscribe the raw socket, then decode a broker-to-client PUBLISH.
+        let sub = Vec.new<u8>()
+        for b in [130u8, 14u8, 0u8, 1u8, 0u8, 9u8, 99u8, 111u8, 100u8, 101u8, 99u8, 47u8, 114u8, 97u8, 119u8, 1u8] { sub.push(b) }
+        std.sys.Net.send(sock, sub.view_of())?
+        let suback = std.bytes.Bytes.with_capacity(5)
+        while suback.len() < 5 { assert(codec_recv(sock, mut poll, mut suback, 5)? > 0) }
+        assert(suback.view_of()[0] == 144 && suback.view_of()[4] == 1)
+        let incoming = Vec.new<u8>(); incoming.push(42u8)
+        f_Client_publish(subscriber, "codec/raw", incoming, 0u8, false)?
+        let rx = std.bytes.Bytes.with_capacity(256)
+        let decoded_incoming = loop {
+            assert(codec_recv(sock, mut poll, mut rx, 256)? > 0)
+            let bytes = Vec.new<u8>()
+            for b in rx.view_of() { bytes.push(b) }
+            match f_codec_decode_packet(bytes, false, 4096u32)? {
+                .Some(packet) => break packet,
+                .None => continue,
+            }
+        }
+        assert(decoded_incoming.f_packet_type == 3)
+        let .Some(incoming_packet) = decoded_incoming.f_publish else { assert(false); return }
+        assert(incoming_packet.f_topic == "codec/raw" && incoming_packet.f_payload.view_of()[0] == 42)
+        f_Client_disconnect(subscriber)?
+        f_Broker_stop(broker)?
+    }
+}
+
+test "codec MQTT 5 properties, limits and incomplete packets" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        assert(f_codec_is_valid_topic_name("sensors/温度")?)
+        assert(!f_codec_is_valid_topic_name("sensors/+")?)
+        assert(f_codec_is_valid_filter("sensors/+")?)
+        assert(!f_codec_is_valid_filter("sensors/#/more")?)
+        assert(f_codec_topic_matches("sensors/+", "sensors/温度")?)
+        assert(!f_codec_topic_matches("#", "$$SYS/status")?)
+        let properties = Vec.new<u8>()
+        for b in [4u8, 3u8, 0u8, 1u8, 120u8] { properties.push(b) }
+        let payload = Vec.new<u8>(); payload.push(255u8)
+        let packet = Record_WirePublish {
+            f_dup: true, f_qos: 2u8, f_retain: true, f_topic: "mqtt5/codec",
+            f_packet_id: .Some(42u16), f_payload: payload, f_properties: properties,
+        }
+        let wire = f_codec_encode_publish(packet, true)?
+        let .Some(decoded) = f_codec_decode_packet(wire, true, 4096u32)? else { assert(false); return }
+        let .Some(publish) = decoded.f_publish else { assert(false); return }
+        assert(publish.f_qos == 2 && publish.f_packet_id == .Some(42u16) && publish.f_dup && publish.f_retain)
+        assert(publish.f_properties.len() == 5 && publish.f_properties.view_of()[4] == 120)
+        let partial = Vec.new<u8>(); partial.push(48u8)
+        assert(f_codec_decode_packet(partial, true, 4096u32)? is .None)
+        let too_large = try { f_codec_decode_packet(wire, true, 2u32)?; false } catch {
+            Error_CodecError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(too_large)
+    }
+}
+
+test "codec round-trips a one MiB PUBLISH over Blood FFI" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let payload = Vec.with_capacity<u8>(1048576u64)
+        for _ in 0..1048576u64 { payload.push(90u8) }
+        let p = Record_WirePublish {
+            f_dup: false, f_qos: 0u8, f_retain: false, f_topic: "codec/large",
+            f_packet_id: .None, f_payload: payload, f_properties: Vec.new<u8>(),
+        }
+        let frame = f_codec_encode_publish(p, false)?
+        let .Some(decoded) = f_codec_decode_packet(frame, false, 1100000u32)? else { assert(false); return }
+        let .Some(parsed) = decoded.f_publish else { assert(false); return }
+        assert(parsed.f_payload.len() == 1048576 && parsed.f_payload.view_of()[1048575] == 90)
+    }
+}
+
+test "queued enhanced authentication serves both endpoints on one Blood thread" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_configure_enhanced_auth_queue(broker, 1u32)?
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let options = f_client_options("127.0.0.1", port, "blood-enhanced", true, 1u32)?
+        let client = f_Client_with_queued_auth(options, "X")?
+        defer close_client_quiet(move client)
+        let operation = f_Client_start_connect(client)?
+        defer close_operation_quiet(move operation)
+
+        let .Some(initial) = f_Client_next_enhanced_auth_request(client, 2000u32)? else { assert(false); return }
+        assert(initial.f_phase is .V_Initial)
+        let client_attempt = initial.f_attempt_id
+        let first = Vec.new<u8>(); first.push(42u8)
+        assert(f_Client_resolve_enhanced_auth_request(client, initial.f_id, true, .Some(first))?)
+        let .Some(broker_initial) = f_Broker_next_enhanced_auth_request(broker, 2000u32)? else { assert(false); return }
+        assert(broker_initial.f_client_id == "blood-enhanced" && broker_initial.f_round == 0u32)
+        let .Some(first_data) = broker_initial.f_data else { assert(false); return }
+        assert(first_data.len() == 1 && first_data.view_of()[0] == 42u8)
+        let broker_attempt = broker_initial.f_attempt_id
+        assert(f_Broker_resolve_enhanced_auth_request(broker, broker_initial.f_id, .V_Continue, .None)?)
+        let .Some(challenge) = f_Client_next_enhanced_auth_request(client, 2000u32)? else { assert(false); return }
+        assert(challenge.f_phase is .V_Challenge && challenge.f_attempt_id == client_attempt)
+        let .None = challenge.f_data else { assert(false); return }
+        assert(f_Client_resolve_enhanced_auth_request(client, challenge.f_id, true, .Some(Vec.new<u8>()))?)
+        let .Some(broker_reply) = f_Broker_next_enhanced_auth_request(broker, 2000u32)? else { assert(false); return }
+        assert(broker_reply.f_attempt_id == broker_attempt && broker_reply.f_round == 1u32)
+        let .Some(reply_data) = broker_reply.f_data else { assert(false); return }
+        assert(reply_data.len() == 0)
+        let final_data = Vec.new<u8>(); final_data.push(99u8)
+        assert(f_Broker_resolve_enhanced_auth_request(broker, broker_reply.f_id, .V_Success, .Some(final_data))?)
+        let .Some(verify) = f_Client_next_enhanced_auth_request(client, 2000u32)? else { assert(false); return }
+        assert(verify.f_phase is .V_Verify && verify.f_attempt_id == client_attempt)
+        let .Some(server_final) = verify.f_data else { assert(false); return }
+        assert(server_final.len() == 1 && server_final.view_of()[0] == 99u8)
+        assert(!f_Client_is_connected(client)?)
+        assert(f_Client_resolve_enhanced_auth_request(client, verify.f_id, true, .None)?)
+        let .Some(result) = f_ClientOperation_wait(operation, 2000u32)? else { assert(false); return }
+        assert(result is .V_Connected)
+        assert(f_Client_is_connected(client)?)
+        f_Client_disconnect(client)?
+        f_Broker_stop(broker)?
+    }
+}
+
+test "queued enhanced authentication rejects cancellation and final verification" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_configure_enhanced_auth_queue(broker, 1u32)?
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let cancelled_options = f_client_options("127.0.0.1", port, "blood-enhanced-cancel", true, 1u32)?
+        let cancelled = f_Client_with_queued_auth(cancelled_options, "X")?
+        defer close_client_quiet(move cancelled)
+        let cancelled_op = f_Client_start_connect(cancelled)?
+        defer close_operation_quiet(move cancelled_op)
+        let .Some(pending) = f_Client_next_enhanced_auth_request(cancelled, 2000u32)? else { assert(false); return }
+        f_Client_disconnect(cancelled)?
+        assert(!f_Client_resolve_enhanced_auth_request(cancelled, pending.f_id, true, .None)?)
+        let cancelled_failed = try { let _result = f_ClientOperation_wait(cancelled_op, 2000u32)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(cancelled_failed && !f_Client_is_connected(cancelled)?)
+
+        let reject_options = f_client_options("127.0.0.1", port, "blood-enhanced-reject", true, 1u32)?
+        let reject = f_Client_with_queued_auth(reject_options, "X")?
+        defer close_client_quiet(move reject)
+        let reject_op = f_Client_start_connect(reject)?
+        defer close_operation_quiet(move reject_op)
+        let .Some(initial) = f_Client_next_enhanced_auth_request(reject, 2000u32)? else { assert(false); return }
+        assert(f_Client_resolve_enhanced_auth_request(reject, initial.f_id, true, .None)?)
+        let .Some(round) = f_Broker_next_enhanced_auth_request(broker, 2000u32)? else { assert(false); return }
+        assert(f_Broker_resolve_enhanced_auth_request(broker, round.f_id, .V_Success, .None)?)
+        let .Some(final_check) = f_Client_next_enhanced_auth_request(reject, 2000u32)? else { assert(false); return }
+        assert(final_check.f_phase is .V_Verify)
+        assert(f_Client_resolve_enhanced_auth_request(reject, final_check.f_id, false, .None)?)
+        let rejected = try { let _result = f_ClientOperation_wait(reject_op, 2000u32)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(rejected && !f_Client_is_connected(reject)?)
+        f_Broker_stop(broker)?
+    }
+}
+
+test "typed MQTT 5 properties cross the Blood FFI" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let properties = Vec.new<Enum_WireProperty>()
+        properties.push(.V_ContentType { f_0: "x" })
+        properties.push(.V_SubscriptionIdentifier { f_0: 16384u32 })
+        properties.push(.V_UserProperty { f_0: "k", f_1: "v" })
+        properties.push(.V_UserProperty { f_0: "k", f_1: "w" })
+        properties.push(.V_AuthenticationData { f_0: Vec.new<u8>() })
+        properties.push(.V_ReceiveMaximum { f_0: 20u16 })
+        let encoded = f_codec_encode_properties(properties)?
+        let expected = [28u8, 3u8, 0u8, 1u8, 120u8, 11u8, 128u8, 128u8, 1u8,
+            38u8, 0u8, 1u8, 107u8, 0u8, 1u8, 118u8,
+            38u8, 0u8, 1u8, 107u8, 0u8, 1u8, 119u8,
+            22u8, 0u8, 0u8, 33u8, 0u8, 20u8]
+        assert(encoded.len() == expected.len())
+        for i in 0..expected.len() { assert(encoded.view_of()[i] == expected[i]) }
+        let decoded = f_codec_decode_properties(encoded)?
+        assert(decoded.len() == 6)
+        let again = f_codec_encode_properties(decoded)?
+        for i in 0..expected.len() { assert(again.view_of()[i] == expected[i]) }
+        let publish_properties = Vec.new<Enum_WireProperty>()
+        publish_properties.push(.V_ContentType { f_0: "x" })
+        publish_properties.push(.V_UserProperty { f_0: "k", f_1: "v" })
+        let packet = Record_WirePublish {
+            f_dup: false, f_qos: 0u8, f_retain: false, f_topic: "typed/properties",
+            f_packet_id: .None, f_payload: Vec.new<u8>(),
+            f_properties: f_codec_encode_properties(publish_properties)?,
+        }
+        let frame = f_codec_encode_publish(packet, true)?
+        let .Some(parsed) = f_codec_decode_packet(frame, true, 4096u32)? else { assert(false); return }
+        let .Some(publish) = parsed.f_publish else { assert(false); return }
+        assert(f_codec_decode_properties(publish.f_properties)?.len() == 2)
+        let malformed = Vec.new<u8>(); malformed.push(0u8); malformed.push(0u8)
+        let rejected = try { f_codec_decode_properties(malformed)?; false } catch {
+            Error_CodecError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(rejected)
+    }
+}
+
+test "all typed property variants round-trip through Blood" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let properties = Vec.new<Enum_WireProperty>()
+        properties.push(.V_PayloadFormatIndicator { f_0: 1u8 })
+        properties.push(.V_MessageExpiryInterval { f_0: 42u32 })
+        properties.push(.V_ContentType { f_0: "text/plain" })
+        properties.push(.V_ResponseTopic { f_0: "reply" })
+        let binary = Vec.new<u8>(); binary.push(255u8)
+        properties.push(.V_CorrelationData { f_0: binary })
+        properties.push(.V_SubscriptionIdentifier { f_0: 16384u32 })
+        properties.push(.V_SessionExpiryInterval { f_0: 100u32 })
+        properties.push(.V_AssignedClientIdentifier { f_0: "id" })
+        properties.push(.V_ServerKeepAlive { f_0: 60u16 })
+        properties.push(.V_AuthenticationMethod { f_0: "test" })
+        properties.push(.V_AuthenticationData { f_0: Vec.new<u8>() })
+        properties.push(.V_RequestProblemInformation { f_0: 1u8 })
+        properties.push(.V_WillDelayInterval { f_0: 7u32 })
+        properties.push(.V_RequestResponseInformation { f_0: 0u8 })
+        properties.push(.V_ResponseInformation { f_0: "info" })
+        properties.push(.V_ServerReference { f_0: "server" })
+        properties.push(.V_ReasonString { f_0: "reason" })
+        properties.push(.V_ReceiveMaximum { f_0: 16u16 })
+        properties.push(.V_TopicAliasMaximum { f_0: 32u16 })
+        properties.push(.V_TopicAlias { f_0: 4u16 })
+        properties.push(.V_MaximumQos { f_0: 1u8 })
+        properties.push(.V_RetainAvailable { f_0: 1u8 })
+        properties.push(.V_UserProperty { f_0: "k", f_1: "v" })
+        properties.push(.V_MaximumPacketSize { f_0: 9999u32 })
+        properties.push(.V_WildcardSubscriptionAvailable { f_0: 1u8 })
+        properties.push(.V_SubscriptionIdentifierAvailable { f_0: 1u8 })
+        properties.push(.V_SharedSubscriptionAvailable { f_0: 1u8 })
+        let first = f_codec_encode_properties(properties)?
+        let decoded = f_codec_decode_properties(first)?
+        assert(decoded.len() == 27)
+        let second = f_codec_encode_properties(decoded)?
+        assert(second.len() == first.len())
+        for i in 0..first.len() { assert(first.view_of()[i] == second.view_of()[i]) }
+    }
+}
+
+priv fn control_test_ack() -> Record_WireAck {
+    let properties = Vec.new<Enum_WireProperty>()
+    properties.push(.V_ReasonString { f_0: "ok" })
+    Record_WireAck { f_packet_id: 42u16, f_reason_code: 128u8, f_properties: properties }
+}
+
+test "typed control packet families cross the Blood FFI" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let methods = Vec.new<Enum_WireProperty>()
+        methods.push(.V_AuthenticationMethod { f_0: "X" })
+        methods.push(.V_AuthenticationData { f_0: Vec.new<u8>() })
+        let cases = Vec.new<Enum_WireControl>()
+        cases.push(.V_PubAck { f_0: control_test_ack() })
+        cases.push(.V_PubRec { f_0: control_test_ack() })
+        cases.push(.V_PubRel { f_0: control_test_ack() })
+        cases.push(.V_PubComp { f_0: control_test_ack() })
+        cases.push(.V_PingReq)
+        cases.push(.V_PingResp)
+        cases.push(.V_Disconnect { f_0: Record_WireReason { f_reason_code: 128u8, f_properties: Vec.new<Enum_WireProperty>() } })
+        cases.push(.V_Auth { f_0: Record_WireReason { f_reason_code: 24u8, f_properties: methods } })
+        let headers = [64u8, 80u8, 98u8, 112u8, 192u8, 208u8, 224u8, 240u8]
+        for i in 0..cases.len() {
+            let wire = f_codec_encode_control(cases.view_of()[i], true)?
+            assert(wire.view_of()[0] == headers[i])
+            let partial = Vec.new<u8>(); partial.push(headers[i])
+            assert(f_codec_decode_control(partial, true, 1024u32)? is .None)
+            let .Some(decoded) = f_codec_decode_control(wire, true, 1024u32)? else { assert(false); return }
+            assert(decoded.f_consumed.to_u64() == wire.len())
+            if i == 0 {
+                let expected = [64u8, 9u8, 0u8, 42u8, 128u8, 5u8, 31u8, 0u8, 2u8, 111u8, 107u8]
+                assert(wire.len() == expected.len())
+                for j in 0..wire.len() { assert(wire.view_of()[j] == expected[j]) }
+                let .V_PubAck { f_0: parsed } = decoded.f_control else { assert(false); return }
+                assert(parsed.f_packet_id == 42 && parsed.f_reason_code == 128 && parsed.f_properties.len() == 1)
+            }
+            let again = f_codec_encode_control(decoded.f_control, true)?
+            assert(again.len() == wire.len())
+            for j in 0..wire.len() { assert(again.view_of()[j] == wire.view_of()[j]) }
+        }
+        let rejected = try {
+            f_codec_encode_control(.V_Auth { f_0: Record_WireReason { f_reason_code: 0u8, f_properties: Vec.new<Enum_WireProperty>() } }, false)?
+            false
+        } catch {
+            Error_CodecError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(rejected)
+    }
+}
+
+test "typed CONNECT and subscription families cross Blood FFI" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let properties = Vec.new<Enum_WireProperty>()
+        properties.push(.V_SessionExpiryInterval { f_0: 42u32 })
+        let will_properties = Vec.new<Enum_WireProperty>()
+        will_properties.push(.V_WillDelayInterval { f_0: 5u32 })
+        let will_payload = Vec.new<u8>(); will_payload.push(255u8)
+        let will = Record_WireConnectWill { f_topic: "will", f_payload: will_payload,
+            f_qos: 1u8, f_retain: true, f_properties: will_properties }
+        let cases = Vec.new<Enum_WireSession>()
+        cases.push(.V_Connect { f_0: Record_WireConnect {
+            f_mqtt5: true, f_client_id: "client", f_clean_start: true, f_keep_alive: 60u16,
+            f_username: .Some("user"), f_password: .Some(Vec.new<u8>()), f_will: .Some(will), f_properties: properties,
+        } })
+        cases.push(.V_ConnAck { f_0: Record_WireConnAck { f_session_present: true, f_reason_code: 0u8, f_properties: Vec.new<Enum_WireProperty>() } })
+        let filters = Vec.new<Record_WireSubscribeFilter>()
+        filters.push(Record_WireSubscribeFilter { f_topic_filter: "a/+", f_qos: 1u8,
+            f_no_local: true, f_retain_as_published: false, f_retain_handling: 2u8 })
+        cases.push(.V_Subscribe { f_0: Record_WireSubscribe { f_packet_id: 7u16, f_filters: filters, f_properties: Vec.new<Enum_WireProperty>() } })
+        let codes = Vec.new<u8>(); codes.push(1u8); codes.push(128u8)
+        cases.push(.V_SubAck { f_0: Record_WireSubAck { f_packet_id: 7u16, f_reason_codes: codes, f_properties: Vec.new<Enum_WireProperty>() } })
+        let names = Vec.new<str>(); names.push("a/+"); names.push("b/#")
+        cases.push(.V_Unsubscribe { f_0: Record_WireUnsubscribe { f_packet_id: 8u16, f_topic_filters: names, f_properties: Vec.new<Enum_WireProperty>() } })
+        let unsubs = Vec.new<u8>(); unsubs.push(0u8); unsubs.push(17u8)
+        cases.push(.V_UnsubAck { f_0: Record_WireUnsubAck { f_packet_id: 8u16, f_reason_codes: unsubs, f_properties: Vec.new<Enum_WireProperty>() } })
+        let headers = [16u8, 32u8, 130u8, 144u8, 162u8, 176u8]
+        for i in 0..cases.len() {
+            let wire = f_codec_encode_session(cases.view_of()[i], true)?
+            assert(wire.view_of()[0] == headers[i])
+            let partial = Vec.new<u8>(); partial.push(headers[i])
+            assert(f_codec_decode_session(partial, true, 4096u32)? is .None)
+            let .Some(decoded) = f_codec_decode_session(wire, true, 4096u32)? else { assert(false); return }
+            assert(decoded.f_consumed.to_u64() == wire.len())
+            if i == 0 {
+                let .V_Connect { f_0: connect } = decoded.f_packet else { assert(false); return }
+                assert(connect.f_client_id == "client" && connect.f_mqtt5)
+                let .Some(password) = connect.f_password else { assert(false); return }
+                assert(password.len() == 0)
+                let .Some(will) = connect.f_will else { assert(false); return }
+                assert(will.f_topic == "will" && will.f_payload.view_of()[0] == 255u8 && will.f_properties.len() == 1)
+            }
+            let again = f_codec_encode_session(decoded.f_packet, true)?
+            assert(again.len() == wire.len())
+            for j in 0..wire.len() { assert(again.view_of()[j] == wire.view_of()[j]) }
+        }
+        let rejected = try {
+            f_codec_encode_session(.V_ConnAck { f_0: Record_WireConnAck { f_session_present: false, f_reason_code: 151u8, f_properties: Vec.new<Enum_WireProperty>() } }, false)?
+            false
+        } catch {
+            Error_CodecError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(rejected)
+    }
+}
+
+test "typed session packets exchange over real broker socket" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move sock)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        std.sys.Poll.register(mut poll, sock.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let connect = f_codec_encode_session(.V_Connect { f_0: Record_WireConnect {
+            f_mqtt5: false, f_client_id: "typed-raw", f_clean_start: true, f_keep_alive: 30u16,
+            f_username: .None, f_password: .None, f_will: .None, f_properties: Vec.new<Enum_WireProperty>(),
+        } }, false)?
+        std.sys.Net.send(sock, connect.view_of())?
+        let connack = std.bytes.Bytes.with_capacity(4)
+        while connack.len() < 4 { assert(codec_recv(sock, mut poll, mut connack, 4u64 - connack.len())? > 0) }
+        let connack_bytes = Vec.new<u8>(); for b in connack.view_of() { connack_bytes.push(b) }
+        let .Some(ca) = f_codec_decode_session(connack_bytes, false, 1024u32)? else { assert(false); return }
+        let .V_ConnAck { f_0: result } = ca.f_packet else { assert(false); return }
+        assert(result.f_reason_code == 0)
+        let filters = Vec.new<Record_WireSubscribeFilter>()
+        filters.push(Record_WireSubscribeFilter { f_topic_filter: "typed/raw", f_qos: 1u8,
+            f_no_local: false, f_retain_as_published: false, f_retain_handling: 0u8 })
+        let sub = f_codec_encode_session(.V_Subscribe { f_0: Record_WireSubscribe {
+            f_packet_id: 7u16, f_filters: filters, f_properties: Vec.new<Enum_WireProperty>(),
+        } }, false)?
+        std.sys.Net.send(sock, sub.view_of())?
+        let suback = std.bytes.Bytes.with_capacity(5)
+        while suback.len() < 5 { assert(codec_recv(sock, mut poll, mut suback, 5u64 - suback.len())? > 0) }
+        let suback_bytes = Vec.new<u8>(); for b in suback.view_of() { suback_bytes.push(b) }
+        let .Some(sa) = f_codec_decode_session(suback_bytes, false, 1024u32)? else { assert(false); return }
+        let .V_SubAck { f_0: accepted } = sa.f_packet else { assert(false); return }
+        assert(accepted.f_packet_id == 7 && accepted.f_reason_codes.len() == 1 && accepted.f_reason_codes.view_of()[0] == 1)
+        let names = Vec.new<str>(); names.push("typed/raw")
+        let unsub = f_codec_encode_session(.V_Unsubscribe { f_0: Record_WireUnsubscribe {
+            f_packet_id: 8u16, f_topic_filters: names, f_properties: Vec.new<Enum_WireProperty>(),
+        } }, false)?
+        std.sys.Net.send(sock, unsub.view_of())?
+        let unsuback = std.bytes.Bytes.with_capacity(4)
+        while unsuback.len() < 4 { assert(codec_recv(sock, mut poll, mut unsuback, 4u64 - unsuback.len())? > 0) }
+        let unsuback_bytes = Vec.new<u8>(); for b in unsuback.view_of() { unsuback_bytes.push(b) }
+        let .Some(ua) = f_codec_decode_session(unsuback_bytes, false, 1024u32)? else { assert(false); return }
+        let .V_UnsubAck { f_0: removed } = ua.f_packet else { assert(false); return }
+        assert(removed.f_packet_id == 8 && removed.f_reason_codes.len() == 0)
+        f_Broker_stop(broker)?
+    }
+}
+
+priv fn close_codec_stream_quiet(move stream: Object_CodecStream) needs { UniffiFfi } {
+    let _ignored = try close_CodecStream(move stream)
+}
+
+test "bounded stream handles partial and pipelined frames" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let stream = f_CodecStream_new(4u32, 5u32)?
+        defer close_codec_stream_quiet(move stream)
+        let one = Vec.new<u8>(); one.push(192u8)
+        assert(f_CodecStream_feed(stream, one)? == 1)
+        assert(f_CodecStream_next(stream, false)? is .None)
+        let rest = Vec.new<u8>(); rest.push(0u8); rest.push(208u8); rest.push(0u8)
+        assert(f_CodecStream_feed(stream, rest)? == 4)
+        let overflow = Vec.new<u8>(); overflow.push(224u8); overflow.push(0u8)
+        let rejected = try { f_CodecStream_feed(stream, overflow)?; false } catch {
+            Error_CodecError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(rejected && f_CodecStream_buffered_len(stream)? == 4)
+        let .Some(first) = f_CodecStream_next(stream, false)? else { assert(false); return }
+        assert(first.f_packet_type == 12 && first.f_frame.len() == 2)
+        assert(f_CodecStream_buffered_len(stream)? == 2)
+        let .Some(second) = f_CodecStream_next(stream, false)? else { assert(false); return }
+        assert(second.f_packet_type == 13 && f_CodecStream_buffered_len(stream)? == 0)
+        let malformed = Vec.new<u8>(); malformed.push(193u8); malformed.push(0u8)
+        f_CodecStream_feed(stream, malformed)?
+        let invalid = try { f_CodecStream_next(stream, false)?; false } catch {
+            Error_CodecError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(invalid && f_CodecStream_buffered_len(stream)? == 2)
+        assert(f_CodecStream_clear(stream)? == 2 && f_CodecStream_buffered_len(stream)? == 0)
+    }
+}
+
+test "bounded stream receives a fragmented one MiB PUBLISH over Blood FFI" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let payload = Vec.with_capacity<u8>(1048576u64)
+        for _ in 0..1048576u64 { payload.push(90u8) }
+        let wire = f_codec_encode_publish(Record_WirePublish {
+            f_dup: false, f_qos: 0u8, f_retain: false, f_topic: "stream/large",
+            f_packet_id: .None, f_payload: payload, f_properties: Vec.new<u8>(),
+        }, false)?
+        let stream = f_CodecStream_new(1100000u32, 1100000u32)?
+        defer close_codec_stream_quiet(move stream)
+        let first = Vec.with_capacity<u8>(500000u64)
+        for i in 0..500000u64 { first.push(wire.view_of()[i]) }
+        f_CodecStream_feed(stream, first)?
+        assert(f_CodecStream_next(stream, false)? is .None)
+        let rest = Vec.with_capacity<u8>(wire.len() - 500000u64)
+        for i in 500000u64..wire.len() { rest.push(wire.view_of()[i]) }
+        f_CodecStream_feed(stream, rest)?
+        let .Some(decoded) = f_CodecStream_next(stream, false)? else { assert(false); return }
+        let .Some(publish) = decoded.f_publish else { assert(false); return }
+        assert(publish.f_payload.len() == 1048576 && publish.f_payload.view_of()[1048575] == 90)
+        assert(f_CodecStream_buffered_len(stream)? == 0)
+    }
+}
+
+priv fn close_bridge_quiet(move client: Object_BridgeClient) needs { UniffiFfi } {
+    let _ignored = try close_BridgeClient(move client)
+}
+
+priv fn drive_bridge(client: Object_BridgeClient, sock: std.os.Fd, mut poll: std.sys.Poller) -> Enum_BridgeResult needs { std.sys.Net, std.sys.Poll, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_FacadeError } {
+    let events = Vec.new<std.sys.PollEvent>()
+    for _ in 0..10000u64 {
+        if f_BridgeClient_poll_result(client)? is .Some(result) { return result }
+        if f_BridgeClient_take_write(client)? is .Some(write) {
+            let count = if write.f_bytes.len() > 4096 { 4096u64 } else if write.f_bytes.len() > 1024 { write.f_bytes.len() } else if write.f_bytes.len() < 7 { write.f_bytes.len() } else { 7u64 }
+            let partial = Vec.new<u8>()
+            for i in 0..count { partial.push(write.f_bytes.view_of()[i]) }
+            std.sys.Net.send(sock, partial.view_of())?
+            assert(f_BridgeClient_complete_write(client, write.f_id, count.to_u32(), false)?)
+        }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(1000000u64))? > 0 {
+            let available: Option<u32> = try { .Some(f_BridgeClient_input_remaining(client)?) } catch {
+                Error_FacadeError { value: _ } => .None
+                UniffiError { .. } => .None
+            }
+            let .Some(room) = available else {
+                if f_BridgeClient_poll_result(client)? is .Some(result) { return result }
+                assert(false); return .V_Failed { f_0: "bridge closed without result" }
+            }
+            if room == 0 { continue }
+            let limit = if room < 4096 { room.to_u64() } else { 4096u64 }
+            let input = std.bytes.Bytes.with_capacity(limit)
+            let n = std.sys.Net.recv_upto(sock, mut input, limit)?
+            if n == 0 {
+                let ok = try { f_BridgeClient_finish_input(client)?; true } catch {
+                    Error_FacadeError { value: _ } => false
+                    UniffiError { .. } => false
+                }
+                if !ok {
+                    if f_BridgeClient_poll_result(client)? is .Some(result) { return result }
+                    assert(false)
+                }
+            } else {
+                let bytes = Vec.new<u8>()
+                for b in input.view_of() { bytes.push(b) }
+                let ok = try { f_BridgeClient_feed_input(client, bytes)?; true } catch {
+                    Error_FacadeError { value: _ } => false
+                    UniffiError { .. } => false
+                }
+                if !ok {
+                    if f_BridgeClient_poll_result(client)? is .Some(result) { return result }
+                    assert(false)
+                }
+            }
+        }
+    }
+    assert(false)
+    .V_Failed { f_0: "bridge test timed out" }
+}
+
+test "custom transport bridge exchanges MQTT over a Blood-owned socket" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move sock)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        std.sys.Poll.register(mut poll, sock.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let bridge = f_BridgeClient_new(f_bridge_options("blood-bridge", false)?)?
+        defer close_bridge_quiet(move bridge)
+        f_BridgeClient_start_connect(bridge)?
+        assert(drive_bridge(bridge, sock, mut poll)? is .V_Connected)
+        f_BridgeClient_start_subscribe(bridge, "blood/bridge", 1u8)?
+        assert(drive_bridge(bridge, sock, mut poll)? is .V_Subscribed)
+        let message = Vec.new<u8>(); message.push(77u8); message.push(255u8)
+        f_BridgeClient_start_publish(bridge, "blood/bridge", message, 1u8, false)?
+        assert(drive_bridge(bridge, sock, mut poll)? is .V_Published)
+        f_BridgeClient_start_poll(bridge, 1000u32)?
+        let .V_Polled { f_0: .Some(received) } = drive_bridge(bridge, sock, mut poll)? else { assert(false); return }
+        assert(received.f_topic == "blood/bridge" && received.f_payload.len() == 2 && received.f_payload.view_of()[1] == 255)
+        let large = Vec.with_capacity<u8>(65536u64)
+        for _ in 0..65536u64 { large.push(90u8) }
+        f_BridgeClient_start_publish(bridge, "blood/bridge", large, 1u8, false)?
+        assert(drive_bridge(bridge, sock, mut poll)? is .V_Published)
+        f_BridgeClient_start_poll(bridge, 1000u32)?
+        let .V_Polled { f_0: .Some(large_received) } = drive_bridge(bridge, sock, mut poll)? else { assert(false); return }
+        assert(large_received.f_payload.len() == 65536 && large_received.f_payload.view_of()[65535] == 90)
+        f_BridgeClient_start_unsubscribe(bridge, "blood/bridge")?
+        assert(drive_bridge(bridge, sock, mut poll)? is .V_Unsubscribed)
+        f_BridgeClient_start_disconnect(bridge)?
+        assert(drive_bridge(bridge, sock, mut poll)? is .V_Disconnected)
+        f_Broker_stop(broker)?
+    }
+}
+
+test "custom transport bridge bounds input and supports terminal close" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let options = f_bridge_options("blood-bridge-close", false)?
+        options.f_input_capacity = 4u32
+        let bridge = f_BridgeClient_new(options)?
+        defer close_bridge_quiet(move bridge)
+        assert(f_BridgeClient_input_remaining(bridge)? == 4)
+        let input = Vec.new<u8>(); input.push(1u8); input.push(2u8); input.push(3u8)
+        assert(f_BridgeClient_feed_input(bridge, input)? == 3)
+        let too_much = Vec.new<u8>(); too_much.push(4u8); too_much.push(5u8)
+        let rejected = try { f_BridgeClient_feed_input(bridge, too_much)?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(rejected && f_BridgeClient_input_remaining(bridge)? == 1)
+        f_BridgeClient_start_connect(bridge)?
+        f_BridgeClient_close(bridge)?
+        let .Some(result) = f_BridgeClient_poll_result(bridge)? else { assert(false); return }
+        assert(result is .V_Failed)
+    }
+}
+
+priv fn await_bridge_write(client: Object_BridgeClient, mut poll: std.sys.Poller) -> Option<Record_BridgeWrite> needs { std.sys.Poll, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_FacadeError } {
+    let events = Vec.new<std.sys.PollEvent>()
+    for _ in 0..5000u64 {
+        if f_BridgeClient_take_write(client)? is .Some(write) { return .Some(write) }
+        std.sys.Poll.wait(mut poll, mut events, .Some(1000000u64))?
+    }
+    .None
+}
+
+priv fn await_bridge_result(client: Object_BridgeClient, mut poll: std.sys.Poller) -> Option<Enum_BridgeResult> needs { std.sys.Poll, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_FacadeError } {
+    let events = Vec.new<std.sys.PollEvent>()
+    for _ in 0..5000u64 {
+        if f_BridgeClient_poll_result(client)? is .Some(result) { return .Some(result) }
+        std.sys.Poll.wait(mut poll, mut events, .Some(1000000u64))?
+    }
+    .None
+}
+
+test "custom transport bridge drains acknowledged messages after overflow" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy } {
+        let options = f_bridge_options("blood-drain", false)?
+        options.f_max_inbox_messages = 1u32
+        let bridge = f_BridgeClient_new(options)?
+        defer close_bridge_quiet(move bridge)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        f_BridgeClient_start_connect(bridge)?
+        let .Some(connect) = await_bridge_write(bridge, mut poll)? else { assert(false); return }
+        assert(f_BridgeClient_complete_write(bridge, connect.f_id, connect.f_bytes.len().to_u32(), false)?)
+        let wire = Vec.new<u8>()
+        wire.push(32u8); wire.push(2u8); wire.push(0u8); wire.push(0u8)
+        wire.push(50u8); wire.push(6u8); wire.push(0u8); wire.push(1u8); wire.push(97u8); wire.push(0u8); wire.push(41u8); wire.push(88u8)
+        wire.push(50u8); wire.push(6u8); wire.push(0u8); wire.push(1u8); wire.push(98u8); wire.push(0u8); wire.push(42u8); wire.push(89u8)
+        f_BridgeClient_feed_input(bridge, wire)?
+        let .Some(connected) = await_bridge_result(bridge, mut poll)? else { assert(false); return }
+        assert(connected is .V_Connected)
+        f_BridgeClient_start_poll(bridge, 100u32)?
+        let .Some(ack) = await_bridge_write(bridge, mut poll)? else { assert(false); return }
+        assert(ack.f_bytes.len() == 4 && ack.f_bytes.view_of()[0] == 64 && ack.f_bytes.view_of()[3] == 41)
+        assert(f_BridgeClient_complete_write(bridge, ack.f_id, 4u32, false)?)
+        let .Some(failed) = await_bridge_result(bridge, mut poll)? else { assert(false); return }
+        assert(failed is .V_DrainRequired)
+        f_BridgeClient_start_poll(bridge, 100u32)?
+        let .Some(.V_Polled { f_0: .Some(received) }) = await_bridge_result(bridge, mut poll)? else { assert(false); return }
+        assert(received.f_topic == "a" && received.f_payload.len() == 1 && received.f_payload.view_of()[0] == 88u8)
+        f_BridgeClient_start_poll(bridge, 100u32)?
+        let .Some(drained) = await_bridge_result(bridge, mut poll)? else { assert(false); return }
+        assert(drained is .V_Drained)
+    }
+}
+
+test "custom transport bridge reports real broker MQTT5 publish rejection" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_set_topic_acl(broker, Vec.new<Record_TopicRule>())?
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move sock)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        std.sys.Poll.register(mut poll, sock.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let bridge = f_BridgeClient_new(f_bridge_options("blood-rejected", true)?)?
+        defer close_bridge_quiet(move bridge)
+        let qos2_rejected = try { f_BridgeClient_start_subscribe(bridge, "denied", 2u8)?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(qos2_rejected)
+        f_BridgeClient_start_connect(bridge)?
+        assert(drive_bridge(bridge, sock, mut poll)? is .V_Connected)
+        f_BridgeClient_start_publish(bridge, "denied", Vec.new<u8>(), 1u8, false)?
+        assert(drive_bridge(bridge, sock, mut poll)? is .V_Failed)
+        f_Broker_stop(broker)?
+    }
+}
+
+test "custom transport bridge rejects negative MQTT5 UNSUBACK" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy } {
+        let bridge = f_BridgeClient_new(f_bridge_options("blood-unsub-denied", true)?)?
+        defer close_bridge_quiet(move bridge)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        f_BridgeClient_start_connect(bridge)?
+        let .Some(connect) = await_bridge_write(bridge, mut poll)? else { assert(false); return }
+        assert(f_BridgeClient_complete_write(bridge, connect.f_id, connect.f_bytes.len().to_u32(), false)?)
+        let connack = Vec.new<u8>(); connack.push(32u8); connack.push(3u8); connack.push(0u8); connack.push(0u8); connack.push(0u8)
+        f_BridgeClient_feed_input(bridge, connack)?
+        let .Some(connected) = await_bridge_result(bridge, mut poll)? else { assert(false); return }
+        assert(connected is .V_Connected)
+        f_BridgeClient_start_unsubscribe(bridge, "denied")?
+        let .Some(unsubscribe) = await_bridge_write(bridge, mut poll)? else { assert(false); return }
+        assert(f_BridgeClient_complete_write(bridge, unsubscribe.f_id, unsubscribe.f_bytes.len().to_u32(), false)?)
+        let ack = Vec.new<u8>(); ack.push(176u8); ack.push(4u8); ack.push(0u8); ack.push(1u8); ack.push(0u8); ack.push(135u8)
+        f_BridgeClient_feed_input(bridge, ack)?
+        let .Some(failed) = await_bridge_result(bridge, mut poll)? else { assert(false); return }
+        assert(failed is .V_Failed)
+    }
+}
+
+test "custom transport bridge rejects unsolicited inbound QoS2" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy } {
+        let bridge = f_BridgeClient_new(f_bridge_options("blood-inbound-qos2", false)?)?
+        defer close_bridge_quiet(move bridge)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        f_BridgeClient_start_connect(bridge)?
+        let .Some(connect) = await_bridge_write(bridge, mut poll)? else { assert(false); return }
+        assert(f_BridgeClient_complete_write(bridge, connect.f_id, connect.f_bytes.len().to_u32(), false)?)
+        let wire = Vec.new<u8>(); wire.push(32u8); wire.push(2u8); wire.push(0u8); wire.push(0u8)
+        wire.push(52u8); wire.push(6u8); wire.push(0u8); wire.push(1u8); wire.push(97u8); wire.push(0u8); wire.push(1u8); wire.push(88u8)
+        f_BridgeClient_feed_input(bridge, wire)?
+        let .Some(connected) = await_bridge_result(bridge, mut poll)? else { assert(false); return }
+        assert(connected is .V_Connected)
+        f_BridgeClient_start_poll(bridge, 100u32)?
+        let .Some(failed) = await_bridge_result(bridge, mut poll)? else { assert(false); return }
+        assert(failed is .V_Failed)
+        assert(f_BridgeClient_take_write(bridge)? is .None)
+    }
+}

@@ -1,0 +1,13 @@
+// Test-only package staged with generated code and the probe library.
+Package {
+    name: "blood_mqtt_boundary_test"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["uniffi_blood_mqtt_boundary_probe_*", "ffi_blood_mqtt_boundary_probe_*", "uniffi_blood_copy_*", "uniffi_blood_wait_*"]
+        linux: Link {
+            c_sources: ["uniffi_blood_copy.c", "uniffi_blood_async.c"]
+            libs: ["blood_mqtt_boundary_probe", "pthread"]
+            lib_dirs: ["vendor"]
+        }
+    }
+}

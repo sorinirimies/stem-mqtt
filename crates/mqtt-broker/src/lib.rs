@@ -14,11 +14,14 @@ mod connection;
 mod error;
 mod events;
 mod index;
+#[doc(hidden)]
+pub mod queued_auth;
 mod registry;
 mod retain;
 mod session;
 mod tls;
 mod topic;
+mod topic_queue;
 mod ws;
 
 /// Internals exposed only for the Criterion benches (`--features bench-internals`).
@@ -34,11 +37,12 @@ pub use auth_queue::AuthRequest;
 pub use broker::MqttBroker;
 pub use config::{
     BrokerTlsConfig, CertClientId, DEFAULT_MAX_OUTBOUND_QUEUE, DEFAULT_MAX_PACKET_SIZE,
-    EnhancedAuthOutcome, EnhancedAuthStep, MqttAuthProvider, MqttAuthorizer, MqttBrokerConfig,
-    MqttBrokerEventListener, MqttEnhancedAuthProvider, MqttMessageObserver, ObservedMessage, QoS,
-    TopicAction,
+    EnhancedAuthOutcome, EnhancedAuthStep, EnhancedAuthStepV2, MqttAuthProvider, MqttAuthorizer,
+    MqttBrokerConfig, MqttBrokerEventListener, MqttEnhancedAuthProvider,
+    MqttEnhancedAuthProviderV2, MqttMessageObserver, ObservedMessage, QoS, TopicAction,
 };
 pub use error::{MqttBrokerError, MqttBrokerResult};
 pub use events::BrokerEvent;
+pub use topic_queue::TopicRequest;
 
 uniffi::setup_scaffolding!();

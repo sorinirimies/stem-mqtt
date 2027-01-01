@@ -152,10 +152,26 @@ class AddOneHandler(mqtt_client.MqttAuthHandler):
     def respond(self, method, challenge):
         return bytes(b + 1 for b in challenge)
 
+# Illustrative test protocol only, not a real mutual-authentication algorithm.
+class AddOneVerifier(mqtt_client.MqttAuthVerifier):
+    def verify(self, method, data):
+        return method == "X-ADD-ONE" and data is not None and bytes(data) == b"welcome"
+
 broker.set_enhanced_auth_provider(AddOne())
 client = mqtt_client.MqttClient(options(port, "py-eauth"))   # with auth_method="X-ADD-ONE", auth_data=b"hello"
 client.set_auth_handler(AddOneHandler())
+client.set_auth_verifier(AddOneVerifier())
 ```
+
+This test-only legacy example is single-use when static `auth_data` is set.
+For enhanced-auth auto-reconnect, register an `MqttAuthExchange` that creates
+method-appropriate fresh initial data on every attempt and verifies the full
+transcript; do not set static `auth_data` with it. Prefer an
+`MqttAuthExchangeFactory` that creates an independent exchange on every attempt;
+never share a stateful exchange directly between clients. The legacy handler
+also collapses absent and empty challenges; the exchange preserves the
+distinction. For broker-side presence and attempt isolation, use
+`MqttEnhancedAuthProviderV2` and bound/expire any transcript state.
 
 ## TLS
 

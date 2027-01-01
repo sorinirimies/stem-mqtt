@@ -24,6 +24,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Generated Blood sources and linked consumers are part of the CI gate.
+  blood:
+    uses: ./.github/workflows/blood-gate.yml
+
   # ── 1. Formatting ────────────────────────────────────────────────────────────
   fmt:
     name: fmt

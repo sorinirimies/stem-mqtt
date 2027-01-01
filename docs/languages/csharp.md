@@ -116,7 +116,7 @@ broker.SetAuthProvider(new Auth());
 A refused client makes `await client.Connect()` throw `MqttException.ConnectionRefused`. Enhanced
 authentication: implement `MqttEnhancedAuthProvider.Step(clientId, method, data, round)` returning
 `new EnhancedAuthStep(EnhancedAuthOutcome.Continue, bytes)` on the broker, and
-`MqttAuthHandler.Respond(method, challenge)` on the client (with `AuthMethod` / `AuthData` set on the options).
+`MqttAuthHandler.Respond(method, challenge)` on the client (with `AuthMethod` / `AuthData` set on the options). Register an `MqttAuthVerifier` to validate server-final data before the client connects.
 
 ## TLS
 

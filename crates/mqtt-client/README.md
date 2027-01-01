@@ -103,9 +103,39 @@ impl MqttMessageListener for Printer {
 - **Pull-style:** for runtimes that can't receive callbacks (Dart, Haskell), `enable_message_queue(capacity)`
   then `next_message(timeout_ms)` returns the next incoming message or `None` on timeout;
   `last_disconnect_reason()` is the polling twin of `on_disconnected`. It can be combined with a listener.
-- **Enhanced authentication (MQTT 5):** set `ConnectOptions::auth_method` (and optionally `auth_data`) and
-  register an `MqttAuthHandler` with `set_auth_handler`; its `respond(method, challenge)` answers each
-  broker challenge (returning `None` aborts). Requires `MqttVersion::V5`.
+- **Enhanced authentication (MQTT 5):** set a nonempty `ConnectOptions::auth_method` and register
+  an `MqttAuthExchangeFactory` with `set_auth_exchange_factory`. The factory must return a fresh,
+  independent `MqttAuthExchange` for every attempt, including retries, reconnects and attempts whose
+  callbacks may still be running after timeout. The library cannot verify this contract across foreign
+  runtimes. You can instead use `set_auth_exchange`, but **never share a stateful exchange instance
+  between clients**: their per-client callback slots do not isolate shared transcript state. The
+  selected exchange's `initial` runs once before every connection
+  attempt, `respond` receives optional challenge data, and `verify` must validate the server-final
+  data and method-specific transcript before the client becomes connected. For `initial` and `respond`,
+  returning `None` aborts; returning `MqttAuthData { data: None }` sends no Authentication Data property,
+  whereas `Some(empty)` sends a present-empty property. Do not set static `auth_data` with an exchange.
+  Enhanced-auth auto-reconnect requires this exchange and fails closed otherwise. The implementation
+  invokes `initial` per attempt, but cannot ensure the application actually generates fresh nonces or
+  verifies its transcript correctly. These are hooks, not an authentication algorithm or security audit.
+
+  For compatibility, the legacy `MqttAuthHandler`/`MqttAuthVerifier` pair remains available for manual
+  connections. The verifier is mandatory, including when final data is absent. The legacy handler maps
+  absent and empty challenge data to the same empty vector; use the exchange if presence matters.
+  Static `auth_data` is single-use per client instance after any CONNECT write attempt; a retry needs
+  a new client with fresh options or an exchange from the start. Creating another client with the same
+  static bytes still replays them: callers must generate new data. `set_enhanced_auth_callbacks` replaces
+  the legacy pair atomically, while separate setters can expose an intermediate pair. Selecting an exchange
+  or factory replaces the pair, and selecting a legacy callback replaces either for later handshakes.
+
+  The client checks method consistency and duplicate auth properties. Callback panic, timeout or
+  verifier rejection fails closed. Callbacks run on blocking workers without the connection-state
+  mutex held. A connection attempt occupies a single-flight slot; a concurrent connect is refused
+  rather than queued and cannot undo a deliberate disconnect. Disconnect invalidates an uncommitted
+  attempt without waiting for the server, but does not stop an already-running blocking callback.
+  If a disconnect future itself is cancelled, teardown may remain incomplete; the old connection
+  stays reachable for a later disconnect or best-effort drop cleanup. A callback that outlives its timeout
+  continues running and retains the per-client callback slot until it returns. A rejecting
+  verifier cannot undo a broker-side session or Will already admitted before the CONNACK.
 
 ## Foreign-language bindings
 

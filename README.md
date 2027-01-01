@@ -1,7 +1,7 @@
 # stem-mqtt
 
 An **MQTT 3.1.1 / 5.0 client and broker written in Rust** — async (`tokio`), TLS, WebSocket,
-QoS 0/1/2, shared subscriptions, enhanced authentication — usable as a Rust library, as a
+QoS 0/1/2, shared subscriptions, and enhanced-auth hooks with [security limitations](#features) — usable as a Rust library, as a
 standalone broker binary, from **Kotlin, Swift, Python, Ruby, Go, C#, Java, Dart, Node.js,
 Haskell, C, C++, Zig and Lua** through generated [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings, and from
 **Elixir and Erlang** through a [Rustler](https://github.com/rusterlium/rustler) NIF. Client *and*
@@ -201,7 +201,23 @@ Callbacks are available everywhere except Dart and Haskell, which use the
 | **WebSocket** | `--ws-port` serves MQTT-over-WebSocket next to raw TCP, so browsers connect directly (see [`demo/`](demo)). |
 | **Topic authorisation** | `MqttAuthorizer`: a quick yes/no per PUBLISH, per SUBSCRIBE filter and per Last Will, so a client reaches only its own topics (refused with reason 0x87). |
 | **Certificate-bound client id** | With mutual TLS, `BrokerTlsConfig::bind_client_id` ties the MQTT client id to the verified certificate's common name or DNS name: no client can take another's id. |
-| **Authentication** | Pluggable username/password (`MqttAuthProvider`) and MQTT 5 enhanced auth: multi-round SCRAM, Kerberos, OAuth… (`MqttEnhancedAuthProvider` on the broker, `MqttAuthHandler` on the client). |
+| **Authentication** | Pluggable username/password (`MqttAuthProvider`) and MQTT 5 enhanced-auth callback hooks (`MqttEnhancedAuthProvider`, `MqttAuthExchange`, or the legacy handler/verifier pair); see the security note below. |
+
+**Enhanced-auth security:** the client now requires an explicit verifier for
+server-final data, including after reconnect, and both endpoints check
+method consistency. Enhanced-auth auto-reconnect requires an `MqttAuthExchange`
+(directly or through `MqttAuthExchangeFactory`), which obtains initial data on
+every attempt; static initial data is single-use
+per client instance. Existing enhanced-auth clients must register a verifier or
+exchange. The application must generate any required fresh nonces and validate
+its full method-specific transcript, including missing server-final data; these
+hooks are not a security certification. A stateful exchange must not be shared
+between clients; a factory must return an independent exchange for each attempt.
+The presence-aware broker provider exposes attempt IDs for transcript isolation;
+provider-owned state still needs capacity limits and expiry. See the client and
+broker READMEs for limitations. The experimental Blood facade now includes a
+pull-based enhanced-auth path; it awaits independent security/concurrency
+review and is not ready for production use.
 
 **Client and broker**
 
@@ -303,6 +319,12 @@ just bindings-all                                 # or: just bindings-third-part
 ¹ Dart and Haskell can't implement foreign callbacks; they use the [pull-style API](docs/languages/README.md#receiving-messages-and-events).
 ² Haskell uses our patched generator, proposed upstream. ³ Lua needs uniffi-bindgen-lua 0.1.2 or later.
 Details: [docs/binding-generators.md](docs/binding-generators.md).
+
+**Blood (experimental, unpublished):** a separate callback-free facade has a
+limited client and broker, including TLS and broker WebSocket options, tested
+locally on Linux x86-64 with Blood 0.0.25, 0.0.28 and 0.0.29. The strict release gate uses 0.0.29. It is not feature-complete
+and is not included in the release binding matrix. See [the facade README](crates/mqtt-blood-facade/README.md) and
+[Blood status and test coverage](docs/blood-bindings-status.md).
 
 C, C++, Zig and Lua ship as sources (`bindings-<language>.zip` on each release) to compile into your program and link against the `mqtt-client-` / `mqtt-broker-<version>-<target>` archives.
 

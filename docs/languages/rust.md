@@ -124,7 +124,7 @@ broker.set_auth_provider(Arc::new(Fixed));
 
 A complete runnable pair: [`auth_broker`](../../crates/mqtt-broker/examples/auth_broker.rs) and
 [`auth_client`](../../crates/mqtt-client/examples/auth_client.rs). MQTT 5 enhanced authentication:
-implement `MqttEnhancedAuthProvider` (broker) and `MqttAuthHandler` (client).
+implement `MqttEnhancedAuthProviderV2` (broker) and `MqttAuthExchangeFactory` (client) to supply independent per-attempt exchanges, handle optional challenges and verify server-final data. The factory must return a fresh exchange for each attempt; never share a stateful direct exchange across clients. Key broker transcript state by the provider's attempt ID, with your own limits and expiry. The legacy provider and `MqttAuthHandler`/`MqttAuthVerifier` pair remain available; static initial data is single-use, and enhanced-auth auto-reconnect requires an exchange.
 
 ## TLS
 

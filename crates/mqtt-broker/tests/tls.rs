@@ -254,3 +254,132 @@ async fn a_tls_only_broker_opens_no_plain_listener() {
     assert!(std::net::TcpStream::connect(("127.0.0.1", plain_port)).is_ok());
     both.stop().await.expect("stops");
 }
+
+#[tokio::test]
+async fn tls_peer_close_cancels_pending_topic_decision() {
+    use bytes::{Bytes, BytesMut};
+    use mqtt_client::protocol::connect::ConnectPacket;
+    use mqtt_client::protocol::packet::Packet;
+    use mqtt_client::protocol::properties::Properties;
+    use mqtt_client::protocol::publish::PublishPacket;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::timeout;
+
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let config = MqttBrokerConfig {
+        tls: Some(BrokerTlsConfig {
+            port: 0,
+            cert_pem: cert.pem().into_bytes(),
+            key_pem: signing_key.serialize_pem().into_bytes(),
+            client_ca_pem: None,
+            bind_client_id: mqtt_broker::CertClientId::None,
+            tls_only: true,
+        }),
+        ..MqttBrokerConfig::new("127.0.0.1", 0)
+    };
+    let broker = MqttBroker::new(config);
+    assert!(broker.configure_topic_queue(1, 2 * 1024 * 1024, 5000));
+    broker.enable_event_queue(8);
+    broker.start().await.unwrap();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", broker.bound_tls_port().unwrap()))
+        .await
+        .unwrap();
+    // Match the broker's ring provider; rustls deprecates it for lacking PQ KEX.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1")
+        .unwrap()
+        .to_owned();
+    let mut tls = connector.connect(name, tcp).await.unwrap();
+    let connect = Packet::Connect(ConnectPacket {
+        version: MqttVersion::V5,
+        client_id: "tls-policy".into(),
+        clean_start: true,
+        keep_alive: 30,
+        username: None,
+        password: None,
+        will: None,
+        properties: Properties::new(),
+    });
+    tls.write_all(&connect.encode(MqttVersion::V5).unwrap())
+        .await
+        .unwrap();
+    let mut buf = BytesMut::new();
+    let connack = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(packet) = Packet::decode(&mut buf, MqttVersion::V5).unwrap() {
+                break packet;
+            }
+            assert!(tls.read_buf(&mut buf).await.unwrap() > 0);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(connack, Packet::ConnAck(_)));
+    let publish = Packet::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        topic: "tls/policy".into(),
+        packet_id: Some(1),
+        payload: Bytes::from_static(b"x"),
+        properties: Properties::new(),
+    });
+    tls.write_all(&publish.encode(MqttVersion::V5).unwrap())
+        .await
+        .unwrap();
+    let first = broker.next_topic_request(2000).await.unwrap();
+    let second = Packet::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        topic: "tls/large".into(),
+        packet_id: Some(2),
+        payload: Bytes::from(vec![7; 8192]),
+        properties: Properties::new(),
+    });
+    tls.write_all(&second.encode(MqttVersion::V5).unwrap())
+        .await
+        .unwrap();
+    assert!(broker.next_topic_request(50).await.is_none());
+    assert!(broker.resolve_topic_request(first.id, true));
+    let ack = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(packet) = Packet::decode(&mut buf, MqttVersion::V5).unwrap() {
+                break packet;
+            }
+            assert!(tls.read_buf(&mut buf).await.unwrap() > 0);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(ack, Packet::PubAck(a) if a.packet_id == 1));
+    let req = broker.next_topic_request(2000).await.unwrap();
+    assert_eq!(req.topic, "tls/large");
+    drop(tls);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(mqtt_broker::BrokerEvent::ClientDisconnected { client_id, .. }) =
+                broker.next_event(500).await
+                && client_id == "tls-policy"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!broker.resolve_topic_request(req.id, true));
+    broker.stop().await.unwrap();
+}

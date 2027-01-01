@@ -325,10 +325,43 @@ impl EnhancedAuthStep {
     }
 }
 
+/// Presence-aware broker decision. `None` omits Authentication Data;
+/// `Some(empty)` sends a present-empty property. Failure ignores `data`.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EnhancedAuthStepV2 {
+    pub outcome: EnhancedAuthOutcome,
+    pub data: Option<Vec<u8>>,
+}
+mqtt_client::redacted_debug!(EnhancedAuthStepV2 { outcome } secret { data });
+
+/// Presence-aware enhanced-authentication provider. Each call follows the
+/// same round and failure semantics as [`MqttEnhancedAuthProvider`].
+/// `attempt_id` is non-reused across brokers sharing this loaded library
+/// instance; it is not stable across processes or independently loaded copies
+/// and is predictable, not a secret or authentication token. Use it (not
+/// `client_id`) to isolate concurrent transcripts. Calls for an
+/// attempt can stop at any point due to cancellation, timeout or disconnect;
+/// no completion callback is guaranteed. Applications retaining transcript
+/// state must impose their own capacity and expiry, deny on missing or expired
+/// state or saturation, and validate the method and full transcript.
+#[uniffi::export(with_foreign)]
+pub trait MqttEnhancedAuthProviderV2: Send + Sync {
+    fn step(
+        &self,
+        attempt_id: u64,
+        client_id: String,
+        method: String,
+        data: Option<Vec<u8>>,
+        round: u32,
+    ) -> EnhancedAuthStepV2;
+}
+
 /// Pluggable MQTT 5.0 *enhanced* authentication (SCRAM, Kerberos, OAuth, …):
 /// a multi-round challenge/response evaluated during CONNECT, before the
 /// session is attached. A CONNECT naming an `Authentication Method` is refused
-/// unless a provider is registered.
+/// unless a provider is registered. Legacy `Continue` always sends a data
+/// property (including for empty bytes); legacy `Success` omits empty data.
+/// Use [`MqttEnhancedAuthProviderV2`] to control property presence explicitly.
 #[uniffi::export(with_foreign)]
 pub trait MqttEnhancedAuthProvider: Send + Sync {
     /// One round. `round` is `0` for the CONNECT's own `Authentication Data`
@@ -352,7 +385,19 @@ pub trait MqttBrokerEventListener: Send + Sync {
 }
 
 pub(crate) type SharedAuthProvider = Arc<dyn MqttAuthProvider>;
-pub(crate) type SharedEnhancedAuth = Arc<dyn MqttEnhancedAuthProvider>;
+#[derive(Clone)]
+pub(crate) enum SharedEnhancedAuth {
+    Legacy(Arc<dyn MqttEnhancedAuthProvider>),
+    PresenceAware(Arc<dyn MqttEnhancedAuthProviderV2>),
+    Queued(
+        Arc<
+            mqtt_client::decision_queue::DecisionQueue<
+                crate::queued_auth::Request,
+                EnhancedAuthStepV2,
+            >,
+        >,
+    ),
+}
 pub(crate) type SharedEventListener = Arc<dyn MqttBrokerEventListener>;
 pub(crate) type SharedAuthorizer = Arc<dyn MqttAuthorizer>;
 pub(crate) type SharedObserver = Arc<dyn MqttMessageObserver>;
