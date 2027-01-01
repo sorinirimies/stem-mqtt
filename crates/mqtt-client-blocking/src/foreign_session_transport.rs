@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 
 /// Validated framing and MQTT property checks remain the driver's responsibility.
 /// Events are queued in wire order and must not contain topic-alias references.
+#[derive(Clone)]
 pub(crate) enum PeerEvent {
     Publish {
         id: u16,
@@ -132,6 +133,8 @@ pub(crate) struct ForeignSessionTransport {
     peer_bytes: usize,
     max_peer_events: usize,
     max_peer_bytes: usize,
+    retired_lease: Option<ForeignLease>,
+    peer_uncertain: bool,
 }
 
 impl ForeignSessionTransport {
@@ -152,6 +155,8 @@ impl ForeignSessionTransport {
             peer_bytes: 0,
             max_peer_events: max_in_flight,
             max_peer_bytes: max_bytes,
+            retired_lease: None,
+            peer_uncertain: false,
         })
     }
 
@@ -162,6 +167,9 @@ impl ForeignSessionTransport {
     ) -> Result<ForeignLease, ForeignError> {
         if self.state != State::Detached {
             return Err(ForeignError::State);
+        }
+        if !self.peer_events.is_empty() || self.peer_uncertain {
+            return Err(ForeignError::Outstanding);
         }
         let generation = self
             .generation
@@ -329,6 +337,7 @@ impl ForeignSessionTransport {
         if self.peer_events.len() >= self.max_peer_events
             || bytes.is_none_or(|n| n > self.max_peer_bytes)
         {
+            self.peer_uncertain = true;
             self.begin_retirement(lease)?;
             return Err(SessionError::Capacity.into());
         }
@@ -348,25 +357,69 @@ impl ForeignSessionTransport {
         if self.session_write.is_some() {
             return Ok(None);
         }
-        let Some(event) = self.peer_events.pop_front() else {
+        let Some(event) = self.peer_events.front().cloned() else {
             return Ok(None);
         };
-        self.peer_bytes -= event.logical_bytes().expect("admission checked");
-        let outcome = match event {
+        let result = Self::apply_peer_event(&mut self.session, lease.session, event);
+        let outcome = self.received(lease, result)?;
+        let consumed = self.peer_events.pop_front().expect("front checked");
+        self.peer_bytes -= consumed.logical_bytes().expect("admission checked");
+        Ok(Some(outcome))
+    }
+
+    fn apply_peer_event(
+        session: &mut SessionClient,
+        lease: Lease,
+        event: PeerEvent,
+    ) -> Result<PeerOutcome, SessionError> {
+        Ok(match event {
             PeerEvent::Publish { id, topic, payload } => {
-                PeerOutcome::Publish(self.receive_publish(lease, id, topic, payload)?)
+                PeerOutcome::Publish(session.receive_publish(lease, id, topic, payload)?)
             }
             PeerEvent::PubRel { id, reason } => {
-                PeerOutcome::PubRel(self.receive_pubrel(lease, id, reason)?)
+                PeerOutcome::PubRel(session.receive_pubrel(lease, id, reason)?)
             }
             PeerEvent::PubRec { id, reason } => {
-                PeerOutcome::PubRec(self.pubrec(lease, id, reason)?)
+                PeerOutcome::PubRec(session.pubrec(lease, id, reason)?)
             }
             PeerEvent::PubComp { id, reason } => {
-                PeerOutcome::PubComp(self.pubcomp(lease, id, reason)?)
+                PeerOutcome::PubComp(session.pubcomp(lease, id, reason)?)
             }
+        })
+    }
+
+    /// Process one already-received packet after the retirement barrier.
+    /// A failed reconciliation leaves it in place and blocks reattachment.
+    pub(crate) fn process_retired_peer_event(
+        &mut self,
+    ) -> Result<Option<PeerOutcome>, ForeignError> {
+        if self.state != State::Detached {
+            return Err(ForeignError::State);
+        }
+        let Some(event) = self.peer_events.front().cloned() else {
+            return Ok(None);
         };
+        let lease = self.retired_lease.ok_or(ForeignError::State)?;
+        let outcome = self.session.reconcile_retired(lease.session, |session| {
+            Self::apply_peer_event(session, lease.session, event)
+        })?;
+        let consumed = self.peer_events.pop_front().expect("front checked");
+        self.peer_bytes -= consumed.logical_bytes().expect("admission checked");
         Ok(Some(outcome))
+    }
+
+    /// Hand an unprocessable event to the caller rather than silently losing
+    /// it. Reattachment is forbidden until an explicit uncertain reset.
+    pub(crate) fn recover_peer_event(&mut self) -> Result<Option<PeerEvent>, ForeignError> {
+        if self.state != State::Detached {
+            return Err(ForeignError::State);
+        }
+        let event = self.peer_events.pop_front();
+        if let Some(event) = &event {
+            self.peer_bytes -= event.logical_bytes().expect("admission checked");
+            self.peer_uncertain = true;
+        }
+        Ok(event)
     }
 
     fn receive_publish(
@@ -451,17 +504,22 @@ impl ForeignSessionTransport {
         if io.direction != Direction::Read {
             return Err(ForeignError::State);
         }
-        self.complete_io(io)
+        let completion = self.complete_io(io)?;
+        if completion == Completion::Retired {
+            // Bytes may have been consumed before retirement even though the
+            // foreign notification arrived later. Until a framing-aware read
+            // interface can reconcile them, resumption is not safe.
+            self.peer_uncertain = true;
+        }
+        Ok(completion)
     }
 
     pub(crate) fn begin_retirement(&mut self, lease: ForeignLease) -> Result<(), ForeignError> {
         self.require_active(lease)?;
         self.session.begin_retirement(lease.session)?;
         self.state = State::Retiring(lease);
-        // Unprocessed packets belong to the retired generation. The broker
-        // must retransmit them; already-processed deliveries stay in the model.
-        self.peer_events.clear();
-        self.peer_bytes = 0;
+        // Already-received packets remain ordered and must be reconciled or
+        // explicitly recovered before a new transport may replay anything.
         Ok(())
     }
 
@@ -480,7 +538,12 @@ impl ForeignSessionTransport {
         if self.state != State::Detached {
             return Err(ForeignError::State);
         }
-        Ok(self.session.discard_uncertain()?)
+        if !self.peer_events.is_empty() {
+            return Err(ForeignError::Outstanding);
+        }
+        let discarded = self.session.discard_uncertain()?;
+        self.peer_uncertain = false;
+        Ok(discarded)
     }
 
     /// Caller asserts the old socket is closed and all foreign I/O has been
@@ -493,6 +556,7 @@ impl ForeignSessionTransport {
             return Err(ForeignError::Outstanding);
         }
         self.session.retirement_complete(lease.session)?;
+        self.retired_lease = Some(lease);
         self.state = State::Detached;
         Ok(())
     }
@@ -580,14 +644,16 @@ mod tests {
         s.begin_retirement(old).unwrap();
         assert_eq!(s.begin_io(old, Direction::Write), Err(ForeignError::State));
         assert_eq!(s.acknowledge_retired(old), Err(ForeignError::Outstanding));
-        assert_eq!(s.complete_io(read), Ok(Completion::Retired));
+        assert_eq!(s.complete_read(read), Ok(Completion::Retired));
         assert_eq!(s.acknowledge_retired(old), Err(ForeignError::Outstanding));
         assert_eq!(s.complete_io(write), Ok(Completion::Retired));
         s.acknowledge_retired(old).unwrap();
+        assert_eq!(s.attach(false, None), Err(ForeignError::Outstanding));
+        assert!(s.discard_uncertain().unwrap().is_empty());
         let new = s.attach(false, None).unwrap();
         assert_ne!(old, new);
         let next = s.begin_io(new, Direction::Read).unwrap();
-        assert_eq!(s.complete_io(read), Err(ForeignError::State));
+        assert_eq!(s.complete_read(read), Err(ForeignError::State));
         assert_eq!(s.complete_io(next), Ok(Completion::Active));
         assert_eq!(s.complete_io(next), Err(ForeignError::State));
     }
@@ -1156,19 +1222,37 @@ mod tests {
             Err(ForeignError::Session(SessionError::Capacity))
         );
         assert_eq!(s.process_peer_event(lease), Err(ForeignError::State));
-        assert!(s.peer_events.is_empty());
-        assert_eq!(s.peer_bytes, 0);
+        assert_eq!(s.peer_events.len(), 2);
+        assert_eq!(s.peer_bytes, 3);
         assert_eq!(s.complete_session_write(io, true), Ok(Completion::Retired));
         s.acknowledge_retired(lease).unwrap();
-        let new = s.attach(false, None).unwrap();
+        assert_eq!(s.attach(false, None), Err(ForeignError::Outstanding));
+        assert_eq!(s.discard_uncertain(), Err(ForeignError::Outstanding));
         assert_eq!(
-            s.accept_connack(new, true, None).unwrap(),
-            vec![ReplayItem::Publish {
+            s.process_retired_peer_event(),
+            Ok(Some(PeerOutcome::Publish(ReceiveOutcome::New)))
+        );
+        assert_eq!(
+            s.process_retired_peer_event(),
+            Err(ForeignError::Session(SessionError::UnexpectedPacket))
+        );
+        assert!(matches!(
+            s.recover_peer_event().unwrap(),
+            Some(PeerEvent::PubRec { .. })
+        ));
+        assert_eq!(s.attach(false, None), Err(ForeignError::Outstanding));
+        let (held, _) = s.recover_unsettled().unwrap().unwrap();
+        assert_eq!(held.payload, vec![1, 2]);
+        assert_eq!(
+            s.discard_uncertain().unwrap(),
+            vec![Discarded {
                 id: item.id,
                 ticket: item.ticket,
-                dup: true
+                may_have_been_sent: true
             }]
         );
+        let new = s.attach(true, None).unwrap();
+        s.accept_connack(new, false, None).unwrap();
         assert_eq!(
             s.queue_peer_event(
                 lease,
@@ -1179,7 +1263,6 @@ mod tests {
             ),
             Err(ForeignError::State)
         );
-        assert_eq!(s.process_peer_event(new), Ok(None));
         assert_eq!(
             s.queue_peer_event(
                 new,
@@ -1266,5 +1349,58 @@ mod tests {
         );
         let fresh = s.attach(true, None).unwrap();
         assert!(s.accept_connack(fresh, false, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejected_pubrec_is_not_lost_when_unrelated_write_fails() {
+        let mut s = ForeignSessionTransport::new(MqttVersion::V5, 4, 1024).unwrap();
+        let old = s.attach(false, Some(60)).unwrap();
+        s.accept_connack(old, false, None).unwrap();
+        let a = s.publish(old, "a".into(), vec![]).unwrap();
+        let (io, _) = s
+            .begin_session_write(old, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        s.complete_session_write(io, true).unwrap();
+        let b = s.publish(old, "b".into(), vec![]).unwrap();
+        let (io, _) = s
+            .begin_session_write(old, b.id, b.ticket, WriteKind::Publish)
+            .unwrap();
+        s.queue_peer_event(
+            old,
+            PeerEvent::PubRec {
+                id: a.id,
+                reason: 0x87,
+            },
+        )
+        .unwrap();
+        assert_eq!(s.complete_session_write(io, false), Ok(Completion::Retired));
+        assert_eq!(
+            s.peer_events.len(),
+            1,
+            "received rejection must survive retirement"
+        );
+        assert!(matches!(
+            s.process_retired_peer_event(),
+            Err(ForeignError::State)
+        ));
+        s.acknowledge_retired(old).unwrap();
+        assert_eq!(s.attach(false, Some(60)), Err(ForeignError::Outstanding));
+        assert_eq!(
+            s.process_retired_peer_event(),
+            Ok(Some(PeerOutcome::PubRec(PubRecOutcome::Rejected {
+                id: a.id,
+                reason: 0x87
+            })))
+        );
+        assert_eq!(s.process_retired_peer_event(), Ok(None));
+        let new = s.attach(false, Some(60)).unwrap();
+        assert_eq!(
+            s.accept_connack(new, true, None).unwrap(),
+            vec![ReplayItem::Publish {
+                id: b.id,
+                ticket: b.ticket,
+                dup: true
+            }]
+        );
     }
 }

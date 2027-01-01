@@ -76,16 +76,20 @@ operation. QoS 2 frame-write authorizations are paired with the external write
 ticket; failed or partial writes fence the generation and late completions do
 not confirm the model. Decoded peer events have a separate count and logical
 byte budget and remain in wire order while a write completion is outstanding;
-the driver must explicitly retry processing after confirmation. Overflow fences
-the generation and retirement discards only unprocessed generation-local input.
+the driver must explicitly retry processing after confirmation. Unprocessed
+received events survive retirement, must be reconciled in order after the I/O
+barrier, and block reattachment until resolved. If an event cannot be processed,
+the caller can explicitly recover it, but must then discard uncertain state
+before attaching again. Overflow and late retired read completions force an
+explicit uncertain reset, rather than silently replaying after losing data.
 Held messages can be recovered and uncertain outbound exchanges explicitly
 discarded only after retirement; discarding cannot undo remote effects.
 Inbound deliveries remain budgeted by the existing model, separately from the
 event queue. Tests cover ambiguous outbound replay, duplicate inbound packets,
 capacity denial, session loss, ticket and generation exhaustion, cross-owner
 lease/ticket misuse, and stale completions. Session leases and exchange tickets
-carry a process-local owner identity from a monotonic, non-wrapping allocator;
-owner exhaustion fails closed. These private identities are not persistent or
+carry a process-local owner identity from a mutex-protected monotonic,
+non-wrapping allocator; exhaustion or mutex poisoning fails closed. These private identities are not persistent or
 transferable across processes or loaded-library instances. A scripted loopback
 TCP peer exercises a foreign-owned socket's outbound reconnect, a PUBREC
 arriving before write notification, and the QoS 2 handshake for both MQTT versions.

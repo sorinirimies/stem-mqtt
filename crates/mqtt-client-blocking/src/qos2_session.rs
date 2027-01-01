@@ -9,7 +9,7 @@
 
 use crate::MqttVersion;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_IN_FLIGHT: usize = 4096;
@@ -17,19 +17,15 @@ const MAX_LOGICAL_BYTES: usize = 16 * 1024 * 1024;
 
 // IDs are process-local capabilities, not durable or transferable tokens.
 // This counter is never reset or wrapped during the life of this loaded module.
-static NEXT_OWNER: AtomicU64 = AtomicU64::new(0);
+static NEXT_OWNER: Mutex<u64> = Mutex::new(0);
 
-fn next_owner(counter: &AtomicU64) -> Result<u64, SessionError> {
-    let mut previous = counter.load(Ordering::Relaxed);
-    loop {
-        let next = previous
-            .checked_add(1)
-            .ok_or(SessionError::OwnerExhausted)?;
-        match counter.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return Ok(next),
-            Err(observed) => previous = observed,
-        }
-    }
+fn next_owner(counter: &Mutex<u64>) -> Result<u64, SessionError> {
+    let mut previous = counter.lock().map_err(|_| SessionError::OwnerUnavailable)?;
+    let next = previous
+        .checked_add(1)
+        .ok_or(SessionError::OwnerExhausted)?;
+    *previous = next;
+    Ok(next)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +56,7 @@ enum Transport {
 pub(crate) enum SessionError {
     InvalidLimits,
     OwnerExhausted,
+    OwnerUnavailable,
     WrongLeaseOrState,
     GenerationExhausted,
     TicketExhausted,
@@ -304,6 +301,7 @@ pub(crate) struct SessionClient {
     next_pubrec_order: u64,
     generation: u64,
     transport: Transport,
+    last_retired: Option<Lease>,
     known_session: bool,
     expiry_seconds: u32,
     connect_expiry_seconds: u32,
@@ -344,6 +342,7 @@ impl SessionClient {
             next_pubrec_order: 0,
             generation: 0,
             transport: Transport::Detached,
+            last_retired: None,
             known_session: false,
             expiry_seconds: 0,
             connect_expiry_seconds: 0,
@@ -585,12 +584,37 @@ impl SessionClient {
         }
         self.expire_session_at(now);
         self.transport = Transport::Detached;
+        self.last_retired = Some(lease);
         self.active_write = None;
         self.replay_pending.clear();
         // PUBREC/PUBCOMP are responses, not reconnect retransmissions. The
         // peer repeats its PUBLISH/PUBREL; retain the exchange and delivery.
         self.inbound_acks.clear();
         Ok(())
+    }
+
+    /// Reconcile an event received before retirement after the external I/O
+    /// barrier. No packet may be written while this temporary view is active.
+    /// ACKs generated here cannot be sent on the retired socket; the peer
+    /// must retransmit and trigger fresh ACKs after a confirmed session resume.
+    pub(crate) fn reconcile_retired<T>(
+        &mut self,
+        lease: Lease,
+        process: impl FnOnce(&mut Self) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        if self.transport != Transport::Detached || self.last_retired != Some(lease) {
+            return Err(SessionError::WrongLeaseOrState);
+        }
+        struct Guard<'a>(&'a mut SessionClient);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.transport = Transport::Detached;
+                self.0.inbound_acks.clear();
+            }
+        }
+        self.transport = Transport::Active(lease);
+        let guard = Guard(self);
+        process(guard.0)
     }
 
     /// Record a prospective MQTT 5 DISCONNECT, including an omitted expiry
@@ -1269,7 +1293,7 @@ mod tests {
 
     #[test]
     fn owner_ids_are_unique_concurrently_and_fail_closed_at_exhaustion() {
-        let counter = AtomicU64::new(0);
+        let counter = Mutex::new(0);
         let ids = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
@@ -1286,10 +1310,20 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>()
         });
         assert_eq!(ids.len(), 1024);
-        let exhausted = AtomicU64::new(u64::MAX - 1);
+        let exhausted = Mutex::new(u64::MAX - 1);
         assert_eq!(next_owner(&exhausted), Ok(u64::MAX));
         assert_eq!(next_owner(&exhausted), Err(SessionError::OwnerExhausted));
         assert_eq!(next_owner(&exhausted), Err(SessionError::OwnerExhausted));
+        let poisoned = Mutex::new(0);
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _guard = poisoned.lock().unwrap();
+                    panic!("poison test");
+                })
+                .join();
+        });
+        assert_eq!(next_owner(&poisoned), Err(SessionError::OwnerUnavailable));
     }
 
     #[test]
