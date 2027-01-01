@@ -704,7 +704,10 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
                 "connection attempt already in progress".into(),
             ));
         }
-        if !manual && shared.user_disconnected.load(Ordering::Relaxed) {
+        if !manual
+            && (shared.user_disconnected.load(Ordering::Relaxed)
+                || shared.reconnect_terminal.load(Ordering::Acquire))
+        {
             shared.connecting.store(false, Ordering::Release);
             return Err(MqttError::ConnectionRefused(
                 "connection attempt cancelled".into(),
@@ -734,7 +737,9 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
         }
         if manual {
             shared.user_disconnected.store(false, Ordering::Relaxed);
-        } else if shared.user_disconnected.load(Ordering::Relaxed) {
+        } else if shared.user_disconnected.load(Ordering::Relaxed)
+            || shared.reconnect_terminal.load(Ordering::Acquire)
+        {
             return Err(MqttError::ConnectionRefused(
                 "connection attempt cancelled".into(),
             ));
@@ -1019,13 +1024,18 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
             let reason = "cannot resume: inbound QoS 2 session state is uncertain after an interrupted CONNECT; start a fresh session";
             let listener = {
                 let current = shared.connection_generation.lock_safe();
-                if !manual
-                    && Arc::ptr_eq(&generation, &current)
+                if Arc::ptr_eq(&generation, &current)
                     && !shared.user_disconnected.load(Ordering::Relaxed)
                 {
+                    // A manual refusal must also stop an already-running
+                    // supervisor; the explicit caller receives this error.
                     shared.reconnect_terminal.store(true, Ordering::Release);
-                    *shared.delivery.last_disconnect.lock_safe() = Some(reason.into());
-                    shared.delivery.listener.lock_safe().clone()
+                    if !manual {
+                        *shared.delivery.last_disconnect.lock_safe() = Some(reason.into());
+                        shared.delivery.listener.lock_safe().clone()
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1415,6 +1425,21 @@ mod lifecycle_regressions {
     use super::*;
     use crate::protocol::MqttVersion;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn terminal_state_fences_automatic_attempt_admission() {
+        let options = ConnectOptions::new("127.0.0.1", 1, "terminal-admission", MqttVersion::V311);
+        let client = MqttClient::new(options);
+        client
+            .shared
+            .reconnect_terminal
+            .store(true, Ordering::Release);
+        assert!(matches!(
+            connect_once(&client.shared, false).await,
+            Err(MqttError::ConnectionRefused(message)) if message.contains("cancelled")
+        ));
+        assert!(!client.shared.connecting.load(Ordering::Acquire));
+    }
 
     #[test]
     fn cancelled_connect_guard_marks_only_its_own_session_uncertain() {

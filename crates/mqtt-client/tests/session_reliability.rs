@@ -801,3 +801,94 @@ async fn unverified_fresh_connack_cannot_erase_held_message() {
     peer.await.unwrap();
     assert!(client.next_message(50).await.is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn manual_uncertain_resume_stops_sleeping_supervisor() {
+    // Keep virtual time frozen while socket and supervisor tasks run; advance
+    // it explicitly only after both manual attempts finish.
+    let clock_guard = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let (inspect_tx, inspect_rx) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let v = MqttVersion::V311;
+        let (mut socket, mut buffer) = handshake(&listener, v, false).await;
+        send(
+            &mut socket,
+            v,
+            Packet::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "held".into(),
+                packet_id: Some(51),
+                payload: Bytes::from_static(b"held"),
+                properties: Properties::new(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            recv(&mut socket, &mut buffer, v).await,
+            Packet::PubRec(_)
+        ));
+        drop(socket);
+        closed_tx.send(()).unwrap();
+        // First manual attempt reaches the broker but gets no CONNACK.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = BytesMut::new();
+        assert!(matches!(
+            recv(&mut socket, &mut buffer, v).await,
+            Packet::Connect(_)
+        ));
+        drop(socket);
+        // Second manual attempt receives a resumed session and is refused.
+        let (socket, _) = handshake(&listener, v, true).await;
+        drop(socket);
+        inspect_rx.await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .is_err(),
+            "sleeping supervisor issued an unsolicited CONNECT after manual refusal"
+        );
+    });
+    let mut options = ConnectOptions::new("127.0.0.1", port, "manual-terminal", MqttVersion::V311);
+    options.clean_start = false;
+    options.auto_reconnect = true;
+    options.reconnect_backoff_secs = 2;
+    options.reconnect_max_backoff_secs = 2;
+    let client = MqttClient::new(options);
+    client.connect().await.unwrap();
+    closed_rx.await.unwrap();
+    while client.is_connected() {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(250)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        client.connect().await.is_err(),
+        "ambiguous manual attempt must fail"
+    );
+    assert!(
+        matches!(client.connect().await, Err(mqtt_client::MqttError::Session(message)) if message.contains("uncertain"))
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    inspect_tx.send(()).unwrap();
+    tokio::time::resume();
+    clock_guard.abort();
+    peer.await.unwrap();
+    client.disconnect().await.unwrap();
+}
