@@ -78,13 +78,23 @@ exits or hangs at varying points in the broker wire, blocking-client unit and
 TLS, and async client authentication suites. The earlier TLS attempt and a
 later broker-wire attempt also reported OS error 22 while locking a Rust mutex;
 the artifact alone does not identify its cause. Those suites are discovered
-with the existing Darling skip arguments and run one exact libtest case per fresh process; failed
-attempts and retries remain in the artifact. Discovery failures, empty,
+with the existing Darling skip arguments and run one exact libtest case per
+fresh process; failed attempts and retries remain in the artifact. Discovery failures, empty,
 repeated, or incomplete listings, and an exact invocation that does not report
-one passed case fail the job. No additional cases are skipped. This limits cross-test
-process contamination but does not establish the underlying cause or prove
-Darling's emulator behavior matches native macOS. The existing native macOS
-panic job and other Darling exceptions are unchanged.
+one passed case fail the job. No additional cases are skipped. Runs `53148774919`
+and `53153682045` needed retries after the async client decision-queue
+concurrency test stalled, and runs `53146738477` and `53148774919` needed
+retries after broker integration tests stalled at different points. The async
+client unit and broker integration binaries therefore also use per-test
+processes with no new exclusions. Each discovery and test runs once in these
+two suites: the job fails on the first failure rather than retrying cases
+independently and potentially masking multiple suite failures. Retry limits
+for the other suites are unchanged. An already-isolated blocking TLS test
+also timed out once in `53146738477` and remains enabled;
+isolation does not guarantee a cure. This limits cross-test process
+contamination but does not establish the underlying cause or prove Darling's
+emulator behavior matches native macOS. The existing native macOS panic job
+and other Darling exceptions are unchanged.
 
 Known gaps live in [`scripts/ci/darling_skip.toml`](../scripts/ci/darling_skip.toml).
 The targeted native job does not establish broad Apple Silicon or native macOS

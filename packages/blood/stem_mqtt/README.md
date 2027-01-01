@@ -4,9 +4,40 @@ MQTT 3.1.1 and 5.0 client, broker and codec backed by Rust. Tested on Linux x86-
 
 [Consumer example](../../../tests/bindings/blood/consumer/lib_tests.blood) · [API guide](../../../crates/mqtt-blood-facade/README.md) · [Coverage and limitations](../../../docs/blood-bindings-status.md)
 
+## Linux x86-64 release library
+
+GitHub Releases provide `libmqtt_blood_facade.so` and
+`libmqtt_blood_facade.so.sha256` for Linux x86-64, plus
+`blood-facade-source.txt`, the full commit used to build the library, and
+`blood-facade-glibc.txt`, its glibc symbol-version requirement. Obtain all
+four from the **same release**; verify the checksum and use that exact commit
+for the Blood package source:
+
+```sh
+sha256sum --check libmqtt_blood_facade.so.sha256
+cat blood-facade-glibc.txt
+getconf GNU_LIBC_VERSION  # Must be at least the recorded GLIBC_minimum.
+rev=$(cat blood-facade-source.txt)
+native=$(pwd -P)
+export LIBRARY_PATH="$native${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_RUN_PATH="$native${LD_RUN_PATH:+:$LD_RUN_PATH}"
+```
+
+The checksum detects corruption, not a malicious replacement of both files;
+obtain the assets from the trusted release. Verify that the release's source
+commit is the one you intend to use, especially for manually rebuilt releases.
+The release workflow runs real Blood consumers against the release-profile
+library before uploading it and verifies its glibc manifest against the ELF.
+The listed floor conservatively covers the GLIBC symbol versions and known ABI
+requirements recorded by the library; it can change between releases and is not
+a guarantee of runtime compatibility. The same-runner smoke test does not validate older distributions.
+This asset is Linux x86-64 only; it is not bundled
+in the Blood source package and does not change the experimental API limits.
+
 ## Build the native library
 
-From the root of a matching source checkout, build the native library with the
+Alternatively, from the root of a matching source checkout, build the native library with the
 same Rust and UniFFI facade revision as these generated bindings:
 
 ```sh

@@ -30,7 +30,7 @@ export def verify_generated_files [checked: path, provider: path] {
     }
 }
 
-def main [generator: path] {
+def main [generator: path, --native-library: path] {
     let root = ($env.FILE_PWD | path dirname)
     let generator = ($generator | path expand)
     let scratch = (^mktemp -d | str trim)
@@ -38,7 +38,11 @@ def main [generator: path] {
     try {
         let provider = ($scratch | path join provider)
         let consumer = ($scratch | path join consumer)
-        run-checked nu -- ($root | path join scripts stage_blood_facade.nu) $generator $provider
+        if $native_library == null {
+            run-checked nu -- ($root | path join scripts stage_blood_facade.nu) $generator $provider
+        } else {
+            run-checked nu -- ($root | path join scripts stage_blood_facade.nu) $generator $provider --native-library ($native_library | path expand)
+        }
         let checked = ($root | path join packages blood stem_mqtt)
         verify_generated_files $checked $provider
         mkdir $consumer

@@ -233,10 +233,18 @@ export def isolate_tests [exe: string]: nothing -> bool {
     let name = $exe | path basename | str replace -r '-[0-9a-f]{16}$' ''
     let crate = $exe | path split | where {|p| $p =~ '^stem-mqtt' } | last | default ''
     (
-        ($crate == 'stem-mqtt-broker' and $name == 'wire') or
+        ($crate == 'stem-mqtt-broker' and $name in [wire integration]) or
         ($crate == 'stem-mqtt-client-blocking' and $name in [mqtt_client_blocking tls]) or
-        ($crate == 'stem-mqtt-client' and $name == 'robustness_auth')
+        ($crate == 'stem-mqtt-client' and $name in [robustness_auth mqtt_client])
     )
+}
+
+# The newly isolated suites run once per case. Retrying them independently
+# would tolerate more aggregate failures than retrying the original binary.
+export def single_attempt_isolation [exe: string]: nothing -> bool {
+    let name = $exe | path basename | str replace -r '-[0-9a-f]{16}$' ''
+    let crate = $exe | path split | where {|p| $p =~ '^stem-mqtt' } | last | default ''
+    ($crate == 'stem-mqtt-broker' and $name == 'integration') or ($crate == 'stem-mqtt-client' and $name == 'mqtt_client')
 }
 
 # Discover with the same libtest skips, then run each exact name in a fresh
@@ -303,7 +311,8 @@ def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/da
         let abs = $e | path expand
         print $"▶ ($e)"
         if (isolate_tests $e) {
-            let isolated = (run_isolated $abs $skips $test_threads $timeout_secs $attempts)
+            let case_attempts = if (single_attempt_isolation $e) { [$attempts 1] | math min } else { $attempts }
+            let isolated = (run_isolated $abs $skips $test_threads $timeout_secs $case_attempts)
             print $isolated.stdout
             if ($isolated.stderr | is-not-empty) { print -e $isolated.stderr }
             if $show_output {

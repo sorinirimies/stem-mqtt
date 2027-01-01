@@ -19,7 +19,7 @@ Each job needs its own repository secret and **skips quietly without it**:
 | Language | Registry | Package | Secret(s) | Notes |
 | --- | --- | --- | --- | --- |
 | Rust | crates.io | `stem-mqtt-proto`, `stem-mqtt-client`, `stem-mqtt-broker`, `stem-mqtt-client-blocking` | `CRATES_IO_TOKEN` | in that order: each depends on the crates before it (the sync crate's tests use the client and the broker; `just publish`) |
-| Python | PyPI | `stem-mqtt-client`, `stem-mqtt-broker` | `PYPI_API_TOKEN` | manylinux_2_28 wheels (zig) |
+| Python | PyPI | `stem-mqtt-client`, `stem-mqtt-broker` | PyPI trusted publishing (`pypi` environment) | GitHub release workflow; platform wheels are tested before publication |
 | Node.js | npmjs.org | `stem-mqtt` | `NPM_TOKEN` | granular token with *bypass 2FA*; plus `stem-mqtt-<platform>` packages, published first |
 | C# | NuGet.org | `StemMqtt` | repository variable `NUGET_USER` (trusted publishing), or `NUGET_API_KEY` | trusted publishing: nuget.org → account → Trusted Publishing: owner, repository `stem-mqtt`, workflow `release.yml` |
 | Kotlin / Java | Maven Central | `io.github.<owner>.stemmqtt:stem-mqtt-kotlin` / `…-java` | `SONATYPE_TOKEN` (the Portal's `settings.xml` snippet, pasted as is; set on both GitHub and Gitea) or `MAVEN_CENTRAL_USERNAME` + `MAVEN_CENTRAL_PASSWORD`, `SIGNING_KEY`, `SIGNING_PASSWORD` | verify the `io.github.<owner>` namespace first |
@@ -33,6 +33,26 @@ platform the release builds (Linux x86_64 and aarch64, macOS x86_64 and arm64, W
 classifier jar each. The C#, Kotlin and Go packages bundle or expect native libraries only for Linux x86_64;
 other platforms use the release assets or a source build. `publish-npm.yml` publishes npm without a release. Maven Central and Hackage releases cannot
 be deleted — read the job logs of the first release.
+
+## GitHub release artifacts and reruns
+
+The release workflow builds a Linux x86-64 Blood facade from the validated
+release source SHA, runs independent Blood Path and Git consumers against that
+release-profile library, and attaches `libmqtt_blood_facade.so`, its SHA-256
+file, `blood-facade-source.txt`, and `blood-facade-glibc.txt` to the GitHub release.
+The glibc manifest is the highest GLIBC symbol or known ABI requirement of the ELF, not
+a guarantee of compatibility with any particular distribution. The source
+revision, checksum and glibc manifest are checked again after artifact download,
+before release upload.
+The checksum detects corruption, not substitution of both asset and checksum.
+Older Blood assets and Hex NIFs are retained by release pruning.
+
+Python wheel tests and PyPI publication require the named client and broker
+artifacts for each platform. If a delayed failed-job rerun reports a missing
+artifact, rerun **all** jobs (or start a new release run with the intended
+validated source); a failed-job-only rerun cannot recreate artifacts from jobs
+that are not rerun. Check the existing release and registry state before
+retrying any publication. A successful dry run is not a registry publish.
 
 ## Project registries
 
