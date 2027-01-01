@@ -2707,19 +2707,50 @@ mod socket_stage_tests {
         publish::PublishPacket,
     };
     use std::{
-        io::{Read, Write},
+        io::{self, Read, Write},
         net::{TcpListener, TcpStream},
         thread,
+        time::Instant,
     };
 
+    // Nonblocking I/O gives the scripted peer a deadline without relying on
+    // SO_SNDTIMEO/SO_RCVTIMEO, which Darling does not implement consistently.
+    fn retry_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match op() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "scripted peer I/O timed out",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+    }
     fn write_packet(io: &mut TcpStream, version: MqttVersion, packet: Packet) {
-        io.write_all(&packet.encode(version).unwrap()).unwrap();
+        let bytes = packet.encode(version).unwrap();
+        let mut written = 0;
+        while written < bytes.len() {
+            let count = retry_io(|| io.write(&bytes[written..])).unwrap();
+            assert_ne!(count, 0, "scripted peer write returned zero");
+            written += count;
+        }
     }
     fn read_packet(io: &mut TcpStream, version: MqttVersion) -> Packet {
         let mut buf = BytesMut::new();
         loop {
             let mut byte = [0];
-            io.read_exact(&mut byte).unwrap();
+            assert_eq!(
+                retry_io(|| io.read(&mut byte)).unwrap(),
+                1,
+                "scripted peer closed"
+            );
             buf.extend_from_slice(&byte);
             if let Some(packet) = Packet::decode(&mut buf, version).unwrap() {
                 assert!(buf.is_empty());
@@ -2728,8 +2759,7 @@ mod socket_stage_tests {
         }
     }
     fn init_io(io: &TcpStream) {
-        io.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        io.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        io.set_nonblocking(true).unwrap();
     }
     fn connect_packet(version: MqttVersion) -> Packet {
         let mut properties = Properties::new();
@@ -2784,6 +2814,9 @@ mod socket_stage_tests {
                 assert!(
                     matches!(read_packet(&mut first, version), Packet::PubRec(ack) if ack.packet_id == 19 && ack.reason_code == 0)
                 );
+                // Signal that the broker received PUBREC before the client
+                // retires the transport, without depending on EOF delivery.
+                assert_eq!(retry_io(|| first.write(&[0xff])).unwrap(), 1);
                 drop(first);
 
                 let (mut second, _) = listener.accept().unwrap();
@@ -2838,9 +2871,11 @@ mod socket_stage_tests {
                 version,
                 Packet::PubRec(SimpleAck::success(rec.id)),
             );
-            // Bytes reached the server but the external completion is absent.
-            let mut eof = [0];
-            assert_eq!(first.read(&mut eof).unwrap(), 0);
+            // The marker proves the server received PUBREC; the external
+            // completion is deliberately absent when this socket is retired.
+            let mut marker = [0];
+            assert_eq!(retry_io(|| first.read(&mut marker)).unwrap(), 1);
+            assert_eq!(marker, [0xff]);
             session.begin_retirement(old).unwrap();
             drop(first); // No outstanding foreign operations in this harness.
             session.retirement_complete(old).unwrap();
