@@ -429,6 +429,10 @@ impl ForeignSessionTransport {
     }
 
     pub(crate) fn begin_read(&mut self, lease: ForeignLease) -> Result<IoTicket, ForeignError> {
+        self.require_active(lease)?;
+        if self.handshake == Handshake::NotStarted {
+            return Err(ForeignError::State);
+        }
         self.begin_io(lease, Direction::Read)
     }
 
@@ -946,6 +950,15 @@ impl ForeignSessionTransport {
         self.require_active(lease)?;
         self.session.begin_retirement(lease.session)?;
         self.state = State::Retiring(lease);
+        if matches!(
+            self.handshake,
+            Handshake::Writing(_) | Handshake::AwaitConnack
+        ) {
+            // A CONNECT can establish a different broker session even when
+            // its CONNACK is lost. A later Session Present then proves only
+            // that new session exists, not that our old exchanges survived.
+            self.peer_uncertain = true;
+        }
         if !self.wire_input.is_empty() {
             // Without a complete decoded packet we cannot infer what the peer
             // already sent. Do not silently resume after discarding bytes.
@@ -1284,9 +1297,9 @@ mod tests {
         use bytes::BytesMut;
         use mqtt_proto::{
             ack::SimpleAck,
-            connect::{ConnAckPacket, ConnectPacket, ConnectReasonCode},
+            connect::{ConnAckPacket, ConnectReasonCode},
             packet::Packet,
-            properties::{Properties, Property},
+            properties::Properties,
         };
         use std::{
             io::{Read, Write},
@@ -1323,22 +1336,6 @@ mod tests {
                     break;
                 }
             }
-        }
-        fn connect(version: MqttVersion) -> Packet {
-            let mut properties = Properties::new();
-            if version == MqttVersion::V5 {
-                properties.push(Property::SessionExpiryInterval(60));
-            }
-            Packet::Connect(ConnectPacket {
-                version,
-                client_id: "foreign-test".into(),
-                clean_start: false,
-                keep_alive: 30,
-                username: None,
-                password: None,
-                will: None,
-                properties,
-            })
         }
         fn connack(present: bool) -> Packet {
             Packet::ConnAck(ConnAckPacket {
@@ -1400,9 +1397,9 @@ mod tests {
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let ticket = s.begin_io(old, Direction::Write).unwrap();
-            write_packet(&mut socket, version, connect(version));
-            assert_eq!(s.complete_io(ticket), Ok(Completion::Active));
+            let (ticket, connect) = s.begin_connect(old, "foreign-test", "peer").unwrap();
+            socket.write_all(&connect).unwrap();
+            assert_eq!(s.complete_connect(ticket, true), Ok(Completion::Active));
             let ticket = s.begin_read(old).unwrap();
             assert!(
                 matches!(read_packet(&mut socket, version), Packet::ConnAck(ack) if !ack.session_present)
@@ -1427,9 +1424,9 @@ mod tests {
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let ticket = s.begin_io(new, Direction::Write).unwrap();
-            write_packet(&mut socket, version, connect(version));
-            assert_eq!(s.complete_io(ticket), Ok(Completion::Active));
+            let (ticket, connect) = s.begin_connect(new, "foreign-test", "peer").unwrap();
+            socket.write_all(&connect).unwrap();
+            assert_eq!(s.complete_connect(ticket, true), Ok(Completion::Active));
             let ticket = s.begin_read(new).unwrap();
             assert!(
                 matches!(read_packet(&mut socket, version), Packet::ConnAck(ack) if ack.session_present)

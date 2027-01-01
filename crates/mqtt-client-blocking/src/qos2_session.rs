@@ -388,6 +388,12 @@ impl SessionClient {
         }
         self.expire_session_at(now);
         if self.lost
+            || (!self.known_session
+                && (!self.inbound.is_empty()
+                    || self
+                        .outbound
+                        .iter()
+                        .any(|entry| entry.publish_order.is_some())))
             || (clean_start
                 && (!self.inbound.is_empty()
                     || self.outbound.iter().any(|e| e.publish_order.is_some())))

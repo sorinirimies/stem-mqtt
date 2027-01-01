@@ -149,14 +149,16 @@ zero keepalive and rejects unsupported packets and properties. The `peer_label`
 is a caller-supplied identity assertion, not broker authentication; the caller
 must validate the actual endpoint, TLS certificate and transport itself.
 
-1. Construct the session with bounded in-flight and logical message-byte
-   limits, then `attach(clean_start, expiry)` and `start_connect`. Send the
+1. Construct the session with `max_in_flight` in 1–4096 and `max_bytes` in
+   1–16,777,216, then `attach(clean_start, expiry)` and `start_connect`. Send the
    entire returned frame in order and call `complete_write` with `true` only
    after all bytes are accepted. Report any partial or failed write as `false`.
 2. Check the `input_remaining` capacity snapshot and read no more unless the
-   caller can retain excess. Before each foreign read, call `begin_read`;
-   after it ends, pass the exact bytes and token to `complete_read`. Call `poll` until it reports the
-   connection, then `publish`, repeatedly service `next_write`, and `poll` for
+   caller can retain excess. After issuing CONNECT and before each foreign
+   read, call `begin_read`; after it ends, pass the exact bytes and token to
+   `complete_read`. A response may arrive before the CONNECT write completes.
+   Call `poll` until it reports the connection, then `publish`, repeatedly
+   service `next_write`, and `poll` for
    operation outcomes. Always pair the original generation and tokens with
    their own I/O; no token is an authentication credential.
 3. On EOF, timeout, cancellation, failure or deliberate reconnect, call
@@ -165,18 +167,26 @@ must validate the actual endpoint, TLS certificate and transport itself.
    `acknowledge_retired`. It is a caller assertion: Rust cannot verify socket
    closure or prevent previously returned bytes being written later. A late
    read or unprocessed/invalid bytes may require an explicit uncertain reset.
+   If CONNECT was issued but its CONNACK was not reconciled, a reset is always
+   required: a later Session Present could refer to a different broker session.
 4. Drain `poll_retired` before reattaching. If an event cannot be reconciled,
    `recover_unprocessed` transfers it to the caller and requires an explicit
-   `discard_uncertain`. `recover_unsettled` exposes held inbound messages;
-   `discard_uncertain` reports outbound operations that may have been sent.
-   These reports do not undo remote effects or establish application delivery.
-   On reconnect, Session Present must confirm a retained broker session before
-   uncertain exchanges can resume.
+   reset. `recover_unsettled` **destructively removes** one held inbound message;
+   after taking any message, resuming the old session is forbidden. Drain all
+   held inbound messages with `recover_unsettled`, then call `discard_uncertain`
+   before reattaching. Its return contains **all** outstanding outbound
+   operations, including never-attempted ones; `may_have_been_sent` distinguishes
+   possible remote effects. Neither recovery report undoes effects or proves
+   delivery. Without a reset, Session Present must confirm a retained broker
+   session before exchanges can resume.
 
-Up to 16 sessions are admitted per loaded facade library. The driver caps
-logical in-flight messages and message bytes, plus 256 KiB input and output
-frames. Oversized PUBLISH frames are rejected before admission. Allocator
-overhead, FFI copies, returned vectors, foreign buffers,
+Up to 16 sessions are admitted per loaded facade library. `max_bytes` is an
+independent limit on each of three logical budgets: outbound messages, held or
+queued inbound messages, and queued peer events (each charges topic plus
+payload bytes). `max_in_flight` likewise applies separately to these groups,
+not as a single shared total. Wire input and individual output frames each
+have a separate 256 KiB cap. Oversized PUBLISH frames are rejected before
+admission. Allocator overhead, FFI copies, returned vectors, foreign buffers,
 TLS and kernel buffers are outside those limits. State is in memory only, not
 crash-durable. The Blood 0.0.29 Linux x86-64 test exercises a real broker and
 Blood-owned sockets across QoS 2 resume for both protocol versions; it does not

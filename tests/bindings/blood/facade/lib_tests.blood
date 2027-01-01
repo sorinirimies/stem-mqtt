@@ -1517,6 +1517,96 @@ test "experimental foreign QoS2 fails closed on session loss and stale completio
     }
 }
 
+test "experimental foreign QoS2 fences lost CONNECT and disallows pre-CONNECT reads" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let session = f_ExperimentalQos2Session_new(false, 4u32, 1024u32)?
+        defer close_foreign_qos2_quiet(move session)
+        let first = f_ExperimentalQos2Session_attach(session, false, .None)?
+        let preconnect_read = try { let _read = f_ExperimentalQos2Session_begin_read(session, first)?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(preconnect_read)
+        let connect = f_ExperimentalQos2Session_start_connect(session, first, "blood-unknown-connect", "peer")?
+        let read = f_ExperimentalQos2Session_begin_read(session, first)?
+        let connack = Vec.new<u8>(); for b in [32u8, 2u8, 0u8, 0u8] { connack.push(b) }
+        assert(f_ExperimentalQos2Session_complete_read(session, first, read, connack)?)
+        assert(f_ExperimentalQos2Session_poll(session, first)? is .None)
+        assert(f_ExperimentalQos2Session_complete_write(session, first, connect.f_id, true)?)
+        assert(f_ExperimentalQos2Session_poll(session, first)? is .Some(.V_Connected))
+        let data = Vec.new<u8>(); data.push(88u8)
+        let operation = f_ExperimentalQos2Session_publish(session, first, "x", data)?
+        let .Some(publish) = f_ExperimentalQos2Session_next_write(session, first)? else { assert(false); return }
+        assert(f_ExperimentalQos2Session_complete_write(session, first, publish.f_id, true)?)
+        f_ExperimentalQos2Session_begin_retirement(session, first)?
+        f_ExperimentalQos2Session_acknowledge_retired(session, first)?
+        let second = f_ExperimentalQos2Session_attach(session, false, .None)?
+        let connect = f_ExperimentalQos2Session_start_connect(session, second, "blood-unknown-connect", "peer")?
+        assert(f_ExperimentalQos2Session_complete_write(session, second, connect.f_id, true)?)
+        // A broker can create a fresh session and lose the CONNACK; no socket
+        // exists in this scripted FFI test, so no foreign I/O needs joining.
+        f_ExperimentalQos2Session_begin_retirement(session, second)?
+        f_ExperimentalQos2Session_acknowledge_retired(session, second)?
+        let blocked = try { let _third = f_ExperimentalQos2Session_attach(session, false, .None)?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(blocked)
+        let discarded = f_ExperimentalQos2Session_discard_uncertain(session)?
+        assert(discarded.len() == 1 && discarded.view_of()[0].f_operation == operation)
+        assert(discarded.view_of()[0].f_may_have_been_sent)
+        let third = f_ExperimentalQos2Session_attach(session, true, .None)?
+        f_ExperimentalQos2Session_begin_retirement(session, third)?
+        f_ExperimentalQos2Session_acknowledge_retired(session, third)?
+    }
+}
+
+test "experimental foreign QoS2 recovers retired inbound after zero expiry" {
+    provide { UniffiFfi, UniffiBloodCopy } {
+        let session = f_ExperimentalQos2Session_new(true, 4u32, 1024u32)?
+        defer close_foreign_qos2_quiet(move session)
+        let generation = f_ExperimentalQos2Session_attach(session, false, .Some(0u32))?
+        let connect = f_ExperimentalQos2Session_start_connect(session, generation, "blood-expired", "peer")?
+        assert(f_ExperimentalQos2Session_complete_write(session, generation, connect.f_id, true)?)
+        let read = f_ExperimentalQos2Session_begin_read(session, generation)?
+        let connack = Vec.new<u8>(); for b in [32u8, 3u8, 0u8, 0u8, 0u8] { connack.push(b) }
+        assert(f_ExperimentalQos2Session_complete_read(session, generation, read, connack)?)
+        assert(f_ExperimentalQos2Session_poll(session, generation)? is .Some(.V_Connected))
+        let operation = f_ExperimentalQos2Session_publish(session, generation, "a", Vec.new<u8>())?
+        let .Some(publish) = f_ExperimentalQos2Session_next_write(session, generation)? else { assert(false); return }
+        let id_hi = publish.f_bytes.view_of()[5]; let id_lo = publish.f_bytes.view_of()[6]
+        assert(f_ExperimentalQos2Session_complete_write(session, generation, publish.f_id, true)?)
+        let read = f_ExperimentalQos2Session_begin_read(session, generation)?
+        let pubrec = Vec.new<u8>(); for b in [80u8, 2u8, id_hi, id_lo] { pubrec.push(b) }
+        assert(f_ExperimentalQos2Session_complete_read(session, generation, read, pubrec)?)
+        assert(f_ExperimentalQos2Session_poll(session, generation)? is .Some(.V_Progress))
+        let .Some(pubrel) = f_ExperimentalQos2Session_next_write(session, generation)? else { assert(false); return }
+        let read = f_ExperimentalQos2Session_begin_read(session, generation)?
+        let frames = Vec.new<u8>(); for b in [112u8, 2u8, id_hi, id_lo, 52u8, 7u8, 0u8, 1u8, 98u8, 0u8, 7u8, 0u8, 42u8] { frames.push(b) }
+        assert(f_ExperimentalQos2Session_complete_read(session, generation, read, frames)?)
+        assert(f_ExperimentalQos2Session_poll(session, generation)? is .None)
+        assert(f_ExperimentalQos2Session_poll(session, generation)? is .None)
+        assert(f_ExperimentalQos2Session_complete_write(session, generation, pubrel.f_id, true)?)
+        let .Some(.V_Published { f_0: done }) = f_ExperimentalQos2Session_poll(session, generation)? else { assert(false); return }
+        assert(done == operation)
+        f_ExperimentalQos2Session_begin_retirement(session, generation)?
+        f_ExperimentalQos2Session_acknowledge_retired(session, generation)?
+        assert(f_ExperimentalQos2Session_poll_retired(session)? is .Some(.V_Progress))
+        let blocked = try { let _next = f_ExperimentalQos2Session_attach(session, false, .Some(0u32))?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(blocked)
+        let .Some(held) = f_ExperimentalQos2Session_recover_unsettled(session)? else { assert(false); return }
+        assert(held.f_topic == "b" && held.f_payload.view_of()[0] == 42u8)
+        assert(f_ExperimentalQos2Session_recover_unsettled(session)? is .None)
+        assert(f_ExperimentalQos2Session_discard_uncertain(session)?.len() == 0)
+        let next = f_ExperimentalQos2Session_attach(session, true, .Some(0u32))?
+        f_ExperimentalQos2Session_begin_retirement(session, next)?
+        f_ExperimentalQos2Session_acknowledge_retired(session, next)?
+    }
+}
+
 test "experimental foreign QoS2 resumes through Blood-owned sockets" {
     provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
         let broker = f_Broker_new("127.0.0.1", 0u16, true)?

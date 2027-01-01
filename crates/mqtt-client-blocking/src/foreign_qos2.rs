@@ -118,6 +118,9 @@ redacted_debug!(
 );
 
 impl ForeignQos2Driver {
+    /// `max_in_flight` is 1..=4096 and `max_bytes` is 1..=16 MiB. The
+    /// outbound, inbound, and queued peer-event logical byte budgets each
+    /// independently allow up to `max_bytes`; these are not total-memory caps.
     pub fn new(mqtt5: bool, max_in_flight: usize, max_bytes: usize) -> Result<Self, DriverError> {
         let version = if mqtt5 {
             MqttVersion::V5
@@ -206,8 +209,9 @@ impl ForeignQos2Driver {
         Ok(self.inner.input_remaining(lease).map_err(error)? as u32)
     }
 
-    /// Register *before* starting foreign read I/O. A read remains outstanding
-    /// until `complete_read` even after timeout or retirement.
+    /// Register *before* starting foreign read I/O and after issuing CONNECT.
+    /// A read remains outstanding until `complete_read` even after timeout or
+    /// retirement. A response may arrive before the CONNECT write completes.
     pub fn begin_read(&mut self, generation: u64) -> Result<u64, DriverError> {
         let lease = self.lease(generation)?;
         if self.read.is_some() {
@@ -411,6 +415,10 @@ impl ForeignQos2Driver {
             }))
     }
 
+    /// Destructively recover a held inbound message after retirement. The
+    /// boolean says PUBREC may have been sent, not that it was delivered.
+    /// Taking any message forbids resuming the old session: drain every held
+    /// message, then call `discard_uncertain` before reattaching.
     pub fn recover_unsettled(&mut self) -> Result<Option<(DriverMessage, bool)>, DriverError> {
         Ok(self
             .inner
@@ -427,8 +435,10 @@ impl ForeignQos2Driver {
             }))
     }
 
-    /// Explicitly abandon uncertain state after retirement. The returned flags
-    /// do not prove delivery and do not undo any external effect.
+    /// Abandon session state after retirement and recovering all held inbound
+    /// messages. Returns *all* outstanding outbound operations, including
+    /// never-attempted ones; each flag reports whether it may have been sent.
+    /// These flags do not prove delivery or undo any external effect.
     pub fn discard_uncertain(&mut self) -> Result<Vec<DiscardedOperation>, DriverError> {
         let discarded = self.inner.discard_uncertain().map_err(error)?;
         discarded
@@ -646,6 +656,223 @@ mod tests {
         assert_eq!(discarded[0].operation, operation);
         assert!(discarded[0].may_have_been_sent);
         assert!(driver.attach(true, Some(60)).is_ok());
+    }
+
+    fn scripted_connect(driver: &mut ForeignQos2Driver, expiry: Option<u32>, mqtt5: bool) -> u64 {
+        let generation = driver.attach(false, expiry).unwrap();
+        let connect = driver
+            .start_connect(generation, "review-client", "broker")
+            .unwrap();
+        driver.complete_write(generation, connect.id, true).unwrap();
+        let read = driver.begin_read(generation).unwrap();
+        driver
+            .complete_read(
+                generation,
+                read,
+                if mqtt5 {
+                    vec![0x20, 3, 0, 0, 0]
+                } else {
+                    vec![0x20, 2, 0, 0]
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            driver.poll(generation).unwrap(),
+            Some(DriverEvent::Connected {
+                session_present: false
+            })
+        ));
+        generation
+    }
+
+    fn advance_to_pubrel(
+        driver: &mut ForeignQos2Driver,
+        generation: u64,
+        mqtt5: bool,
+    ) -> (u64, u16, WriteRequest) {
+        let operation = driver.publish(generation, "a".into(), vec![1]).unwrap();
+        let write = driver.next_write(generation).unwrap().unwrap();
+        let version = if mqtt5 {
+            MqttVersion::V5
+        } else {
+            MqttVersion::V311
+        };
+        let Some(Packet::Publish(publish)) =
+            Packet::decode(&mut BytesMut::from(write.bytes.as_slice()), version).unwrap()
+        else {
+            panic!("expected PUBLISH")
+        };
+        let packet_id = publish.packet_id.unwrap();
+        driver.complete_write(generation, write.id, true).unwrap();
+        let id = packet_id.to_be_bytes();
+        let read = driver.begin_read(generation).unwrap();
+        driver
+            .complete_read(generation, read, vec![0x50, 2, id[0], id[1]])
+            .unwrap();
+        assert!(matches!(
+            driver.poll(generation).unwrap(),
+            Some(DriverEvent::Progress)
+        ));
+        let pubrel = driver.next_write(generation).unwrap().unwrap();
+        (operation, packet_id, pubrel)
+    }
+
+    #[test]
+    fn lost_connect_response_cannot_resume_unresolved_exchange_through_third_connection() {
+        for mqtt5 in [false, true] {
+            for outcome in 0..3 {
+                let mut driver = ForeignQos2Driver::new(mqtt5, 4, 1024).unwrap();
+                let expiry = mqtt5.then_some(60);
+                let first = scripted_connect(&mut driver, expiry, mqtt5);
+                let (operation, _, pubrel) = advance_to_pubrel(&mut driver, first, mqtt5);
+                driver.complete_write(first, pubrel.id, true).unwrap();
+                let unsent = driver.publish(first, "never-sent".into(), vec![2]).unwrap();
+                driver.begin_retirement(first).unwrap();
+                driver.acknowledge_retired(first).unwrap();
+                // Broker can restart, create a fresh session and lose its
+                // SP=false CONNACK. A later SP=true then refers to the new
+                // session, not the one holding our old PUBREL exchange.
+                let second = driver.attach(false, expiry).unwrap();
+                let connect = driver
+                    .start_connect(second, "review-client", "broker")
+                    .unwrap();
+                match outcome {
+                    0 => {
+                        driver.complete_write(second, connect.id, true).unwrap();
+                        driver.begin_retirement(second).unwrap();
+                    }
+                    1 => {
+                        assert!(!driver.complete_write(second, connect.id, false).unwrap());
+                    }
+                    _ => {
+                        driver.begin_retirement(second).unwrap();
+                        assert!(!driver.complete_write(second, connect.id, true).unwrap());
+                    }
+                }
+                driver.acknowledge_retired(second).unwrap();
+                assert!(
+                    driver.attach(false, expiry).is_err(),
+                    "unknown CONNECT outcome must fence a third connection"
+                );
+                let discarded = driver.discard_uncertain().unwrap();
+                assert_eq!(discarded.len(), 2);
+                assert_eq!(discarded[0].operation, operation);
+                assert!(discarded[0].may_have_been_sent);
+                assert_eq!(discarded[1].operation, unsent);
+                assert!(!discarded[1].may_have_been_sent);
+                let third = driver.attach(false, expiry).unwrap();
+                let connect = driver
+                    .start_connect(third, "review-client", "broker")
+                    .unwrap();
+                driver.complete_write(third, connect.id, true).unwrap();
+                let read = driver.begin_read(third).unwrap();
+                driver
+                    .complete_read(
+                        third,
+                        read,
+                        if mqtt5 {
+                            vec![0x20, 3, 1, 0, 0]
+                        } else {
+                            vec![0x20, 2, 1, 0]
+                        },
+                    )
+                    .unwrap();
+                assert!(
+                    driver.poll(third).is_err(),
+                    "SP=true is invalid after local session discard"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retirement_before_issuing_connect_does_not_make_session_uncertain() {
+        let mut driver = ForeignQos2Driver::new(false, 2, 1024).unwrap();
+        let first = scripted_connect(&mut driver, None, false);
+        let (operation, _, pubrel) = advance_to_pubrel(&mut driver, first, false);
+        driver.complete_write(first, pubrel.id, true).unwrap();
+        driver.begin_retirement(first).unwrap();
+        driver.acknowledge_retired(first).unwrap();
+        let second = driver.attach(false, None).unwrap();
+        driver.begin_retirement(second).unwrap();
+        driver.acknowledge_retired(second).unwrap();
+        let third = driver.attach(false, None).unwrap();
+        let connect = driver
+            .start_connect(third, "review-client", "broker")
+            .unwrap();
+        driver.complete_write(third, connect.id, true).unwrap();
+        let read = driver.begin_read(third).unwrap();
+        driver
+            .complete_read(third, read, vec![0x20, 2, 1, 0])
+            .unwrap();
+        assert!(matches!(
+            driver.poll(third).unwrap(),
+            Some(DriverEvent::Connected {
+                session_present: true
+            })
+        ));
+        let replay = driver.next_write(third).unwrap().unwrap();
+        assert_eq!(replay.bytes[0], 0x62);
+        assert!(driver.operations.iter().any(|(id, _)| *id == operation));
+    }
+
+    #[test]
+    fn expired_session_with_retired_inbound_event_cannot_attach_without_recovery() {
+        let mut driver = ForeignQos2Driver::new(true, 4, 1024).unwrap();
+        let first = scripted_connect(&mut driver, Some(0), true);
+        let (operation, packet_id, pubrel) = advance_to_pubrel(&mut driver, first, true);
+        let id = packet_id.to_be_bytes();
+        let read = driver.begin_read(first).unwrap();
+        // Both frames queue while PUBREL completion is outstanding.
+        driver
+            .complete_read(
+                first,
+                read,
+                vec![0x70, 2, id[0], id[1], 0x34, 7, 0, 1, b'b', 0, 7, 0, 42],
+            )
+            .unwrap();
+        assert!(driver.poll(first).unwrap().is_none());
+        assert!(driver.poll(first).unwrap().is_none());
+        driver.complete_write(first, pubrel.id, true).unwrap();
+        assert!(
+            matches!(driver.poll(first).unwrap(), Some(DriverEvent::Published { operation: id }) if id == operation)
+        );
+        driver.begin_retirement(first).unwrap();
+        driver.acknowledge_retired(first).unwrap();
+        assert!(matches!(
+            driver.poll_retired().unwrap(),
+            Some(DriverEvent::Progress)
+        ));
+        assert!(
+            driver.attach(false, Some(0)).is_err(),
+            "expired broker session must not reuse retained inbound state"
+        );
+        let recovered = driver.recover_unsettled().unwrap().unwrap();
+        assert_eq!(recovered.0.topic, "b");
+        assert_eq!(recovered.0.payload, vec![42]);
+        assert!(driver.attach(false, Some(0)).is_err());
+        driver.discard_uncertain().unwrap();
+        assert!(driver.attach(false, Some(0)).is_ok());
+    }
+
+    #[test]
+    fn read_registration_requires_connect_issuance_but_allows_early_response() {
+        let mut driver = ForeignQos2Driver::new(false, 2, 1024).unwrap();
+        let generation = driver.attach(false, None).unwrap();
+        assert!(driver.begin_read(generation).is_err());
+        let connect = driver
+            .start_connect(generation, "client", "broker")
+            .unwrap();
+        let read = driver.begin_read(generation).unwrap();
+        driver
+            .complete_read(generation, read, vec![0x20, 2, 0, 0])
+            .unwrap();
+        assert!(driver.poll(generation).unwrap().is_none());
+        driver.complete_write(generation, connect.id, true).unwrap();
+        assert!(matches!(
+            driver.poll(generation).unwrap(),
+            Some(DriverEvent::Connected { .. })
+        ));
     }
 
     #[test]
