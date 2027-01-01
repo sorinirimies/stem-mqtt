@@ -15,7 +15,10 @@ CARGO_PROFILE_DEV_STRIP=none cargo rustc --locked -p stem-mqtt-blood-facade --li
 native="$(realpath "${CARGO_TARGET_DIR:-target}/debug")"
 export LIBRARY_PATH="$native${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_RUN_PATH="$native${LD_RUN_PATH:+:$LD_RUN_PATH}"
 ```
+
+`LD_RUN_PATH` lets native test executables find the library even when the test runner clears `LD_LIBRARY_PATH`. It embeds a local path at link time. Use this only for development with a trusted build directory, not for distributing binaries.
 
 ## Install in a Blood project
 

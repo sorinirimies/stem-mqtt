@@ -1,3 +1,8 @@
+// Pure tests run in a separate native cohort, without the FFI test's loader environment.
+test "pure consumer code runs alongside the native provider" {
+    assert("sensors/lab/temp" != "sensors/+/temp")
+}
+
 priv fn close_client_quiet(move client: stem_mqtt.Object_Client) needs { stem_mqtt.UniffiFfi } {
     let _ignored = try stem_mqtt.close_Client(move client)
 }

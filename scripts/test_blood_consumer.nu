@@ -36,7 +36,7 @@ def main [generator: path] {
         cp ($root | path join tests bindings blood consumer lib_tests.blood) $consumer
         let libdir = ($provider | path join vendor)
         cd $consumer
-        with-env {LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_OFFLINE: "1"} {
+        with-env {LD_RUN_PATH: $libdir, LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_OFFLINE: "1"} {
             run-checked blood -- --version
             run-checked blood -- pkg lock --offline
             let denied = (do { ^blood --db ($scratch | path join denied-store) test } | complete)
@@ -66,7 +66,7 @@ def main [generator: path] {
         if $env.LAST_EXIT_CODE != 0 { error make {msg: "cannot read disposable Git revision"} }
         $'Package { name: "consumer", version: "0.1.0", deps: [Dep { name: "stem_mqtt", source: .Git { url: "file://($repo)", rev: "($revision)", path: "packages/blood/stem_mqtt" }, allow_ffi: true }] }' | save ($git_consumer | path join package.blood)
         cd $git_consumer
-        with-env {LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_PKG_ALLOW_LOCAL: "1", BLOOD_PKG_CACHE: ($scratch | path join cache)} {
+        with-env {LD_RUN_PATH: $libdir, LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_PKG_ALLOW_LOCAL: "1", BLOOD_PKG_CACHE: ($scratch | path join cache)} {
             hide-env -i BLOOD_OFFLINE
             run-checked blood -- pkg lock
             run-checked blood -- --db ($scratch | path join git-store) test
