@@ -8,11 +8,15 @@ claim of crash recovery.
 
 A private, Linux-only append-only journal experiment exists in
 `foreign_qos2_journal.rs`; it is not wired to the session, not exposed to Blood,
-and has no compaction. First creation is exclusive and uses mode 0600 (subject
-to umask); recovery is a separate open-existing operation that never creates a
-missing file. An incomplete first creation fails closed. The parent directory
-must already be durably linked, under exclusive application control. Creator
-locking can block. Recovery after an unclean exit or I/O error requires an
+and has no compaction. Journal paths must be absolute. First creation is
+exclusive and uses mode 0600 (subject to umask); owner read/write and no
+group/world access are checked before writing. Recovery is a separate
+open-existing operation that never creates a missing file. An incomplete first
+creation fails closed. Under the exclusive lock, recovery validates the file,
+syncs it and then syncs its parent directory before returning, so valid bytes
+visible only in page cache are not merely assumed durable. The parent
+directory must already be durably linked, under exclusive application control.
+Creator locking can block. Recovery after an unclean exit or I/O error requires an
 independent storage remediation/revalidation, explicitly asserted by its
 caller; the assertion itself is not evidence that recovery is safe. Reading
 cached bytes or syncing a newly opened descriptor does not repair Linux

@@ -39,8 +39,10 @@ pub(crate) enum JournalError {
     Poisoned,
     #[error("journal was inherited across fork; close its descriptor")]
     Forked,
-    #[error("journal permissions allow group or world access")]
+    #[error("journal requires owner read/write and no group or world access")]
     Permissions,
+    #[error("journal path must be absolute")]
+    InvalidPath,
 }
 
 /// The lock is held on `file` for this value's entire lifetime. `records` are
@@ -81,6 +83,9 @@ impl Journal {
     /// Explicit first creation on storage already verified healthy. Never
     /// replace or truncate a path, including an incomplete prior creation.
     pub(crate) fn create_new(path: &Path) -> Result<Self, JournalError> {
+        if !path.is_absolute() {
+            return Err(JournalError::InvalidPath);
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -91,6 +96,9 @@ impl Journal {
     }
 
     fn finish_creation(path: &Path, mut file: File) -> Result<Self, JournalError> {
+        if !path.is_absolute() {
+            return Err(JournalError::InvalidPath);
+        }
         // A recovery opener may acquire the lock in the small interval after
         // create_new and before this lock. It sees an empty, invalid file and
         // fails closed without writing. Wait for that opener to release it.
@@ -116,8 +124,20 @@ impl Journal {
     /// detection or repair of prior EIO, writeback loss, rollback or corruption.
     pub(crate) fn open_existing(
         path: &Path,
-        _revalidated: RevalidatedStorage,
+        revalidated: RevalidatedStorage,
     ) -> Result<(Self, Vec<Vec<u8>>), JournalError> {
+        Self::open_existing_with_barriers(path, revalidated, File::sync_all, File::sync_all)
+    }
+
+    fn open_existing_with_barriers(
+        path: &Path,
+        _revalidated: RevalidatedStorage,
+        sync_file: impl FnOnce(&File) -> io::Result<()>,
+        sync_directory: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<(Self, Vec<Vec<u8>>), JournalError> {
+        if !path.is_absolute() {
+            return Err(JournalError::InvalidPath);
+        }
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         file.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => JournalError::Locked,
@@ -165,9 +185,14 @@ impl Journal {
             records.push(content.to_vec());
             cursor = end;
         }
-        // Syncing this newly opened descriptor cannot validate or repair a
-        // prior writeback failure. Recovery depends on the external storage
-        // revalidation assertion above, not on a cached read or fresh fsync.
+        // A complete visible record or even MAGIC may exist only in the page
+        // cache after a process died before sync. Commit the validated file and
+        // its directory entry under the lock before exposing recovered state.
+        // These barriers do NOT validate or repair prior writeback EIO; the
+        // independent storage revalidation assertion is still required.
+        sync_file(&file)?;
+        let parent = File::open(parent_directory(path))?;
+        sync_directory(&parent)?;
         file.seek(SeekFrom::End(0))?;
         Ok((
             Self {
@@ -186,7 +211,8 @@ impl Journal {
         if !metadata.is_file() {
             return Err(JournalError::Corrupt);
         }
-        if metadata.permissions().mode() & 0o077 != 0 {
+        let mode = metadata.permissions().mode();
+        if mode & 0o600 != 0o600 || mode & 0o077 != 0 {
             return Err(JournalError::Permissions);
         }
         Ok(())
@@ -201,11 +227,24 @@ impl Journal {
         data: &[u8],
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<u64, JournalError> {
+        self.append_with_io(data, |file, bytes| file.write_all(bytes), sync)
+    }
+
+    fn append_with_io(
+        &mut self,
+        data: &[u8],
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<u64, JournalError> {
         if self.opener_pid != std::process::id() {
             return Err(JournalError::Forked);
         }
         if self.poisoned {
             return Err(JournalError::Poisoned);
+        }
+        if let Err(error) = Self::validate_metadata(&self.file) {
+            self.poisoned = true;
+            return Err(error);
         }
         if data.len() > MAX_RECORD {
             return Err(JournalError::Capacity);
@@ -230,7 +269,7 @@ impl Journal {
         frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
         frame.extend_from_slice(data);
         frame.extend_from_slice(&checksum(&frame).to_be_bytes());
-        if let Err(error) = self.file.write_all(&frame).and_then(|()| sync(&self.file)) {
+        if let Err(error) = write(&mut self.file, &frame).and_then(|()| sync(&self.file)) {
             // Some/all of the frame may exist on disk despite the error. No
             // further output is safe. Close and require external storage
             // remediation/revalidation before any recovery attempt.
@@ -399,6 +438,124 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
         journal.opener_pid = std::process::id();
         assert_eq!(journal.append(b"owner only").unwrap(), 1);
+    }
+
+    #[test]
+    fn relative_paths_fail_before_creation_or_recovery() {
+        let path = Path::new("relative-journal-never-create");
+        assert!(matches!(
+            Journal::create_new(path),
+            Err(JournalError::InvalidPath)
+        ));
+        assert!(matches!(recover(path), Err(JournalError::InvalidPath)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn creation_rejects_missing_owner_permissions_before_writing() {
+        for mode in [0o000, 0o400, 0o200, 0o640] {
+            let dir = TestDir::new();
+            let path = dir.path();
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    Journal::finish_creation(&path, file),
+                    Err(JournalError::Permissions)
+                ),
+                "mode {mode:o}"
+            );
+            assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        }
+    }
+
+    #[test]
+    fn recovery_requires_both_barriers_for_complete_unsynced_file_and_magic() {
+        use std::cell::Cell;
+        for with_frame in [false, true] {
+            let dir = TestDir::new();
+            let path = dir.path();
+            if with_frame {
+                let mut journal = Journal::create_new(&path).unwrap();
+                // Simulate process death after a complete write but before
+                // fsync; returning success here is test-only fault injection.
+                journal
+                    .append_with_sync(b"visible but not committed", |_| Ok(()))
+                    .unwrap();
+            } else {
+                // Simulate valid MAGIC written before initial file/dir sync.
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .unwrap();
+                file.write_all(MAGIC).unwrap();
+            }
+            let called = Cell::new(0);
+            let result = Journal::open_existing_with_barriers(
+                &path,
+                RevalidatedStorage::caller_attests_remediated(),
+                |_| {
+                    called.set(1);
+                    Err(io::Error::other("injected file sync failure"))
+                },
+                |_| {
+                    called.set(2);
+                    Ok(())
+                },
+            );
+            assert!(matches!(result, Err(JournalError::Io(_))));
+            assert_eq!(
+                called.get(),
+                1,
+                "directory barrier cannot precede file barrier"
+            );
+            let called = Cell::new(0);
+            let result = Journal::open_existing_with_barriers(
+                &path,
+                RevalidatedStorage::caller_attests_remediated(),
+                |file| {
+                    called.set(1);
+                    file.sync_all()
+                },
+                |_| {
+                    assert_eq!(called.get(), 1);
+                    called.set(2);
+                    Err(io::Error::other("injected directory sync failure"))
+                },
+            );
+            assert!(matches!(result, Err(JournalError::Io(_))));
+            assert_eq!(called.get(), 2);
+            let called = Cell::new(0);
+            let (_journal, records) = Journal::open_existing_with_barriers(
+                &path,
+                RevalidatedStorage::caller_attests_remediated(),
+                |file| {
+                    called.set(1);
+                    file.sync_all()
+                },
+                |directory| {
+                    assert_eq!(called.get(), 1);
+                    called.set(2);
+                    directory.sync_all()
+                },
+            )
+            .unwrap();
+            assert_eq!(called.get(), 2);
+            if with_frame {
+                assert_eq!(records, [b"visible but not committed".to_vec()]);
+            } else {
+                assert!(records.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -583,19 +740,57 @@ mod tests {
 
     #[test]
     fn write_failure_poisons_owner_before_any_later_append() {
-        let file = OpenOptions::new().write(true).open("/dev/full").unwrap();
-        let mut journal = Journal {
-            file,
-            sequence: 0,
-            length: MAGIC.len() as u64,
-            poisoned: false,
-            opener_pid: std::process::id(),
-        };
-        assert!(matches!(journal.append(b"event"), Err(JournalError::Io(_))));
+        let dir = TestDir::new();
+        let mut journal = Journal::create_new(&dir.path()).unwrap();
+        let mut full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let result =
+            journal.append_with_io(b"event", |_, bytes| full.write_all(bytes), File::sync_all);
+        assert!(matches!(result, Err(JournalError::Io(_))));
         assert!(matches!(
             journal.append(b"later"),
             Err(JournalError::Poisoned)
         ));
+    }
+
+    #[test]
+    fn changing_permissions_fences_before_next_write() {
+        let dir = TestDir::new();
+        let path = dir.path();
+        let mut journal = Journal::create_new(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            journal.append(b"secret"),
+            Err(JournalError::Permissions)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            journal.append(b"must remain fenced"),
+            Err(JournalError::Poisoned)
+        ));
+    }
+
+    #[test]
+    fn partial_write_error_poisons_owner_and_tail_is_rejected() {
+        let dir = TestDir::new();
+        let path = dir.path();
+        let mut journal = Journal::create_new(&path).unwrap();
+        let result = journal.append_with_io(
+            b"event",
+            |file, bytes| {
+                file.write_all(&bytes[..3])?;
+                Err(io::Error::other("injected partial write"))
+            },
+            File::sync_all,
+        );
+        assert!(matches!(result, Err(JournalError::Io(_))));
+        assert!(matches!(
+            journal.append(b"later"),
+            Err(JournalError::Poisoned)
+        ));
+        drop(journal);
+        assert!(matches!(recover(&path), Err(JournalError::Corrupt)));
     }
 
     #[test]
