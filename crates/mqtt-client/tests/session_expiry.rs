@@ -3,10 +3,12 @@
 use bytes::BytesMut;
 use mqtt_client::protocol::{
     connect::{ConnAckPacket, ConnectReasonCode},
-    packet::Packet,
+    packet::{DisconnectPacket, Packet},
     properties::{Properties, Property},
 };
-use mqtt_client::{ConnectOptions, MqttClient, MqttError, MqttVersion};
+use mqtt_client::{
+    ConnectOptions, MqttClient, MqttError, MqttMessage, MqttMessageListener, MqttVersion,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -172,11 +174,21 @@ async fn setter_racing_first_connect_is_atomic_with_the_wire_snapshot() {
 
 #[tokio::test]
 async fn reconnect_reuses_the_configured_expiry_property() {
+    /// Records the disconnect the client actually processed, so the test does
+    /// not infer connection loss from a peer EOF it may never observe.
+    struct Observer(tokio::sync::mpsc::UnboundedSender<String>);
+    impl MqttMessageListener for Observer {
+        fn on_message(&self, _: MqttMessage) {}
+        fn on_disconnected(&self, reason: String) {
+            let _ = self.0.send(reason);
+        }
+    }
+
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
-    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
-        let mut closed_tx = Some(closed_tx);
+        let mut close_rx = Some(close_rx);
         for present in [false, true] {
             let (mut s, _) = l.accept().await.unwrap();
             let mut b = BytesMut::new();
@@ -217,25 +229,40 @@ async fn reconnect_reuses_the_configured_expiry_property() {
             )
             .await
             .unwrap();
-            drop(s);
             if !present {
-                let _ = closed_tx.take().unwrap().send(());
+                // End the first connection with an explicit MQTT 5 server
+                // DISCONNECT instead of relying on the client to notice a
+                // socket EOF, and keep the socket open until the client has
+                // processed the packet.
+                s.write_all(
+                    &Packet::Disconnect(DisconnectPacket {
+                        reason_code: 0x8E,
+                        properties: Properties::new(),
+                    })
+                    .encode(MqttVersion::V5)
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+                close_rx.take().unwrap().await.unwrap();
+                drop(s);
             }
         }
     });
     let mut options = ConnectOptions::new("127.0.0.1", port, "expiry-reconnect", MqttVersion::V5);
     options.clean_start = false;
     let c = MqttClient::new(options);
+    let (disconnected_tx, mut disconnected_rx) = tokio::sync::mpsc::unbounded_channel();
+    c.set_message_listener(std::sync::Arc::new(Observer(disconnected_tx)));
     c.set_session_expiry_interval(Some(60)).unwrap();
     assert!(!c.connect().await.unwrap().session_present);
-    closed_rx.await.unwrap();
-    timeout(Duration::from_secs(5), async {
-        while c.is_connected() {
-            tokio::task::yield_now().await
-        }
-    })
-    .await
-    .unwrap();
+    let reason = timeout(Duration::from_secs(5), disconnected_rx.recv())
+        .await
+        .unwrap()
+        .expect("client must report the server DISCONNECT");
+    assert!(reason.contains("server disconnected"), "{reason}");
+    assert!(!c.is_connected());
+    let _ = close_tx.send(());
     assert!(matches!(
         c.set_session_expiry_interval(Some(10)),
         Err(MqttError::Session(_))
