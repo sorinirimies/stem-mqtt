@@ -83,6 +83,10 @@ impl PacketId {
     pub fn complete(&mut self) {
         self.complete = true;
     }
+    /// A write can now have reached the peer; do not recycle without an ACK.
+    pub fn mark_uncertain(&mut self) {
+        self.complete = false;
+    }
 }
 impl Drop for PacketId {
     fn drop(&mut self) {
@@ -163,7 +167,7 @@ impl Inner {
         self.connected.load(Ordering::Acquire)
     }
 
-    fn retire(&self) -> bool {
+    pub(super) fn retire(&self) -> bool {
         let was_connected = self.connected.swap(false, Ordering::AcqRel);
         self.retired.notify_waiters();
         was_connected
@@ -356,6 +360,11 @@ pub(super) fn deliver(inner: &Arc<Inner>, message: MqttMessage) {
 /// loop, and a failed write race to report the same loss.
 pub(super) fn finish_disconnected(inner: &Arc<Inner>, reason: String) {
     let was_connected = inner.retire();
+    report_disconnected(inner, was_connected, reason);
+}
+
+/// Finish reporting a retirement that was already performed under a writer lock.
+pub(super) fn report_disconnected(inner: &Arc<Inner>, was_connected: bool, reason: String) {
     inner.discard_clean_incoming();
     // Dropping the senders wakes every `wait_for` with "connection closed".
     inner.pending.lock_safe().clear();

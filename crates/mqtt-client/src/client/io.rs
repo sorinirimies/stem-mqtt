@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::sync::MutexGuard;
 
 use crate::MqttError;
 use crate::error::MqttResult;
@@ -20,8 +21,8 @@ use crate::protocol::packet::Packet;
 use crate::protocol::properties::Properties;
 
 use super::inner::{
-    Inner, deliver, finish_disconnected, forget_pending, register_pending, resolve_pending,
-    wait_for,
+    Inner, PacketId, deliver, finish_disconnected, forget_pending, register_pending,
+    report_disconnected, resolve_pending, wait_for,
 };
 use super::tls::Transport;
 use super::types::{ConnectOptions, MqttMessage};
@@ -71,17 +72,60 @@ pub(super) fn build_connect_packet(options: &ConnectOptions, expiry: Option<u32>
 /// declared dead rather than risking a corrupted packet stream — the same
 /// path a read error takes, so listeners and the reconnect supervisor see
 /// one consistent "connection lost" event.
+// Owns the writer lock during the cancellation point. On future drop, fence
+// the connection *before* releasing that lock; otherwise another sender could
+// append a packet to a partially written frame. Notify listeners only after
+// releasing the lock, so callbacks cannot deadlock on it.
+type WriterGuard<'a> = MutexGuard<'a, Option<WriteHalf<Box<dyn Transport>>>>;
+struct InProgressWrite<'a> {
+    inner: &'a Arc<Inner>,
+    writer: Option<WriterGuard<'a>>,
+    armed: bool,
+}
+impl Drop for InProgressWrite<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let was_connected = self.inner.retire();
+            if let Some(mut writer) = self.writer.take() {
+                writer.take();
+                drop(writer);
+            }
+            report_disconnected(self.inner, was_connected, "write cancelled".into());
+            self.inner.shutdown_now();
+        }
+    }
+}
+
 pub(super) async fn send_packet(inner: &Arc<Inner>, packet: &Packet) -> MqttResult<()> {
+    send_packet_with_lease(inner, packet, None).await
+}
+
+async fn send_packet_with_lease(
+    inner: &Arc<Inner>,
+    packet: &Packet,
+    lease: Option<&mut PacketId>,
+) -> MqttResult<()> {
     let encoded = packet
         .encode(inner.version)
         .map_err(|e| MqttError::Protocol(e.to_string()))?;
-    let mut guard = inner.writer.lock().await;
-    if !inner.is_connected() {
+    let writer = inner.writer.lock().await;
+    if !inner.is_connected() || writer.is_none() {
         return Err(MqttError::NotConnected);
     }
-    let Some(writer) = guard.as_mut() else {
-        return Err(MqttError::NotConnected);
+    let mut guard = InProgressWrite {
+        inner,
+        writer: Some(writer),
+        armed: true,
     };
+    if let Some(lease) = lease {
+        lease.mark_uncertain();
+    }
+    let writer = guard
+        .writer
+        .as_mut()
+        .expect("lock held")
+        .as_mut()
+        .expect("writer checked");
     let result = tokio::select! {
         biased;
         () = inner.wait_retired() => Err(MqttError::NotConnected),
@@ -93,15 +137,17 @@ pub(super) async fn send_packet(inner: &Arc<Inner>, packet: &Packet) -> MqttResu
             }
         }
     };
-    // Retirement wins even if write_all became ready at the same time. Drop
-    // the write half while still holding the mutex; never report success.
+    // Normal completion owns explicit failure handling; only future drop
+    // invokes the cancellation guard.
+    guard.armed = false;
+    let mut writer = guard.writer.take().expect("lock held");
     if !inner.is_connected() {
-        guard.take();
+        writer.take();
         return Err(MqttError::NotConnected);
     }
     if let Err(error) = &result {
-        guard.take();
-        drop(guard);
+        writer.take();
+        drop(writer);
         finish_disconnected(inner, format!("write failed: {error}"));
         inner.shutdown_now();
     }
@@ -117,10 +163,13 @@ pub(super) async fn exchange(
     build: impl FnOnce(u16) -> Packet,
 ) -> MqttResult<Packet> {
     let mut lease = inner.reserve_packet_id()?;
+    // Until the writer is acquired and a write can begin, cancellation is
+    // known not to have transmitted anything and may release the identifier.
+    lease.complete();
     let id = lease.id();
     let request = build(id);
     let rx = register_pending(inner, id);
-    if let Err(e) = send_packet(inner, &request).await {
+    if let Err(e) = send_packet_with_lease(inner, &request, Some(&mut lease)).await {
         forget_pending(inner, id);
         return Err(e);
     }
@@ -407,6 +456,126 @@ mod tests {
             payload: Bytes::from_static(b"x"),
             properties: Properties::new(),
         })
+    }
+
+    #[tokio::test]
+    async fn cancelling_partial_qos0_or_subscribe_retires_before_the_next_write() {
+        for subscribe in [false, true] {
+            let (stream, mut peer) = tokio::io::duplex(64);
+            let (reader, writer) = tokio::io::split(Box::new(stream) as Box<dyn Transport>);
+            drop(reader);
+            let inner = Arc::new(Inner::new(
+                MqttVersion::V5,
+                writer,
+                Arc::default(),
+                Duration::from_secs(30),
+            ));
+            let topic = "a".repeat(4096);
+            let mut future: std::pin::Pin<
+                Box<dyn std::future::Future<Output = MqttResult<()>> + '_>,
+            > = if subscribe {
+                Box::pin(async {
+                    exchange(&inner, |id| {
+                        crate::client::subscribe_packet(id, &topic, QoS::AtLeastOnce)
+                    })
+                    .await
+                    .map(|_| ())
+                })
+            } else {
+                Box::pin(async {
+                    send_packet(
+                        &inner,
+                        &Packet::Publish(PublishPacket {
+                            dup: false,
+                            qos: QoS::AtMostOnce,
+                            retain: false,
+                            topic: "t".into(),
+                            packet_id: None,
+                            payload: Bytes::from(vec![0; 4096]),
+                            properties: Properties::new(),
+                        }),
+                    )
+                    .await
+                })
+            };
+            tokio::select! { biased; result = &mut future => panic!("write unexpectedly completed: {result:?}"), _ = tokio::task::yield_now() => {} }
+            let mut fragment = [0; 8];
+            assert!(peer.read(&mut fragment).await.unwrap() > 0);
+            assert!(inner.writer.try_lock().is_err());
+            drop(future);
+            assert!(
+                !inner.is_connected(),
+                "cancelled partial write must retire before mutex is released"
+            );
+            assert!(matches!(
+                send_packet(&inner, &Packet::PingReq).await,
+                Err(MqttError::NotConnected)
+            ));
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut rest))
+                .await
+                .expect("transport must close")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellations_before_writer_acquisition_do_not_exhaust_ids() {
+        let inner = inner();
+        let lock = inner.writer.lock().await;
+        for unsubscribe in [false, true] {
+            for _ in 0..=u16::MAX {
+                let mut future = Box::pin(exchange(&inner, |id| {
+                    if unsubscribe {
+                        Packet::Unsubscribe(crate::protocol::subscribe::UnsubscribePacket {
+                            packet_id: id,
+                            topic_filters: vec!["a".into()],
+                            properties: Properties::new(),
+                        })
+                    } else {
+                        crate::client::subscribe_packet(id, "a", QoS::AtLeastOnce)
+                    }
+                }));
+                tokio::select! { biased; result = &mut future => panic!("waiting exchange unexpectedly completed: {result:?}"), _ = tokio::task::yield_now() => {} }
+                drop(future);
+            }
+        }
+        drop(lock);
+        assert!(inner.is_connected());
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_after_complete_write_retains_id_without_retiring() {
+        let (stream, mut peer) = tokio::io::duplex(128);
+        let (reader, writer) = tokio::io::split(Box::new(stream) as Box<dyn Transport>);
+        drop(reader);
+        let inner = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            Arc::default(),
+            Duration::from_secs(30),
+        ));
+        let mut future = Box::pin(exchange(&inner, |id| {
+            crate::client::subscribe_packet(id, "a", QoS::AtLeastOnce)
+        }));
+        tokio::select! { biased; result = &mut future => panic!("expected ACK wait: {result:?}"), _ = tokio::task::yield_now() => {} }
+        let mut bytes = BytesMut::new();
+        assert!(peer.read_buf(&mut bytes).await.unwrap() > 0);
+        let Some(Packet::Subscribe(packet)) = Packet::decode(&mut bytes, MqttVersion::V5).unwrap()
+        else {
+            panic!("complete subscribe expected")
+        };
+        let sent_id = packet.packet_id;
+        drop(future);
+        assert!(inner.is_connected());
+        let leases: Vec<_> = (0..u16::MAX - 1)
+            .map(|_| inner.reserve_packet_id().unwrap())
+            .collect();
+        assert!(leases.iter().all(|lease| lease.id() != sent_id));
+        assert!(matches!(
+            inner.reserve_packet_id(),
+            Err(MqttError::Session(_))
+        ));
     }
 
     #[tokio::test(start_paused = true)]
