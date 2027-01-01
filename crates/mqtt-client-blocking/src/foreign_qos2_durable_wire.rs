@@ -622,6 +622,7 @@ impl DurableWire {
                 .enumerate()
                 .filter(|(_, entry)| {
                     entry.packet == packet
+                        && state.holds_unreleased(packet)
                         && state.staged_copy_is_redundant(packet, &entry.topic, &entry.payload)
                 })
                 .map(|(index, _)| index)
@@ -670,14 +671,18 @@ impl DurableWire {
     }
 
     fn accept_or_defer_publish(&mut self, publish: DeferredPublish) -> Result<(), WireError> {
-        let (tracked, redundant) = {
+        let (held, redundant) = {
             let state = self.store.state()?;
-            let tracked = state.tracks_inbound_packet(publish.packet);
-            let redundant = tracked
+            // Only an exchange still awaiting PUBREL can make an arriving copy
+            // a retransmission. After PUBREL the identifier is released, so the
+            // peer may reuse it for a genuinely new message that must take the
+            // normal admission path and get a fresh delivery identifier.
+            let held = state.holds_unreleased(publish.packet);
+            let redundant = held
                 && state.staged_copy_is_redundant(publish.packet, &publish.topic, &publish.payload);
-            (tracked, redundant)
+            (held, redundant)
         };
-        if tracked && !redundant {
+        if held && !redundant {
             // A copy that disagrees with the tracked exchange can never be
             // valid, whatever the staging order, and must not consume capacity.
             return self.bad_input();
@@ -1493,6 +1498,108 @@ mod tests {
         ));
         assert!(w.deferred.is_empty());
         assert_eq!(w.state().unwrap().held_inbound_packets(), vec![6, 7]);
+    }
+
+    /// The peer can legitimately reuse a packet identifier once it has sent
+    /// PUBCOMP. If this process dies before recording that completion, the
+    /// journal still holds a released exchange, and the reducer treats an
+    /// arriving PUBLISH as a new message with a fresh delivery identifier. The
+    /// wire must therefore not classify it as a mismatched duplicate.
+    #[test]
+    fn released_packet_id_may_be_reused_after_restart() {
+        for version in [Version::V311, Version::V5] {
+            let release_first = |dir: &Dir| {
+                let mut w = create(dir, version);
+                let generation = connect(&mut w, false);
+                assert!(matches!(
+                    feed(&mut w, generation, incoming_publish(5)),
+                    WireEvent::Progress
+                ));
+                let rec = w.next_write(generation).unwrap().unwrap();
+                w.complete_write(generation, rec.id, true).unwrap();
+                assert!(matches!(
+                    feed(&mut w, generation, Packet::PubRel(SimpleAck::success(5))),
+                    WireEvent::Progress
+                ));
+                let comp = w.next_write(generation).unwrap().unwrap();
+                assert!(matches!(
+                    decode(&comp.bytes, w.version),
+                    Packet::PubComp(a) if a.packet_id == 5
+                ));
+                // The peer receives PUBCOMP; completion is never recorded here.
+                drop(w);
+            };
+            for (case, payload) in [("different", vec![0xABu8]), ("matching", vec![5u8])] {
+                let dir = Dir::new();
+                release_first(&dir);
+                let mut w = recover(&dir, version);
+                let generation = connect(&mut w, true);
+                assert!(!w.state().unwrap().is_fenced(), "{case}: {version:?}");
+                let reused = Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::ExactlyOnce,
+                    retain: false,
+                    topic: "in".into(),
+                    packet_id: Some(5),
+                    payload: payload.clone().into(),
+                    properties: Properties::new(),
+                });
+                assert!(
+                    matches!(feed(&mut w, generation, reused), WireEvent::Progress),
+                    "{case}: a reused identifier must not be treated as a duplicate ({version:?})"
+                );
+                // It was admitted as a new held message, not deduplicated onto
+                // the released exchange.
+                assert_eq!(
+                    w.state().unwrap().held_inbound_packets(),
+                    vec![5],
+                    "{case}: {version:?}"
+                );
+                let rec = w.next_write(generation).unwrap().unwrap();
+                assert!(matches!(
+                    decode(&rec.bytes, w.version),
+                    Packet::PubRec(a) if a.packet_id == 5
+                ));
+                w.complete_write(generation, rec.id, true).unwrap();
+                assert!(matches!(
+                    feed(&mut w, generation, Packet::PubRel(SimpleAck::success(5))),
+                    WireEvent::Progress
+                ));
+                let deliveries = w.state().unwrap().deliveries();
+                assert_eq!(deliveries.len(), 2, "{case}: {version:?}");
+                assert!(
+                    deliveries.values().any(|d| d.payload == payload),
+                    "{case}: the new message keeps its own delivery ({version:?})"
+                );
+            }
+
+            // While the exchange is still held, a disagreeing copy remains a
+            // protocol error.
+            let dir = Dir::new();
+            let mut w = create(&dir, version);
+            let generation = connect(&mut w, false);
+            assert!(matches!(
+                feed(&mut w, generation, incoming_publish(5)),
+                WireEvent::Progress
+            ));
+            // Answer the first copy so the acknowledgement queue is empty.
+            let rec = w.next_write(generation).unwrap().unwrap();
+            w.complete_write(generation, rec.id, true).unwrap();
+            let mismatched = Packet::Publish(PublishPacket {
+                dup: true,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "in".into(),
+                packet_id: Some(5),
+                payload: vec![0xEE].into(),
+                properties: Properties::new(),
+            });
+            let bytes = mismatched.encode(w.version).unwrap();
+            let read = w.begin_read(generation).unwrap();
+            w.complete_read(generation, read, &bytes).unwrap();
+            assert!(matches!(w.poll(generation), Err(WireError::Wire)));
+            assert!(w.state().unwrap().input_uncertain());
+        }
     }
 
     #[test]

@@ -423,10 +423,13 @@ impl DurableModel {
     /// An attempted MQTT 5 PUBLISH whose PUBREC was never durably observed may
     /// have been terminally rejected by the peer, which is then entitled to
     /// discard the exchange and treat a retransmission as a new PUBLISH.
-    /// True when an inbound exchange for `packet` is already tracked, so an
-    /// arriving copy consumes no fresh retention capacity.
-    pub(crate) fn tracks_inbound_packet(&self, packet: u16) -> bool {
-        self.inbound.iter().any(|entry| entry.packet == packet)
+    /// True when `packet` is still held awaiting PUBREL. Only then can an
+    /// arriving copy be a retransmission: a released exchange whose PUBCOMP was
+    /// attempted may legitimately be reused by the peer for a new message.
+    pub(crate) fn holds_unreleased(&self, packet: u16) -> bool {
+        self.inbound
+            .iter()
+            .any(|entry| entry.packet == packet && !entry.released)
     }
     pub(crate) fn unacknowledged_attempted_publish(&self) -> bool {
         self.version == Version::V5
