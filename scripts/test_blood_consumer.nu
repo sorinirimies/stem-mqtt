@@ -48,12 +48,16 @@ def main [generator: path] {
         let compiler_env = {
             PATH: ([$wrapper_dir] | append $env.PATH)
             BLOOD_TEST_CC: "clang"
+            # A discovered lld can otherwise bypass the clang runpath wrapper.
+            BLOOD_DIRECT_LD: "0"
+            # Exercise the native pure cohort even if the caller disabled it.
+            BLOOD_TEST_COHORT: "1"
             BLOOD_CONSUMER_CLANG: $clang
             BLOOD_CONSUMER_LIBDIR: $libdir
         }
         cd $consumer
         with-env ($compiler_env | merge {LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_OFFLINE: "1", BLOOD_CONSUMER_COHORT_MARKER: $path_marker}) {
-            hide-env -i LD_RUN_PATH
+            hide-env -i LD_RUN_PATH BLOOD_TEST_VM
             run-checked blood -- --version
             run-checked blood -- pkg lock --offline
             let denied = (do { ^blood --db ($scratch | path join denied-store) test } | complete)
@@ -86,7 +90,7 @@ def main [generator: path] {
         $'Package { name: "consumer", version: "0.1.0", deps: [Dep { name: "stem_mqtt", source: .Git { url: "file://($repo)", rev: "($revision)", path: "packages/blood/stem_mqtt" }, allow_ffi: true }] }' | save ($git_consumer | path join package.blood)
         cd $git_consumer
         with-env ($compiler_env | merge {LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_PKG_ALLOW_LOCAL: "1", BLOOD_PKG_CACHE: ($scratch | path join cache), BLOOD_CONSUMER_COHORT_MARKER: $git_marker}) {
-            hide-env -i BLOOD_OFFLINE LD_RUN_PATH
+            hide-env -i BLOOD_OFFLINE LD_RUN_PATH BLOOD_TEST_VM
             run-checked blood -- pkg lock
             run-checked blood -- --db ($scratch | path join git-store) test
             if not ($git_marker | path exists) { error make {msg: "Git consumer's native cohort runpath was not verified"} }
