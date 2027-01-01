@@ -50,9 +50,8 @@ factory callback panics in `robustness_panic`; the hosted Darling run
 `53084616282` reproduced both failures. Of these new regressions, only the two
 named panic cases are filtered from Darling. The combined factory regression
 remains intact, and a separate nonpanic refusal/static-conflict regression
-still runs under Darling. Every pull
-request and push also runs the unfiltered panic binary as a blocking job on the
-standard GitHub-hosted `macos-15-intel` runner; the job checks both test names
+still runs under Darling. Every pull request and push to main, master or develop also runs the unfiltered panic binary as a blocking job on the
+standard GitHub-hosted `macos-latest` runner; the job checks both test names
 are present before running it. This targeted native job does not cover the
 other Darling exceptions. Public-repository hosted runners are free under
 GitHub's standard runner policy; repository visibility and billing settings

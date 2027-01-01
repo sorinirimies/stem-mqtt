@@ -328,9 +328,9 @@ def "test workflows: native macos runs the exact darling panic exceptions" [] {
     let events = $wf.on | columns
     assert ('pull_request' in $events)
     assert ('push' in $events)
-    assert equal ($wf.on.push? | default {}) {}
+    assert equal $wf.on.push.branches [main master develop]
     let job = $wf.jobs.test-macos-panic
-    assert equal $job.runs-on macos-15-intel
+    assert equal $job.runs-on macos-latest
     assert (($job.if? | default '') == '')
     assert (($job.needs? | default []) | is-empty)
     assert (($job.continue-on-error? | default false) == false)
