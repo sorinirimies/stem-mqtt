@@ -395,6 +395,22 @@ mod tests {
     }
 
     #[test]
+    fn write_failure_poisons_owner_before_any_later_append() {
+        let file = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let mut journal = Journal {
+            file,
+            sequence: 0,
+            length: MAGIC.len() as u64,
+            poisoned: false,
+        };
+        assert!(matches!(journal.append(b"event"), Err(JournalError::Io(_))));
+        assert!(matches!(
+            journal.append(b"later"),
+            Err(JournalError::Poisoned)
+        ));
+    }
+
+    #[test]
     fn capacity_checks_precede_writes() {
         let dir = TestDir::new();
         let path = dir.path();
