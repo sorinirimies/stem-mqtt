@@ -524,3 +524,15 @@ x86-64, AMD Ryzen 7 5800X, Rust 1.101.0, Blood 0.0.28 and generator 0.1.1 at
 These are single-machine observations with no statistical comparison, TLS,
 remote network, large-payload, allocation or memory measurement. They do not
 establish a performance improvement or production capacity.
+
+### MQTT 5 session expiry
+
+An omitted Session Expiry Interval defaults to zero even with clean start
+false. Call `Client::set_session_expiry_interval(Some(seconds))` before the
+first admitted connect attempt; `None` omits the property, zero requests expiry
+on disconnect, and `u32::MAX` requests no expiry. Pair a positive interval with
+clean start false and a stable client ID to resume. The setting is immutable
+after the first attempt and reused by reconnects; explicit expiry is rejected
+for MQTT 3.1.1. `BridgeClient::with_session_expiry` provides the equivalent for
+custom transport bridges without changing `BridgeOptions`. Broker policy and
+client replay/durability limitations still apply.

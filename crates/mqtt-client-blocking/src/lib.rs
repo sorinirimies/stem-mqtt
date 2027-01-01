@@ -60,7 +60,7 @@ use mqtt_proto::MqttError;
 use mqtt_proto::ack::SimpleAck;
 use mqtt_proto::connect::{ConnectPacket, Will};
 use mqtt_proto::packet::{DisconnectPacket, MAX_PACKET_SIZE, Packet};
-use mqtt_proto::properties::Properties;
+use mqtt_proto::properties::{Properties, Property};
 use mqtt_proto::publish::PublishPacket;
 use mqtt_proto::subscribe::{SubscribeFilter, SubscribePacket, UnsubscribePacket};
 pub use mqtt_proto::{MqttVersion, QoS};
@@ -230,7 +230,15 @@ pub struct Client<T: Transport> {
 impl<T: Transport> Client<T> {
     /// Send CONNECT over `io` and wait for the broker's answer.
     pub fn connect(io: T, opts: Options) -> Result<Self> {
-        Self::connect_inner(io, opts, None)
+        Self::connect_inner(io, opts, None, None)
+    }
+
+    /// Connect with an explicit MQTT 5 Session Expiry Interval, in seconds.
+    /// A zero interval expires the session on disconnect; `u32::MAX` requests
+    /// no expiry. MQTT 3.1.1 cannot encode this property and is rejected before
+    /// transport I/O. Clean Session/Start and expiry are independent.
+    pub fn connect_with_session_expiry(io: T, opts: Options, seconds: u32) -> Result<Self> {
+        Self::connect_inner(io, opts, None, Some(seconds))
     }
 
     /// Connect with explicit logical input bounds. After a limit failure, all
@@ -240,6 +248,25 @@ impl<T: Transport> Client<T> {
     /// preserves bytes following it for the returned client. The original
     /// `connect` retains its existing behavior.
     pub fn connect_with_limits(io: T, opts: Options, limits: ClientLimits) -> Result<Self> {
+        Self::connect_with_optional_expiry_and_limits(io, opts, limits, None)
+    }
+
+    /// Connect with both input bounds and an explicit MQTT 5 session expiry.
+    pub fn connect_with_limits_and_session_expiry(
+        io: T,
+        opts: Options,
+        limits: ClientLimits,
+        seconds: u32,
+    ) -> Result<Self> {
+        Self::connect_with_optional_expiry_and_limits(io, opts, limits, Some(seconds))
+    }
+
+    fn connect_with_optional_expiry_and_limits(
+        io: T,
+        opts: Options,
+        limits: ClientLimits,
+        expiry: Option<u32>,
+    ) -> Result<Self> {
         if limits.max_incoming_packet_size == 0
             || limits.max_incoming_packet_size > MAX_PACKET_SIZE
             || limits.max_inbox_messages == 0
@@ -249,10 +276,24 @@ impl<T: Transport> Client<T> {
                 "invalid inbound client limits".into(),
             )));
         }
-        Self::connect_inner(io, opts, Some(limits))
+        Self::connect_inner(io, opts, Some(limits), expiry)
     }
 
-    fn connect_inner(mut io: T, opts: Options, limits: Option<ClientLimits>) -> Result<Self> {
+    fn connect_inner(
+        mut io: T,
+        opts: Options,
+        limits: Option<ClientLimits>,
+        expiry: Option<u32>,
+    ) -> Result<Self> {
+        if expiry.is_some() && !opts.version.is_v5() {
+            return Err(Error::Protocol(MqttError::Protocol(
+                "session expiry interval requires MQTT 5".into(),
+            )));
+        }
+        let mut properties = Properties::new();
+        if let Some(seconds) = expiry {
+            properties.push(Property::SessionExpiryInterval(seconds));
+        }
         let keep_alive_secs = u16::try_from(opts.keep_alive.as_secs()).unwrap_or(u16::MAX);
         let keep_alive = Duration::from_secs(u64::from(keep_alive_secs));
         let ping_every = opts.ping_interval.unwrap_or(keep_alive / 2);
@@ -271,7 +312,7 @@ impl<T: Transport> Client<T> {
                 properties: Properties::default(),
                 delay_interval: 0,
             }),
-            properties: Properties::default(),
+            properties,
         };
         let mut client = Self {
             io: {
@@ -944,6 +985,78 @@ mod tests {
             assert_eq!(c.io.written, before);
             assert!(c.poll(Duration::from_millis(5)).is_err());
         }
+    }
+
+    #[test]
+    fn mqtt5_session_expiry_is_explicit_and_version_checked() {
+        for (expiry, bounded, clean) in [
+            (None, false, true),
+            (None, false, false),
+            (Some(0), false, true),
+            (Some(60), true, false),
+            (Some(u32::MAX), false, false),
+        ] {
+            let mut io = Script::default();
+            io.incoming.push_back(vec![0x20, 3, 0, 0, 0]);
+            let mut options = Options::new("expiry");
+            options.version = MqttVersion::V5;
+            options.clean_session = clean;
+            let client = match (expiry, bounded) {
+                (Some(seconds), true) => Client::connect_with_limits_and_session_expiry(
+                    io,
+                    options,
+                    small_limits(),
+                    seconds,
+                ),
+                (Some(seconds), false) => Client::connect_with_session_expiry(io, options, seconds),
+                (None, _) => Client::connect(io, options),
+            }
+            .unwrap();
+            let mut bytes = BytesMut::from(client.io.written.as_slice());
+            let Some(Packet::Connect(connect)) =
+                Packet::decode(&mut bytes, MqttVersion::V5).unwrap()
+            else {
+                panic!("expected CONNECT")
+            };
+            assert_eq!(connect.clean_start, clean);
+            let got: Vec<_> = connect
+                .properties
+                .0
+                .iter()
+                .filter_map(|p| {
+                    if let Property::SessionExpiryInterval(v) = p {
+                        Some(*v)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(got, expiry.into_iter().collect::<Vec<_>>());
+        }
+        // Validation happens before even configuring the transport.
+        struct Untouched;
+        impl Read for Untouched {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("read")
+            }
+        }
+        impl Write for Untouched {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                panic!("write")
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("flush")
+            }
+        }
+        impl Transport for Untouched {
+            fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> {
+                panic!("transport configured")
+            }
+        }
+        assert!(matches!(
+            Client::connect_with_session_expiry(Untouched, Options::new("v311"), 1),
+            Err(Error::Protocol(MqttError::Protocol(_)))
+        ));
     }
 
     #[test]

@@ -85,6 +85,13 @@ struct AuthHooks {
     factory: Option<Arc<dyn MqttAuthExchangeFactory>>,
 }
 
+/// Configuration is frozen atomically with the first admitted CONNECT.
+#[derive(Default)]
+struct SessionExpiry {
+    seconds: Option<u32>,
+    frozen: bool,
+}
+
 struct ClientShared {
     options: ConnectOptions,
     inner: AsyncMutex<Option<Arc<Inner>>>,
@@ -92,6 +99,7 @@ struct ClientShared {
     connecting: AtomicBool,
     /// Invalidates an uncommitted attempt when disconnect or drop wins.
     connection_generation: Mutex<Arc<()>>,
+    session_expiry: Mutex<SessionExpiry>,
     connection_cancelled: tokio::sync::Notify,
     queued_auth: Arc<
         crate::decision_queue::DecisionQueue<
@@ -238,6 +246,7 @@ impl MqttClient {
                 inner: AsyncMutex::new(None),
                 connecting: AtomicBool::new(false),
                 connection_generation: Mutex::new(Arc::new(())),
+                session_expiry: Mutex::new(SessionExpiry::default()),
                 connection_cancelled: tokio::sync::Notify::new(),
                 queued_auth: Arc::new(crate::decision_queue::DecisionQueue::default()),
                 next_auth_attempt: AtomicU64::new(0),
@@ -253,6 +262,32 @@ impl MqttClient {
                 reconnect_terminal: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Set the MQTT 5 Session Expiry Interval in seconds before the first
+    /// connection attempt. `None` omits the property (MQTT defaults to zero);
+    /// `Some(0)` explicitly requests expiry on disconnect; `u32::MAX` requests
+    /// no expiry. This value is fixed for all reconnects. A nonzero interval is
+    /// needed to retain a session after a network loss; Clean Start alone does
+    /// not request persistence. The server may choose a different interval.
+    ///
+    /// MQTT 3.1.1 cannot encode this property: `Some` is rejected. Once a
+    /// connection attempt is admitted, the setting cannot be changed.
+    pub fn set_session_expiry_interval(&self, seconds: Option<u32>) -> MqttResult<()> {
+        if seconds.is_some() && !self.shared.options.version.is_v5() {
+            return Err(MqttError::Protocol(
+                "session expiry interval requires MQTT 5".into(),
+            ));
+        }
+        let _generation = self.shared.connection_generation.lock_safe();
+        let mut expiry = self.shared.session_expiry.lock_safe();
+        if expiry.frozen {
+            return Err(MqttError::Session(
+                "session expiry is fixed after the first connection attempt".into(),
+            ));
+        }
+        expiry.seconds = seconds;
+        Ok(())
     }
 
     /// Register (or replace) the listener that receives incoming messages
@@ -805,7 +840,7 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
     // Admit under the lifecycle gate. The manual lifecycle transition below
     // uses this generation token, so a rejected or superseded attempt never
     // undoes a deliberate disconnect; a supervisor attempt never clears it.
-    let generation = {
+    let (generation, expiry) = {
         let generation = shared.connection_generation.lock_safe();
         if shared.connecting.swap(true, Ordering::AcqRel) {
             return Err(MqttError::ConnectionRefused(
@@ -821,7 +856,9 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
                 "connection attempt cancelled".into(),
             ));
         }
-        generation.clone()
+        let mut expiry = shared.session_expiry.lock_safe();
+        expiry.frozen = true;
+        (generation.clone(), expiry.seconds)
     };
     struct Attempt<'a>(&'a AtomicBool);
     impl Drop for Attempt<'_> {
@@ -956,7 +993,7 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
         } else {
             None
         };
-        let mut connect_packet = build_connect_packet(options);
+        let mut connect_packet = build_connect_packet(options, expiry);
         if let (Some(method), Some((ticket, attempt_id))) = (&options.auth_method, &queued_attempt)
         {
             let answer = ask_queued_auth(

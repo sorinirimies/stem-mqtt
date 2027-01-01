@@ -36,7 +36,7 @@ const MAX_INCOMING_QOS2: usize = 1024;
 const MAX_INCOMING_QOS2_BYTES: usize = 16 * 1024 * 1024;
 
 /// Build the CONNECT packet body for a [`ConnectOptions`].
-pub(super) fn build_connect_packet(options: &ConnectOptions) -> ConnectPacket {
+pub(super) fn build_connect_packet(options: &ConnectOptions, expiry: Option<u32>) -> ConnectPacket {
     let will = options.will.as_ref().map(|w| Will {
         topic: w.topic.clone(),
         payload: Bytes::from(w.payload.clone()),
@@ -45,6 +45,13 @@ pub(super) fn build_connect_packet(options: &ConnectOptions) -> ConnectPacket {
         properties: Properties::new(),
         delay_interval: 0,
     });
+    let mut properties = match &options.auth_method {
+        Some(method) => Properties::with_auth(method, options.auth_data.clone().map(Bytes::from)),
+        None => Properties::new(),
+    };
+    if let Some(seconds) = expiry {
+        properties.push(crate::protocol::properties::Property::SessionExpiryInterval(seconds));
+    }
     ConnectPacket {
         version: options.version,
         client_id: options.client_id.clone(),
@@ -53,12 +60,7 @@ pub(super) fn build_connect_packet(options: &ConnectOptions) -> ConnectPacket {
         username: options.username.clone(),
         password: options.password.clone().map(Bytes::from),
         will,
-        properties: match &options.auth_method {
-            Some(method) => {
-                Properties::with_auth(method, options.auth_data.clone().map(Bytes::from))
-            }
-            None => Properties::new(),
-        },
+        properties,
     }
 }
 

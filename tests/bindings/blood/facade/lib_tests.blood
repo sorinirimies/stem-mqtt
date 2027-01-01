@@ -1776,3 +1776,52 @@ test "rejected reconnect preserves pending QoS2 and duplicate PUBREL is harmless
         assert(f_Client_next_message(client, 10u32)? is .None)
     }
 }
+
+test "MQTT 5 client expiry crosses Blood FFI onto CONNECT" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let options = f_client_options("127.0.0.1", port, "blood-expiry", true, 1u32)?
+        options.f_clean_start = false
+        let client = f_Client_with_options(options)?
+        defer close_client_quiet(move client)
+        f_Client_set_session_expiry_interval(client, .Some(60u32))?
+        let connecting = f_Client_start_connect(client)?
+        defer close_operation_quiet(move connecting)
+        let sock = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move sock)
+        let wire = reliability_frame(sock, true)?
+        let .Some(decoded) = f_codec_decode_session(wire, true, 4096u32)? else { assert(false); return }
+        let .V_Connect { f_0: connect } = decoded.f_packet else { assert(false); return }
+        assert(!connect.f_clean_start && connect.f_properties.len() == 1)
+        let .V_SessionExpiryInterval { f_0: seconds } = connect.f_properties.view_of()[0] else { assert(false); return }
+        assert(seconds == 60u32)
+        reliability_send(sock, [32u8, 3u8, 0u8, 0u8, 0u8])?
+        let .Some(result) = f_ClientOperation_wait(connecting, 2000u32)? else { assert(false); return }
+        assert(result is .V_Connected)
+        let frozen = try { f_Client_set_session_expiry_interval(client, .None)?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(frozen)
+    }
+}
+
+test "MQTT 5 bridge explicit expiry appears in its CONNECT write" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy } {
+        let options = f_bridge_options("blood-bridge-expiry", true)?
+        options.f_clean_start = false
+        let bridge = f_BridgeClient_with_session_expiry(options, 60u32)?
+        defer close_bridge_quiet(move bridge)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        f_BridgeClient_start_connect(bridge)?
+        let .Some(write) = await_bridge_write(bridge, mut poll)? else { assert(false); return }
+        let .Some(decoded) = f_codec_decode_session(write.f_bytes, true, 4096u32)? else { assert(false); return }
+        let .V_Connect { f_0: connect } = decoded.f_packet else { assert(false); return }
+        assert(!connect.f_clean_start && connect.f_properties.len() == 1)
+        let .V_SessionExpiryInterval { f_0: seconds } = connect.f_properties.view_of()[0] else { assert(false); return }
+        assert(seconds == 60u32)
+    }
+}

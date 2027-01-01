@@ -217,6 +217,16 @@ impl Client {
         self.inner.configure_queued_enhanced_auth(enabled);
     }
 
+    /// Configure MQTT 5 Session Expiry Interval before the first connect.
+    /// None omits it (zero by default); Some(0) requests expiry on disconnect,
+    /// and u32::MAX requests no expiry. MQTT 3.1.1 rejects Some. To resume an
+    /// earlier session also set ClientOptions.clean_start to false.
+    pub fn set_session_expiry_interval(&self, seconds: Option<u32>) -> Result<(), FacadeError> {
+        self.inner
+            .set_session_expiry_interval(seconds)
+            .map_err(|e| FacadeError::Client(e.to_string()))
+    }
+
     /// Connect and complete the MQTT handshake.
     pub async fn connect(&self) -> Result<ConnectionResult, FacadeError> {
         let result = self
