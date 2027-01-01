@@ -43,6 +43,8 @@ pub struct AttachRequest {
     pub client_id: String,
     pub version: MqttVersion,
     pub clean_start: bool,
+    /// MQTT 5 client's nonzero Receive Maximum (ignored for 3.1.1).
+    pub receive_maximum: u16,
     pub will: Option<Will>,
     /// Per-session offline queue cap (`0` = unlimited).
     pub max_queued: usize,
@@ -241,6 +243,8 @@ impl SessionRegistry {
                 id: conn_id,
                 ready: false,
                 delivery_failed: false,
+                receive_maximum: req.receive_maximum,
+                send_quota: req.receive_maximum,
                 wake: Arc::new(tokio::sync::Notify::new()),
                 sender: req.sender,
                 budget: req.budget,
@@ -362,10 +366,20 @@ impl SessionRegistry {
                 return None;
             }
             loop {
+                let quota_available = s.publish_quota_available();
+                let mut blocked_publish = false;
                 let next = s
                     .pending_redelivery
                     .iter()
                     .filter(|(_, entry)| entry.sent_generation != Some(conn_id))
+                    .filter(|(_, entry)| {
+                        if matches!(entry.kind, PendingRedelivery::Publish(_)) && !quota_available {
+                            blocked_publish = true;
+                            false
+                        } else {
+                            true
+                        }
+                    })
                     .min_by_key(|(_, entry)| entry.order)
                     .map(|(id, entry)| (*id, entry.order, entry.kind.clone(), entry.enqueued));
                 if let Some((id, order, kind, enqueued)) = next {
@@ -381,6 +395,9 @@ impl SessionRegistry {
                         order,
                     })));
                 }
+                if blocked_publish {
+                    return Some(ReplayStep::Wait);
+                }
                 let Some(message) = s.queued.front() else {
                     if let Some(conn) = s.conn.as_mut() {
                         conn.ready = true;
@@ -394,6 +411,9 @@ impl SessionRegistry {
                         id: None,
                         order: 0,
                     })));
+                }
+                if !s.publish_quota_available() {
+                    return Some(ReplayStep::Wait);
                 }
                 if s.version.is_v5()
                     && message.topic.len().saturating_add(message.payload.len())
@@ -447,6 +467,10 @@ impl SessionRegistry {
                 return false;
             }
             if let Some(id) = frame.id {
+                let is_publish = matches!(frame.packet, Packet::Publish(_));
+                if is_publish && !s.publish_quota_available() {
+                    return false;
+                }
                 let Some(entry) = s.pending_redelivery.get_mut(&id) else {
                     return false;
                 };
@@ -458,6 +482,9 @@ impl SessionRegistry {
                 entry.sent_generation = Some(conn_id);
                 entry.attempts = 0;
                 entry.last_sent = Instant::now();
+                if is_publish {
+                    s.consume_publish_quota();
+                }
             } else {
                 reserved.send();
             }
@@ -559,6 +586,11 @@ impl SessionRegistry {
                 s.fail_delivery();
                 return false;
             };
+            let legacy_generation = if s.version.is_v5() {
+                None
+            } else {
+                s.conn.as_ref().map(|conn| conn.id)
+            };
             let Some(entry) = s.pending_redelivery.get_mut(&packet_id) else {
                 return false;
             };
@@ -566,13 +598,25 @@ impl SessionRegistry {
             entry.attempts = 0;
             entry.last_sent = Instant::now();
             entry.order = order;
-            entry.sent_generation = None;
-            if let Some(conn) = &s.conn {
+            entry.sent_generation = legacy_generation;
+            if s.version.is_v5()
+                && let Some(conn) = &s.conn
+            {
                 conn.wake.notify_one();
             }
             true
         })
         .unwrap_or(false)
+    }
+
+    /// A failed PUBREC ends a QoS 2 PUBLISH exchange and replenishes quota.
+    pub fn reject_outgoing_qos2(&self, client_id: &str, packet_id: u16) {
+        self.with_session(client_id, |s| {
+            let is_qos2_publish = matches!(s.pending_redelivery.get(&packet_id).map(|entry| &entry.kind), Some(PendingRedelivery::Publish(message)) if message.qos == QoS::ExactlyOnce);
+            if is_qos2_publish { s.pending_redelivery.remove(&packet_id); }
+            s.replenish_publish_quota();
+            if let Some(conn) = &s.conn { conn.wake.notify_one(); }
+        });
     }
 
     /// Fence delivery on the particular connection whose outbound control
@@ -591,6 +635,7 @@ impl SessionRegistry {
     pub fn clear_pending_redelivery(&self, client_id: &str, packet_id: u16) {
         self.with_session(client_id, |s| {
             s.pending_redelivery.remove(&packet_id);
+            s.replenish_publish_quota();
             if let Some(conn) = &s.conn {
                 conn.wake.notify_one();
             }
@@ -859,6 +904,7 @@ mod tests {
                 client_id: client_id.into(),
                 version: MqttVersion::V5,
                 clean_start,
+                receive_maximum: u16::MAX,
                 will: None,
                 max_queued: 10,
                 max_clients,

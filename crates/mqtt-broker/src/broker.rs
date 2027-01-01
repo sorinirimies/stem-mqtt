@@ -931,6 +931,7 @@ mod tests {
                     client_id: client_id.into(),
                     version: MqttVersion::V5,
                     clean_start: true,
+                    receive_maximum: u16::MAX,
                     will: Some(Will {
                         topic: "test/will".into(),
                         payload: Bytes::from_static(b"will"),

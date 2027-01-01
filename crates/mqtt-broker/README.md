@@ -65,7 +65,10 @@ retransmitted on the active connection. A persistent session replays outstanding
 exchanges on resume, after CONNACK; previously queued PUBLISHes carry DUP=1.
 A PUBLISH that never entered the old connection's queue is sent with DUP=0.
 MQTT 3.1.1 retains its existing timed retry behavior, capped at five retries,
-and also replays outstanding entries on session resume.
+and also replays outstanding entries on session resume. MQTT 5 respects the
+client's connection-specific Receive Maximum for both new and replayed QoS 1/2
+PUBLISH packets, while continuing to process control packets when quota is
+exhausted; PUBACK, PUBCOMP and failed PUBREC replenish quota.
 
 MQTT 5 permits up to 1,024 outstanding outgoing exchanges per session and
 16 MiB of logical PUBLISH topic and payload bytes in those exchanges. PUBREL

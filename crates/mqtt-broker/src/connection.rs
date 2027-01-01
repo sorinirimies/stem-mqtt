@@ -93,6 +93,18 @@ pub(crate) async fn handle_connection<S>(
     };
 
     let version = connect.version;
+    let mut receive_maximum = None;
+    if version.is_v5() {
+        for property in &connect.properties.0 {
+            if let Property::ReceiveMaximum(value) = property
+                && (*value == 0 || receive_maximum.replace(*value).is_some())
+            {
+                reject(&mut writer, version, ConnectReasonCode(0x82)).await;
+                return;
+            }
+        }
+    }
+    let receive_maximum = receive_maximum.unwrap_or(u16::MAX);
 
     // MQTT-3.1.3-2: the will topic is a Topic Name — never a wildcard
     // filter. Unchecked, it would be published (and retained) verbatim.
@@ -317,6 +329,7 @@ pub(crate) async fn handle_connection<S>(
                 client_id: client_id.clone(),
                 version,
                 clean_start: connect.clean_start,
+                receive_maximum,
                 will: connect.will.clone(),
                 max_queued: state.config.max_queued_per_client as usize,
                 max_clients: state.config.max_clients,
@@ -1027,13 +1040,30 @@ async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_byt
                     .clear_pending_redelivery(ctx.client_id, ack.packet_id);
             })
             .is_some(),
-        Packet::PubRec(ack) => ctx
-            .commit(|| {
+        Packet::PubRec(ack) => {
+            if ctx.outbound.is_v5() && ack.reason_code >= 0x80 {
+                return ctx
+                    .commit(|| {
+                        ctx.state
+                            .sessions
+                            .reject_outgoing_qos2(ctx.client_id, ack.packet_id)
+                    })
+                    .is_some();
+            }
+            let Some(complete) = ctx.commit(|| {
                 ctx.state
                     .sessions
-                    .complete_outgoing_qos2(ctx.client_id, ack.packet_id);
-            })
-            .is_some(),
+                    .complete_outgoing_qos2(ctx.client_id, ack.packet_id)
+            }) else {
+                return false;
+            };
+            if complete && !ctx.outbound.is_v5() {
+                // Preserve MQTT 3.1.1's existing timer on a full queue.
+                ctx.outbound
+                    .send_packet(&Packet::PubRel(SimpleAck::success(ack.packet_id)));
+            }
+            true
+        }
         Packet::Subscribe(p) => {
             if let Some(ticket) = ctx.state.topic_policy_ticket(ctx.epoch) {
                 handle_subscribe_queued(ctx, p, ticket, retained_bytes).await
@@ -1419,6 +1449,121 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn mqtt311_full_pubrel_queue_uses_legacy_timer_without_disconnect() {
+        let state = Arc::new(BrokerState::new(crate::MqttBrokerConfig::new(
+            "127.0.0.1",
+            0,
+        )));
+        {
+            let mut commit = state.commit.lock_safe();
+            commit.running = true;
+            commit.epoch = 1;
+        }
+        let (sender, mut receiver) = mpsc::channel(1);
+        let budget = OutboundBudget::new(1024);
+        let outbound = ConnectionOutbound::new(
+            "v311-full".into(),
+            sender.clone(),
+            budget.clone(),
+            MqttVersion::V311,
+        );
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
+        let attached = state
+            .sessions
+            .attach(AttachRequest {
+                client_id: "v311-full".into(),
+                version: MqttVersion::V311,
+                clean_start: true,
+                receive_maximum: u16::MAX,
+                will: None,
+                max_queued: 10,
+                max_clients: 0,
+                sender,
+                budget: budget.clone(),
+                shutdown,
+            })
+            .unwrap();
+        assert!(matches!(
+            state
+                .sessions
+                .next_replay_for("v311-full", attached.conn_id),
+            Some(ReplayStep::Wait)
+        ));
+        state.sessions.add_subscription(
+            "v311-full",
+            "t",
+            Subscription {
+                qos: QoS::ExactlyOnce,
+                no_local: false,
+                retain_as_published: false,
+            },
+        );
+        state.sessions.fan_out(
+            "p",
+            &QueuedMessage {
+                topic: "t".into(),
+                payload: Bytes::from_static(b"x"),
+                qos: QoS::ExactlyOnce,
+                retain: false,
+            },
+        );
+        let bytes = receiver.try_recv().unwrap();
+        budget.release(bytes.len());
+        let mut frame = BytesMut::from(&bytes[..]);
+        let Some(Packet::Publish(publish)) = Packet::decode(&mut frame, MqttVersion::V311).unwrap()
+        else {
+            panic!("expected PUBLISH")
+        };
+        let id = publish.packet_id.unwrap();
+        assert!(outbound.send_packet(&Packet::PingResp));
+        let wake = state
+            .sessions
+            .replay_wake_for("v311-full", attached.conn_id)
+            .unwrap();
+        let task = tokio::spawn(pump_replay(
+            state.clone(),
+            "v311-full".into(),
+            attached.conn_id,
+            1,
+            outbound.clone(),
+            wake,
+        ));
+        let ctx = ConnectionContext {
+            state: &state,
+            client_id: "v311-full",
+            conn_id: attached.conn_id,
+            epoch: 1,
+            outbound: &outbound,
+        };
+        assert!(handle_packet(&ctx, Packet::PubRec(SimpleAck::success(id)), 0).await);
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONNECT_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                shutdown_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "legacy connection must not be closed for a full PUBREL queue"
+        );
+        let bytes = receiver.try_recv().unwrap();
+        budget.release(bytes.len());
+        tokio::task::yield_now().await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "legacy PUBREL waits for retry sweep"
+        );
+        state.sessions.retry_pending(Duration::ZERO);
+        let bytes = receiver.try_recv().unwrap();
+        budget.release(bytes.len());
+        let mut frame = BytesMut::from(&bytes[..]);
+        assert!(
+            matches!(Packet::decode(&mut frame, MqttVersion::V311).unwrap(), Some(Packet::PubRel(a)) if a.packet_id == id)
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stalled_replay_writer_times_out_without_losing_admitted_exchange() {
         let state = Arc::new(BrokerState::new(crate::MqttBrokerConfig::new(
             "127.0.0.1",
@@ -1444,6 +1589,7 @@ mod tests {
                 client_id: "stalled".into(),
                 version: MqttVersion::V5,
                 clean_start: false,
+                receive_maximum: u16::MAX,
                 will: None,
                 max_queued: 10,
                 max_clients: 0,
@@ -1502,6 +1648,7 @@ mod tests {
                 client_id: "stalled".into(),
                 version: MqttVersion::V5,
                 clean_start: false,
+                receive_maximum: u16::MAX,
                 will: None,
                 max_queued: 10,
                 max_clients: 0,
@@ -1794,6 +1941,7 @@ mod tests {
                     client_id: "same".into(),
                     version: MqttVersion::V5,
                     clean_start: false,
+                    receive_maximum: u16::MAX,
                     will,
                     max_queued: 0,
                     max_clients: 0,

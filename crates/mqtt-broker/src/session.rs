@@ -199,6 +199,10 @@ impl ConnectionOutbound {
         }
     }
 
+    pub fn is_v5(&self) -> bool {
+        self.version.is_v5()
+    }
+
     pub fn send_packet(&self, packet: &Packet) -> bool {
         match packet.encode(self.version) {
             Ok(bytes) => enqueue(&self.client_id, &self.sender, &self.budget, bytes.freeze()),
@@ -301,6 +305,9 @@ pub struct LiveConn {
     pub ready: bool,
     /// Delivery has failed and the connection is shutting down.
     pub delivery_failed: bool,
+    /// Connection-local MQTT 5 send quota from the client's Receive Maximum.
+    pub receive_maximum: u16,
+    pub send_quota: u16,
     /// Wakes the connection's replay/backlog pump after an ACK or enqueue.
     pub wake: Arc<Notify>,
     /// Bounded channel of encoded packets to the connection's writer task.
@@ -386,6 +393,26 @@ impl Session {
 
     pub fn delivery_ready(&self) -> bool {
         self.conn.as_ref().is_some_and(|conn| conn.ready)
+    }
+
+    pub fn publish_quota_available(&self) -> bool {
+        !self.version.is_v5() || self.conn.as_ref().is_some_and(|conn| conn.send_quota > 0)
+    }
+
+    pub fn consume_publish_quota(&mut self) {
+        if self.version.is_v5()
+            && let Some(conn) = self.conn.as_mut()
+        {
+            conn.send_quota = conn.send_quota.saturating_sub(1);
+        }
+    }
+
+    pub fn replenish_publish_quota(&mut self) {
+        if self.version.is_v5()
+            && let Some(conn) = self.conn.as_mut()
+        {
+            conn.send_quota = conn.send_quota.saturating_add(1).min(conn.receive_maximum);
+        }
     }
 
     /// Ask the exact connection to terminate; retained in-flight entries
@@ -516,6 +543,14 @@ impl Session {
             self.send_packet(&Packet::Publish(message.to_publish(None, false)));
             return;
         }
+        if !self.publish_quota_available() {
+            self.enqueue_offline(message);
+            if let Some(conn) = self.conn.as_mut() {
+                conn.ready = false;
+                conn.wake.notify_one();
+            }
+            return;
+        }
         if self.version.is_v5() && !self.qos5_pending_has_capacity(&message) {
             self.fail_delivery();
             return;
@@ -525,6 +560,9 @@ impl Session {
             return;
         };
         let enqueued = self.send_packet(&Packet::Publish(message.to_publish(Some(id), false)));
+        if enqueued {
+            self.consume_publish_quota();
+        }
         self.pending_redelivery.insert(
             id,
             RedeliveryEntry {
@@ -567,6 +605,8 @@ mod tests {
             id: 1,
             ready: true,
             delivery_failed: false,
+            receive_maximum: u16::MAX,
+            send_quota: u16::MAX,
             wake: Arc::new(Notify::new()),
             sender: tx,
             budget: OutboundBudget::new(1 << 20),
@@ -614,6 +654,8 @@ mod tests {
             id: 1,
             ready: true,
             delivery_failed: false,
+            receive_maximum: u16::MAX,
+            send_quota: u16::MAX,
             wake: Arc::new(Notify::new()),
             sender: tx,
             budget: budget.clone(),
