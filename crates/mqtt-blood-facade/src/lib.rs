@@ -7,6 +7,7 @@ mod bridge;
 mod codec;
 mod config;
 mod control_codec;
+mod durable_qos2;
 mod enhanced_auth;
 mod foreign_qos2;
 mod observation;
@@ -25,6 +26,12 @@ pub use codec::{
 };
 pub use control_codec::{
     DecodedControl, WireAck, WireControl, WireReason, codec_decode_control, codec_encode_control,
+};
+pub use durable_qos2::{
+    DurableQos2Config, DurableQos2ConnectWrite, DurableQos2Delivery, DurableQos2DeliveryKind,
+    DurableQos2Error, DurableQos2Event, DurableQos2Export, DurableQos2HeldMessage,
+    DurableQos2Outcome, DurableQos2OutcomeKind, DurableQos2PendingOperation, DurableQos2Session,
+    DurableQos2Snapshot, DurableQos2Write,
 };
 pub use enhanced_auth::{BrokerAuthOutcome, BrokerAuthRequest, ClientAuthPhase, ClientAuthRequest};
 pub use foreign_qos2::{

@@ -1826,6 +1826,101 @@ test "MQTT 5 bridge explicit expiry appears in its CONNECT write" {
     }
 }
 
+priv fn close_durable_qos2_quiet(move session: Object_DurableQos2Session) needs { UniffiFfi } {
+    let _ignored = try close_DurableQos2Session(move session)
+}
+priv fn close_durable_export_quiet(move view: Object_DurableQos2Export) needs { UniffiFfi } {
+    let _ignored = try close_DurableQos2Export(move view)
+}
+priv fn durable_config(v5: bool) -> Record_DurableQos2Config {
+    Record_DurableQos2Config { f_mqtt5: v5, f_client_id: if v5 { "blood-durable-v5" } else { "blood-durable-v311" },
+        f_peer_label: "loopback-broker", f_max_in_flight: 2u32, f_max_bytes: 4096u32 }
+}
+priv fn durable_first(move sock: std.os.Fd, session: Object_DurableQos2Session, v5: bool) -> u64 needs { std.sys.Net, std.sys.Poll, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_CodecError, Error_DurableQos2Error } {
+    defer std.sys.Net.close_quiet(move sock)
+    let expiry: Option<u32> = if v5 { .Some(4294967295u32) } else { .None }
+    let connect = f_DurableQos2Session_start_connect(session, false, expiry)?
+    let generation = connect.f_generation
+    std.sys.Net.send(sock, connect.f_bytes.view_of())?
+    assert(f_DurableQos2Session_complete_write(session, generation, connect.f_id, true)?)
+    let read = f_DurableQos2Session_begin_read(session, generation)?
+    let connack = reliability_frame(sock, v5)?
+    assert(f_DurableQos2Session_complete_read(session, generation, read, connack)?)
+    let .Some(.V_Connected { f_0: present }) = f_DurableQos2Session_poll(session, generation)? else { assert(false); return 0u64 }
+    assert(!present)
+    let payload = Vec.new<u8>(); payload.push(88u8)
+    f_DurableQos2Session_publish(session, generation, 42u64, "blood/durable-qos2", payload)?
+    let .Some(publish) = f_DurableQos2Session_next_write(session, generation)? else { assert(false); return 0u64 }
+    std.sys.Net.send(sock, publish.f_bytes.view_of())?
+    assert(f_DurableQos2Session_complete_write(session, generation, publish.f_id, true)?)
+    let read = f_DurableQos2Session_begin_read(session, generation)?
+    let pubrec = reliability_frame(sock, v5)?
+    assert(f_DurableQos2Session_complete_read(session, generation, read, pubrec)?)
+    assert(f_DurableQos2Session_poll(session, generation)? is .Some(.V_Progress))
+    f_DurableQos2Session_begin_retirement(session, generation)?
+    generation
+}
+priv fn durable_second(move sock: std.os.Fd, session: Object_DurableQos2Session, v5: bool) -> u64 needs { std.sys.Net, std.sys.Poll, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_CodecError, Error_DurableQos2Error } {
+    defer std.sys.Net.close_quiet(move sock)
+    let expiry: Option<u32> = if v5 { .Some(4294967295u32) } else { .None }
+    let connect = f_DurableQos2Session_start_connect(session, false, expiry)?
+    let generation = connect.f_generation
+    std.sys.Net.send(sock, connect.f_bytes.view_of())?
+    assert(f_DurableQos2Session_complete_write(session, generation, connect.f_id, true)?)
+    let read = f_DurableQos2Session_begin_read(session, generation)?
+    let connack = reliability_frame(sock, v5)?
+    assert(f_DurableQos2Session_complete_read(session, generation, read, connack)?)
+    let .Some(.V_Connected { f_0: present }) = f_DurableQos2Session_poll(session, generation)? else { assert(false); return 0u64 }
+    assert(present)
+    let .Some(pubrel) = f_DurableQos2Session_next_write(session, generation)? else { assert(false); return 0u64 }
+    assert(pubrel.f_bytes.view_of()[0] == 98u8)
+    std.sys.Net.send(sock, pubrel.f_bytes.view_of())?
+    assert(f_DurableQos2Session_complete_write(session, generation, pubrel.f_id, true)?)
+    let read = f_DurableQos2Session_begin_read(session, generation)?
+    let pubcomp = reliability_frame(sock, v5)?
+    assert(f_DurableQos2Session_complete_read(session, generation, read, pubcomp)?)
+    assert(f_DurableQos2Session_poll(session, generation)? is .Some(.V_Progress))
+    let state = f_DurableQos2Session_snapshot(session)?
+    assert(state.f_outcomes.len() == 1 && state.f_outcomes.view_of()[0].f_operation == 42u64)
+    assert(state.f_outcomes.view_of()[0].f_kind is .V_Published)
+    f_DurableQos2Session_acknowledge_outcome(session, 42u64)?
+    f_DurableQos2Session_begin_retirement(session, generation)?
+    generation
+}
+
+test "opt-in durable QoS2 reopens over Blood-owned sockets" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let .Some(root) = std.sys.Env.var("STEM_DURABLE_BLOOD_DIR") else { assert(false); return }
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        for v5 in [false, true] {
+            let path = if v5 { "$root/durable-v5.journal" } else { "$root/durable-v311.journal" }
+            let session = f_DurableQos2Session_create_new(path, durable_config(v5))?
+            defer close_durable_qos2_quiet(move session)
+            let sock = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            let first = durable_first(move sock, session, v5)?
+            // Socket close is complete before retirement is acknowledged.
+            f_DurableQos2Session_acknowledge_retired(session, first)?
+            let state = f_DurableQos2Session_snapshot(session)?
+            assert(state.f_pending_operations.len() == 1)
+            f_DurableQos2Session_close(session)?
+            let restored = f_DurableQos2Session_recover_existing(path, durable_config(v5), true, true)?
+            defer close_durable_qos2_quiet(move restored)
+            let resumed = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            let second = durable_second(move resumed, restored, v5)?
+            f_DurableQos2Session_acknowledge_retired(restored, second)?
+            f_DurableQos2Session_close(restored)?
+            let view = f_DurableQos2Export_open(path, durable_config(v5), true, true)?
+            defer close_durable_export_quiet(move view)
+            assert(f_DurableQos2Export_snapshot(view)?.f_outcomes.len() == 0)
+            f_DurableQos2Export_close(view)?
+        }
+        f_Broker_stop(broker)?
+    }
+}
+
 test "MQTT 5 session expiry controls real broker resumption through Blood" {
     provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
         let broker = f_Broker_new("127.0.0.1", 0u16, true)?

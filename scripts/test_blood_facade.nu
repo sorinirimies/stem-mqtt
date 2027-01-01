@@ -47,9 +47,14 @@ def main [generator: path] {
         let old_loader = ($env.LD_LIBRARY_PATH? | default "")
         let loader = if $old_loader == "" { $vendor } else { $"($vendor):($old_loader)" }
         cd $package
-        with-env {LD_LIBRARY_PATH: $loader, BLOOD_OFFLINE: "1"} {
+        with-env {LD_LIBRARY_PATH: $loader, BLOOD_OFFLINE: "1", STEM_DURABLE_BLOOD_DIR: $scratch} {
             let store = ($scratch | path join store)
-            run-checked blood -- --db $store test
+            # --slowest is reporting only. A case that trips the per-case
+            # timeout is listed here with its wall time; reproduce it with
+            # `--show-output --slowest 8` and `BLOOD_JOBS=1` to separate
+            # scheduling delays from a protocol stall. No retry or timeout
+            # change is applied.
+            run-checked blood -- --db $store test --slowest 8
             run-checked blood -- --db $store check
             run-checked blood -- --db $store lint
         }

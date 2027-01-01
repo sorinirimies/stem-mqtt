@@ -35,6 +35,30 @@ struct ReadmeDoctests;
 #[cfg(feature = "foreign-qos2")]
 pub mod foreign_qos2;
 
+/// Opt-in durable foreign QoS 2 interface; unsupported platforms fail explicitly.
+#[cfg(feature = "foreign-qos2")]
+pub mod durable_foreign_qos2;
+
+// Private durability reducer; not wired to storage, networking or FFI.
+#[cfg(feature = "foreign-qos2")]
+#[allow(dead_code)]
+mod foreign_qos2_durable_model;
+
+// Private wire adapter experiment; no public or Blood API.
+#[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
+#[allow(dead_code)]
+mod foreign_qos2_durable_wire;
+
+// Private reducer/journal integration; not a network driver or public API.
+#[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
+#[allow(dead_code)]
+mod foreign_qos2_durable_store;
+
+// Private storage experiment; not wired to any session or foreign API.
+#[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
+#[allow(dead_code)]
+mod foreign_qos2_journal;
+
 // Staged foreign I/O retirement barrier; not wired to the legacy client or FFI.
 #[allow(dead_code)]
 mod foreign_session_transport;
