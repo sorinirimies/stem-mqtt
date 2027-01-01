@@ -286,6 +286,55 @@ jobs:
             mqtt-client-*.zip
           retention-days: 30
 
+  # Release the exact facade linked by the independent Blood consumer smoke test.
+  build-blood-native:
+    name: Build and verify Blood native facade — Linux x86_64
+    needs: [validate, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Fetch exact Blood generator
+        uses: actions/checkout@v7
+        with:
+          repository: sorinirimies/uniffi-bindgen-blood
+          ref: 4f6922aa6f6d74845334666ec45d5e20a2afb544
+          path: .ci-tools/uniffi-bindgen-blood
+          persist-credentials: false
+      - name: Install verified Blood compiler
+        run: nu scripts/ci/blood_setup.nu "$RUNNER_TEMP/blood-0.0.30"
+      - name: Build release library and generator
+        run: |
+          set -euo pipefail
+          cargo rustc --locked --release -p stem-mqtt-blood-facade --lib --crate-type cdylib --target x86_64-unknown-linux-gnu
+          cargo build --locked --manifest-path .ci-tools/uniffi-bindgen-blood/Cargo.toml --package uniffi-bindgen-blood --bin uniffi-bindgen-blood --target-dir "$RUNNER_TEMP/blood-generator"
+          mkdir blood-release
+          cp target/x86_64-unknown-linux-gnu/release/libmqtt_blood_facade.so blood-release/
+          (cd blood-release && sha256sum libmqtt_blood_facade.so > libmqtt_blood_facade.so.sha256)
+          git rev-parse HEAD > blood-release/blood-facade-source.txt
+      - name: Smoke test the exact release library with real Blood consumers
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/blood-0.0.30:$PATH"
+          nu scripts/test_blood_consumer.nu "$RUNNER_TEMP/blood-generator/debug/uniffi-bindgen-blood" --native-library "$PWD/blood-release/libmqtt_blood_facade.so"
+          (cd blood-release && sha256sum --check libmqtt_blood_facade.so.sha256)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blood-facade-linux-x86_64
+          path: |
+            blood-release/libmqtt_blood_facade.so
+            blood-release/libmqtt_blood_facade.so.sha256
+            blood-release/blood-facade-source.txt
+          if-no-files-found: error
+          retention-days: 30
+
   # ── 3b. Precompiled NIFs for the stem_mqtt Hex package (crates/mqtt-beam) ─────
   # Named as RustlerPrecompiled expects; attached to the release by the release job
   # and never pruned (old Hex versions download from their own release).
@@ -442,11 +491,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      # A pattern silently succeeds with zero matches on a partial rerun after
+      # artifacts were removed. Named downloads fail immediately if either is missing.
       - uses: actions/download-artifact@v8
         with:
-          pattern: python-*
+          name: python-mqtt-client-${{ matrix.runner }}
           path: wheels
-          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-mqtt-broker-${{ matrix.runner }}
+          path: wheels
 
       - name: Install matching client + broker wheels
         run: >-
@@ -551,7 +605,7 @@ jobs:
   # ── 7. GitHub Release ──────────────────────────────────────────────────────────
   release:
     name: Create GitHub Release
-    needs: [validate, build-broker, build-client, build-nif, bindings, build-python, test-python, build-kotlin, build-swift]
+    needs: [validate, build-broker, build-client, build-blood-native, build-nif, bindings, build-python, test-python, build-kotlin, build-swift]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -579,6 +633,13 @@ jobs:
         with:
           path: artifacts/
           merge-multiple: true
+
+      - name: Verify required release artifacts
+        env:
+          RELEASE_SHA: ${{ needs.validate.outputs.ref }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        shell: bash
+        run: bash scripts/ci/verify_release_assets.sh artifacts
 
       # The check and API write are not atomic; protected immutable release
       # tags remain required. Only an explicit manual source override skips it.
@@ -773,19 +834,41 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Download client wheels
+      - name: Download client wheels — ubuntu-latest
         uses: actions/download-artifact@v8
         with:
-          pattern: python-mqtt-client-*
+          name: python-mqtt-client-ubuntu-latest
           path: dist/client
-          merge-multiple: true
 
-      - name: Download broker wheels
+      - name: Download client wheels — macos-latest
         uses: actions/download-artifact@v8
         with:
-          pattern: python-mqtt-broker-*
+          name: python-mqtt-client-macos-latest
+          path: dist/client
+
+      - name: Download client wheels — windows-latest
+        uses: actions/download-artifact@v8
+        with:
+          name: python-mqtt-client-windows-latest
+          path: dist/client
+
+      - name: Download broker wheels — ubuntu-latest
+        uses: actions/download-artifact@v8
+        with:
+          name: python-mqtt-broker-ubuntu-latest
           path: dist/broker
-          merge-multiple: true
+
+      - name: Download broker wheels — macos-latest
+        uses: actions/download-artifact@v8
+        with:
+          name: python-mqtt-broker-macos-latest
+          path: dist/broker
+
+      - name: Download broker wheels — windows-latest
+        uses: actions/download-artifact@v8
+        with:
+          name: python-mqtt-broker-windows-latest
+          path: dist/broker
 
       - name: Publish stem-mqtt-client
         uses: pypa/gh-action-pypi-publish@release/v1

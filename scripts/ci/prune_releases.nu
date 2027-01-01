@@ -21,7 +21,8 @@ export def from_gitea [releases: list]: nothing -> list {
 
 # Assets every release keeps: the Hex package `stem_mqtt` downloads its precompiled
 # NIF from the release of the installed version, so old versions need theirs.
-export const PERMANENT = '^libstem_mqtt_nif-'
+# Blood consumers likewise need the facade, checksum, and source for their revision.
+export const PERMANENT = '^((lib)?stem_mqtt_nif-|libmqtt_blood_facade\.so($|\.sha256$)|blood-facade-source\.txt$)'
 
 # The assets to delete, one record per asset. Refuses when <keep> is unknown or has
 # no assets, so a typo or a failed upload can't leave no binaries anywhere.

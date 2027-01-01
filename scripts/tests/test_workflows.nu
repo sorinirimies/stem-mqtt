@@ -200,9 +200,18 @@ def "test workflows: release jobs check out the resolved ref" [] {
         assert ($validate.steps | any {|s| ($s.run? | default "") | str contains 'nu scripts/ci/release_source.nu' })
         assert ($validate.steps | any {|s| ($s.run? | default "") | str contains 'nu scripts/ci/validate_tag.nu "$RELEASE_TAG" --check-workspace' })
         let other_jobs = ($wf.jobs | transpose name job | where name != validate)
+        # Third-party generator checkouts are independently SHA-pinned; only
+        # project-source checkouts must use the validated release ref.
         let checkouts = ($other_jobs | each {|j| $j.job.steps? | default [] } | flatten | where {|s| ($s.uses? | default "") starts-with "actions/checkout" })
         assert ($checkouts | is-not-empty)
-        assert ($checkouts | all {|s| ($s.with?.ref? | default "") == '${{ needs.validate.outputs.ref }}' }) $"($h): a job checks out something other than the immutable validated SHA"
+        assert ($checkouts | all {|s|
+            let repo = ($s.with?.repository? | default "")
+            if $repo == "" {
+                ($s.with?.ref? | default "") == '${{ needs.validate.outputs.ref }}'
+            } else {
+                $repo == "sorinirimies/uniffi-bindgen-blood" and ($s.with?.ref? | default "") == "4f6922aa6f6d74845334666ec45d5e20a2afb544"
+            }
+        }) $"($h): a job checks out an unapproved or mutable source"
         let delegated = ($other_jobs | where {|j| ($j.job.uses? | default "") != "" })
         assert ($delegated | all {|j| ($j.job.with?.ref? | default "") == '${{ needs.validate.outputs.ref }}' }) $"($h): a reusable job does not receive the validated SHA"
     }
@@ -259,6 +268,26 @@ def "test workflows: pypi uses trusted publishing" [] {
     assert equal ($pubs | each {|s| $s.with | get packages-dir }) [dist/client dist/broker]
     assert ($pubs | all {|s| $s.with | get skip-existing })
     assert not (open --raw $wf | str contains "PYPI_API_TOKEN")
+}
+
+# Every platform requires both exact artifacts, not a silently empty pattern download.
+def "test workflows: release wheels and Blood facade are required and verified" [] {
+    let jobs = (open (root | path join .github workflows release.yml)).jobs
+    let wheels = ($jobs.test-python.steps | where {|s| ($s.uses? | default "") starts-with "actions/download-artifact" })
+    assert equal ($wheels | each {|s| $s.with.name }) ['python-mqtt-client-${{ matrix.runner }}' 'python-mqtt-broker-${{ matrix.runner }}']
+    let published = ($jobs.publish-python.steps | where {|s| ($s.uses? | default "") starts-with "actions/download-artifact" })
+    assert equal ($published | length) 6
+    assert ($published | all {|s| ($s.with.name? | default "") starts-with 'python-mqtt-' })
+    assert ('build-blood-native' in $jobs.release.needs)
+    let generator = ($jobs.build-blood-native.steps | where {|s| ($s.with?.repository? | default "") == "sorinirimies/uniffi-bindgen-blood" } | first)
+    assert equal $generator.with.ref "4f6922aa6f6d74845334666ec45d5e20a2afb544"
+    let build = $jobs.build-blood-native.steps | each {|s| $s.run? | default "" } | str join "\n"
+    assert ($build | str contains 'cargo rustc --locked --release -p stem-mqtt-blood-facade')
+    assert ($build | str contains 'nu scripts/test_blood_consumer.nu')
+    assert ($build | str contains '--native-library "$PWD/blood-release/libmqtt_blood_facade.so"')
+    assert ($build | str contains 'sha256sum --check libmqtt_blood_facade.so.sha256')
+    let verify = ($jobs.release.steps | where {|s| ($s.name? | default "") == "Verify required release artifacts" } | first | get run)
+    assert equal $verify 'bash scripts/ci/verify_release_assets.sh artifacts'
 }
 
 # Only the newest release keeps its binaries, on both hosts, right after the release
