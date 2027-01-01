@@ -111,11 +111,10 @@ fn client_new<'a>(env: Env<'a>, options: Term<'a>, owner: LocalPid) -> NifResult
 
 #[rustler::nif]
 fn client_connect(env: Env, client: ResourceArc<ClientResource>, request: u64) -> rustler::Atom {
-    let c = Arc::clone(&client.client);
     spawn_reply(
         env,
         request,
-        async move { c.connect().await },
+        async move { client.client.connect().await },
         |env, result| match result {
             Ok(r) => {
                 let map = Term::map_new(env)
@@ -150,11 +149,10 @@ fn client_publish(
 ) -> NifResult<rustler::Atom> {
     let qos = options::qos(qos)?;
     let payload = payload.as_slice().to_vec();
-    let c = Arc::clone(&client.client);
     spawn_reply(
         env,
         request,
-        async move { c.publish(topic, payload, qos, retain).await },
+        async move { client.client.publish(topic, payload, qos, retain).await },
         unit_reply,
     );
     Ok(atoms::ok())
@@ -169,11 +167,10 @@ fn client_subscribe(
     qos: Term,
 ) -> NifResult<rustler::Atom> {
     let qos = options::qos(qos)?;
-    let c = Arc::clone(&client.client);
     spawn_reply(
         env,
         request,
-        async move { c.subscribe(filter, qos).await },
+        async move { client.client.subscribe(filter, qos).await },
         |env, result| match result {
             Ok(r) => (atoms::ok(), r.reason_code).encode(env),
             Err(e) => error_term(env, error_kind(&e), e.to_string()),
@@ -189,11 +186,10 @@ fn client_unsubscribe(
     request: u64,
     filter: String,
 ) -> rustler::Atom {
-    let c = Arc::clone(&client.client);
     spawn_reply(
         env,
         request,
-        async move { c.unsubscribe(filter).await },
+        async move { client.client.unsubscribe(filter).await },
         unit_reply,
     );
     atoms::ok()
@@ -201,11 +197,10 @@ fn client_unsubscribe(
 
 #[rustler::nif]
 fn client_disconnect(env: Env, client: ResourceArc<ClientResource>, request: u64) -> rustler::Atom {
-    let c = Arc::clone(&client.client);
     spawn_reply(
         env,
         request,
-        async move { c.disconnect().await },
+        async move { client.client.disconnect().await },
         unit_reply,
     );
     atoms::ok()
