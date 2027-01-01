@@ -7,6 +7,18 @@ def run-checked [cmd: string, ...args: string] {
     if $env.LAST_EXIT_CODE != 0 { error make {msg: $"($cmd) failed with exit ($env.LAST_EXIT_CODE)"} }
 }
 
+# Capture failures so that a missing/ignored wrapper and a failed cohort link
+# are distinguishable even when Blood hides successful compiler diagnostics.
+def run-consumer-test [kind: string, store: path, marker: path, trace: path, wrapper: path, libdir: path] {
+    let result = (do { ^blood --db $store test } | complete)
+    if $result.stdout != "" { print -n $result.stdout }
+    if $result.stderr != "" { print -e -n $result.stderr }
+    if $result.exit_code != 0 or not ($marker | path exists) {
+        let links = if ($trace | path exists) { open --raw $trace } else { "no provider links observed through wrapper" }
+        error make {msg: $"($kind) consumer test exit ($result.exit_code); native cohort runpath verified: ($marker | path exists); compiler wrapper: ($wrapper); fixture library: ($libdir)\n($links)"}
+    }
+}
+
 # The three sources are generated; package.blood is copied into the stage and
 # also compared to catch staging mistakes, not to validate its authored content.
 export def verify_generated_files [checked: path, provider: path] {
@@ -41,13 +53,18 @@ def main [generator: path] {
         let clang = (which clang | first | get path)
         let wrapper_dir = ($scratch | path join compiler)
         mkdir $wrapper_dir
-        cp ($root | path join scripts blood_consumer_clang.sh) ($wrapper_dir | path join clang)
-        run-checked chmod -- +x ($wrapper_dir | path join clang)
+        let wrapper = ($wrapper_dir | path join clang | path expand)
+        cp ($root | path join scripts blood_consumer_clang.sh) $wrapper
+        run-checked chmod -- +x $wrapper
         let path_marker = ($scratch | path join path-cohort-verified)
         let git_marker = ($scratch | path join git-cohort-verified)
+        let path_trace = ($scratch | path join path-link-trace)
+        let git_trace = ($scratch | path join git-link-trace)
         let compiler_env = {
             PATH: ([$wrapper_dir] | append $env.PATH)
             BLOOD_TEST_CC: "clang"
+            # The compiler may prefer a versioned clang over PATH's plain one.
+            BLOOD_CC: $wrapper
             # A discovered lld can otherwise bypass the clang runpath wrapper.
             BLOOD_DIRECT_LD: "0"
             # Exercise the native pure cohort even if the caller disabled it.
@@ -56,7 +73,7 @@ def main [generator: path] {
             BLOOD_CONSUMER_LIBDIR: $libdir
         }
         cd $consumer
-        with-env ($compiler_env | merge {LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_OFFLINE: "1", BLOOD_CONSUMER_COHORT_MARKER: $path_marker}) {
+        with-env ($compiler_env | merge {LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_OFFLINE: "1", BLOOD_CONSUMER_COHORT_MARKER: $path_marker, BLOOD_CONSUMER_LINK_TRACE: $path_trace}) {
             hide-env -i LD_RUN_PATH BLOOD_TEST_VM
             run-checked blood -- --version
             run-checked blood -- pkg lock --offline
@@ -67,8 +84,8 @@ def main [generator: path] {
             'Package { name: "consumer", version: "0.1.0", deps: [Dep { name: "stem_mqtt", source: .Path { path: "../provider" }, allow_ffi: true }] }' | save --force $manifest
             run-checked blood -- pkg lock --offline
             if ($path_marker | path exists) { rm $path_marker }
-            run-checked blood -- --db ($scratch | path join store) test
-            if not ($path_marker | path exists) { error make {msg: "Path consumer's native cohort runpath was not verified"} }
+            if ($path_trace | path exists) { rm $path_trace }
+            run-consumer-test Path ($scratch | path join store) $path_marker $path_trace $wrapper $libdir
             run-checked blood -- --db ($scratch | path join store) check
             run-checked blood -- --db ($scratch | path join store) lint
         }
@@ -89,11 +106,10 @@ def main [generator: path] {
         if $env.LAST_EXIT_CODE != 0 { error make {msg: "cannot read disposable Git revision"} }
         $'Package { name: "consumer", version: "0.1.0", deps: [Dep { name: "stem_mqtt", source: .Git { url: "file://($repo)", rev: "($revision)", path: "packages/blood/stem_mqtt" }, allow_ffi: true }] }' | save ($git_consumer | path join package.blood)
         cd $git_consumer
-        with-env ($compiler_env | merge {LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_PKG_ALLOW_LOCAL: "1", BLOOD_PKG_CACHE: ($scratch | path join cache), BLOOD_CONSUMER_COHORT_MARKER: $git_marker}) {
+        with-env ($compiler_env | merge {LD_LIBRARY_PATH: $libdir, LIBRARY_PATH: $libdir, BLOOD_PKG_ALLOW_LOCAL: "1", BLOOD_PKG_CACHE: ($scratch | path join cache), BLOOD_CONSUMER_COHORT_MARKER: $git_marker, BLOOD_CONSUMER_LINK_TRACE: $git_trace}) {
             hide-env -i BLOOD_OFFLINE LD_RUN_PATH BLOOD_TEST_VM
             run-checked blood -- pkg lock
-            run-checked blood -- --db ($scratch | path join git-store) test
-            if not ($git_marker | path exists) { error make {msg: "Git consumer's native cohort runpath was not verified"} }
+            run-consumer-test Git ($scratch | path join git-store) $git_marker $git_trace $wrapper $libdir
             run-checked blood -- --db ($scratch | path join git-store) check
         }
         cd $root
