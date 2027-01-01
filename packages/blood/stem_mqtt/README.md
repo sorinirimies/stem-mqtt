@@ -56,7 +56,7 @@ test "match a topic filter" {
 
 | API | Scope |
 | --- | --- |
-| Async client and broker | QoS 0–2, TLS, broker WebSockets and pull queues instead of foreign callbacks. No WebSocket client. Enhanced authentication requires application-level transcript verification. The async client does not expose MQTT 5 UNSUBACK reasons. |
+| Async client and broker | QoS 0–2, TLS, broker WebSockets and pull queues instead of foreign callbacks. No WebSocket client. Enhanced authentication requires application-level transcript verification. MQTT 5 unsubscribe reports rejection as an error. |
 | Custom transport bridge | QoS 0–1 only. You own socket and TLS verification. On `DrainRequired`, close the transport and poll until `Drained`. Do not retry an uncertain write blindly. |
 | Packet codec | Typed control packets, properties and incremental framing. Parsing can normalize malformed input; it is not complete protocol validation. |
 

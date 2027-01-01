@@ -342,10 +342,10 @@ time may poll or wait. Completion or failure is consumed once, and subsequent
 reads fail. Dropping the operation handle **does not cancel** the underlying
 operation or release the slot early: the task retains the client and runs to
 completion on its Tokio runtime, and its result is discarded if unobserved.
-MQTT effects may happen even after the caller drops the handle. The underlying
-client treats receipt of an UNSUBACK as success without exposing MQTT 5 reason
-codes and removes the local replay entry even if the broker reported failure;
-`Unsubscribed` means only that this underlying operation completed. Aborting the
+MQTT effects may happen even after the caller drops the handle. For MQTT 5,
+`Unsubscribed` requires exactly one success reason (0x00 or 0x11). Rejection
+or malformed reasons preserve the subscription for reconnect. MQTT 3.1.1
+UNSUBACK has no reason codes. Aborting the
 runtime can terminate the task without a result. The existing direct methods
 are not serialized by this slot; do not mix direct client operations with a
 started operation on the same client without separate coordination. The slot
