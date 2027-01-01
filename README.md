@@ -1,12 +1,8 @@
 # stem-mqtt
 
-An **MQTT 3.1.1 / 5.0 client and broker written in Rust** — async (`tokio`), TLS, WebSocket,
-QoS 0/1/2, shared subscriptions, and enhanced-auth hooks with [security limitations](#features) — usable as a Rust library, as a
-standalone broker binary, from **Kotlin, Swift, Python, Ruby, Go, C#, Java, Dart, Node.js,
-Haskell, C, C++, Zig and Lua** through generated [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings, and from
-**Elixir and Erlang** through a [Rustler](https://github.com/rusterlium/rustler) NIF. Client *and*
-broker ship in every language, one generator per language, each runtime-tested against a real
-broker in CI.
+**MQTT 3.1.1 and 5.0 client, broker and wire codec in Rust.** Embed the broker or run it as a standalone binary. Use the async client with Tokio or the blocking client with a custom transport.
+
+[Quick start](#quick-start-rust) · [Installation](#installation) · [Run a broker](#running-the-broker) · [Language bindings](#generating-foreign-language-bindings) · [Blood quick start](packages/blood/stem_mqtt/README.md)
 
 [![CI](https://github.com/sorinirimies/stem-mqtt/actions/workflows/ci.yml/badge.svg)](https://github.com/sorinirimies/stem-mqtt/actions/workflows/ci.yml)
 [![Audit](https://github.com/sorinirimies/stem-mqtt/actions/workflows/security.yml/badge.svg)](https://github.com/sorinirimies/stem-mqtt/actions/workflows/security.yml)
@@ -33,9 +29,6 @@ broker in CI.
 | `stem-mqtt-java` (Maven) | [![v](https://img.shields.io/maven-central/v/io.github.sorinirimies.stemmqtt/stem-mqtt-java.svg)](https://central.sonatype.com/artifact/io.github.sorinirimies.stemmqtt/stem-mqtt-java) | — | [guide](docs/languages/java.md) |
 
 Downloads are cached daily, so a registry outage shows the last known count. The badge at the top sums every package. Counts are all-time totals, except PyPI and pub.dev (last month), npm (last year) and Maven Central (no counts published).
-
-- [Quick start](#quick-start-rust) · [Installation](#installation) · [Features](#features) ·
-  [Running the broker](#running-the-broker) · [Other languages](#generating-foreign-language-bindings)
 
 ## Quick start (Rust)
 
@@ -215,9 +208,7 @@ hooks are not a security certification. A stateful exchange must not be shared
 between clients; a factory must return an independent exchange for each attempt.
 The presence-aware broker provider exposes attempt IDs for transcript isolation;
 provider-owned state still needs capacity limits and expiry. See the client and
-broker READMEs for limitations. The experimental Blood facade now includes a
-pull-based enhanced-auth path; it awaits independent security/concurrency
-review and is not ready for production use.
+broker READMEs for limitations.
 
 **Client and broker**
 
@@ -320,11 +311,7 @@ just bindings-all                                 # or: just bindings-third-part
 ² Haskell uses our patched generator, proposed upstream. ³ Lua needs uniffi-bindgen-lua 0.1.2 or later.
 Details: [docs/binding-generators.md](docs/binding-generators.md).
 
-**Blood (experimental, unpublished):** a separate callback-free facade has a
-limited client and broker, including TLS and broker WebSocket options, tested
-locally on Linux x86-64 with Blood 0.0.25, 0.0.28 and 0.0.29. The strict release gate uses 0.0.29. It is not feature-complete
-and is not included in the release binding matrix. See [the facade README](crates/mqtt-blood-facade/README.md) and
-[Blood status and test coverage](docs/blood-bindings-status.md).
+**[Blood](packages/blood/stem_mqtt/README.md) (experimental)** — client, broker and codec via a separate Rust library. Tested on Linux x86-64 with Blood 0.0.29. The async client supports QoS 0–2; the custom transport bridge supports QoS 0–1. [Coverage and limitations](docs/blood-bindings-status.md).
 
 C, C++, Zig and Lua ship as sources (`bindings-<language>.zip` on each release) to compile into your program and link against the `mqtt-client-` / `mqtt-broker-<version>-<target>` archives.
 

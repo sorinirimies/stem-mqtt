@@ -1,41 +1,34 @@
 # stem_mqtt — experimental Blood bindings
 
-This library is a **partial, unstable** Blood facade over the Rust `stem-mqtt`
-client and broker, not a native Blood implementation and not full Rust API
-parity. Only Linux x86-64 has been exercised; the source package alone does
-not include its Rust shared library. See [the facade guide](../../../crates/mqtt-blood-facade/README.md)
-and [coverage and limitations](../../../docs/blood-bindings-status.md) before use.
+MQTT 3.1.1 and 5.0 client, broker and codec backed by Rust. Tested on Linux x86-64 with Blood 0.0.29. The source package does not bundle the shared library.
 
-Direct foreign callbacks, the generic blocking-client Rust trait and a
-WebSocket client are not exposed. An experimental callback-free blocking-client
-bridge accepts application-owned transport bytes; after a failed operation,
-`DrainRequired` means queued messages must be polled until `Drained` before the
-worker exits. The application must close its external transport. The bridge
-supports QoS 0/1 subscriptions and publishing only; incoming QoS 2 PUBLISH or
-PUBREL fails closed. MQTT 5 PUBACK and UNSUBACK failures are reported rather
-than treated as successful operations. The bridge has not been independently
-reviewed; the application owns TLS and socket lifecycle. Separate typed codec
-APIs cover all control-packet families and MQTT 5 property blocks; an
-incremental frame buffer has an explicit logical byte limit. These do not
-provide full MQTT validation or a total-memory budget. The parser is permissive
-and may normalize malformed frames. Pull queues are bounded but not
-callback-equivalent; their budgets are not total-memory limits. Enhanced
-authentication is experimental and requires the application to implement and
-verify its authentication method and transcripts. The underlying client does
-not expose MQTT 5 UNSUBACK reason codes. These bindings have not been certified
-for production, arbitrary-thread FFI entry, security or other platforms.
+[Consumer example](../../../tests/bindings/blood/consumer/lib_tests.blood) · [API guide](../../../crates/mqtt-blood-facade/README.md) · [Coverage and limitations](../../../docs/blood-bindings-status.md)
 
-## Local build and consumption
+## Build the native library
 
 From the root of a matching source checkout, build the native library with the
 same Rust and UniFFI facade revision as these generated bindings:
 
 ```sh
+rev=$(git rev-parse HEAD)
 CARGO_PROFILE_DEV_STRIP=none cargo rustc --locked -p stem-mqtt-blood-facade --lib --crate-type cdylib
+native="$(realpath "${CARGO_TARGET_DIR:-target}/debug")"
+export LIBRARY_PATH="$native${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 ```
 
-A Blood application's `package.blood` can refer to the checkout with an
-explicit FFI grant (adjust the relative path):
+## Install in a Blood project
+
+In the same shell, switch to your Blood project. For a revision available on GitHub:
+
+```sh
+blood pkg add "github:sorinirimies/stem-mqtt@$rev" --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
+blood check
+```
+
+Only grant FFI to native code you trust. `blood check` verifies types, not linking. Keep the library on the loader path at runtime.
+
+For local development, use a path dependency instead:
 
 ```blood
 Package {
@@ -44,20 +37,24 @@ Package {
 }
 ```
 
-Call generated APIs via the `stem_mqtt` namespace and provide the required
-`stem_mqtt.UniffiFfi`, `stem_mqtt.UniffiBloodCopy` and, for async wrappers,
-`stem_mqtt.UniffiBloodAsync` services. The trusted native code and its FFI
-permissions are not a sandbox. On Linux, arrange for both the linker and runtime
-loader to find the built library, for example by setting `LIBRARY_PATH` and
-`LD_LIBRARY_PATH` to the checkout's `target/debug` directory. A separately
-staged `.Path` and pinned `.Git` consumer have been tested with the current
-generated bindings, with `.Git` using a disposable local repository and no
-bundled library. The strict release gate passed with Blood 0.0.29 on Linux
-x86-64: it regenerated and compared the sources and ran both consumer fixtures.
-This does not prove public-network fetching,
-Blood Bank indexing, release packaging, or other platforms.
+## Try it
 
-`package.blood` has no entry point. Its generated Blood and C files are checked
-against generator output by `scripts/test_blood_consumer.nu`; use generator
-0.1.1 at `4f6922aa6f6d74845334666ec45d5e20a2afb544` when regenerating. The
-package is not published or indexed by this checkout alone.
+Save this as `lib_tests.blood` and run `blood test 'match a topic filter'`:
+
+```blood
+test "match a topic filter" {
+    provide { stem_mqtt.UniffiFfi, stem_mqtt.UniffiBloodCopy, stem_mqtt.UniffiBloodAsync } {
+        assert(stem_mqtt.f_codec_topic_matches("sensors/+/temp", "sensors/lab/temp")?)
+    }
+}
+```
+
+## Choose an API
+
+| API | Scope |
+| --- | --- |
+| Async client and broker | QoS 0–2, TLS, broker WebSockets and pull queues instead of foreign callbacks. No WebSocket client. Enhanced authentication requires application-level transcript verification. The async client does not expose MQTT 5 UNSUBACK reasons. |
+| Custom transport bridge | QoS 0–1 only. You own socket and TLS verification. On `DrainRequired`, close the transport and poll until `Drained`. Do not retry an uncertain write blindly. |
+| Packet codec | Typed control packets, properties and incremental framing. Parsing can normalize malformed input; it is not complete protocol validation. |
+
+Queue and frame limits are not total-memory bounds. Do not assume arbitrary-thread FFI entry is safe.
