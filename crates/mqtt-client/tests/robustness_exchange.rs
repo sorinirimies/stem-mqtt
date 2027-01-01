@@ -294,48 +294,40 @@ async fn shared_factory_creates_isolated_exchanges_for_concurrent_clients() {
     peer.await.unwrap();
 }
 
+/// Exercise the nonpanic cases separately so Darling still covers them.
 #[tokio::test]
-async fn exchange_factory_refusal_panic_and_static_conflict_fail_closed() {
+async fn exchange_factory_refusal_and_static_conflict_fail_closed() {
     use mqtt_client::{MqttAuthExchange, MqttAuthExchangeFactory};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Factory {
-        calls: Arc<AtomicUsize>,
-        panic: bool,
-    }
+
+    struct Factory(Arc<AtomicUsize>);
     impl MqttAuthExchangeFactory for Factory {
         fn create(&self, _: String) -> Option<Arc<dyn MqttAuthExchange>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            assert!(!self.panic, "factory panic");
+            self.0.fetch_add(1, Ordering::SeqCst);
             None
         }
     }
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let calls = Arc::new(AtomicUsize::new(0));
-    for panic in [false, true] {
-        let client = MqttClient::new(auth_options(port));
-        client.set_auth_exchange_factory(Arc::new(Factory {
-            calls: calls.clone(),
-            panic,
-        }));
-        assert!(matches!(
-            client.connect().await,
-            Err(MqttError::ConnectionRefused(_))
-        ));
-        assert!(!client.is_connected());
-    }
+    let client = MqttClient::new(auth_options(port));
+    client.set_auth_exchange_factory(Arc::new(Factory(calls.clone())));
+    assert!(matches!(
+        client.connect().await,
+        Err(MqttError::ConnectionRefused(_))
+    ));
+    assert!(!client.is_connected());
+
     let mut options = auth_options(port);
     options.auth_data = Some(vec![1]);
     let client = MqttClient::new(options);
-    client.set_auth_exchange_factory(Arc::new(Factory {
-        calls: calls.clone(),
-        panic: false,
-    }));
+    client.set_auth_exchange_factory(Arc::new(Factory(calls.clone())));
     assert!(matches!(
         client.connect().await,
         Err(MqttError::Protocol(_))
     ));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await

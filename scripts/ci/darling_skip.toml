@@ -1,6 +1,6 @@
-# Tests skipped under Darling (macOS-on-Linux). Each is a Darling limitation, not a
-# product bug: the native macOS job (push to main, nightly) still runs them.
-# Matched as libtest `--skip <substring>`.
+# Tests skipped under Darling (macOS-on-Linux) due to documented emulator
+# limitations. Matched as libtest `--skip <substring>`. The two client auth
+# panic cases below are also mandatory on native macOS; other gaps remain as noted.
 
 [[skip]]
 test = "reconnect_supervisor_retries_then_stops_on_disconnect"
@@ -37,6 +37,14 @@ why = "same: panic unwinding"
 [[skip]]
 test = "poisoned_mutex_is_still_usable"
 why = "same: panic unwinding"
+
+[[skip]]
+test = "panicking_verifier_is_refused"
+why = "Darling cannot reliably unwind the intentional verifier panic; mandatory native macOS job runs it"
+
+[[skip]]
+test = "exchange_factory_refusal_panic_and_static_conflict_fail_closed"
+why = "Darling cannot reliably unwind the intentional factory panic; mandatory native macOS job runs it"
 
 # Whole test binaries Darling cannot start. Matched against the executable file name
 # (without the cargo hash suffix).

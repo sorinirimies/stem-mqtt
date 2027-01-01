@@ -171,21 +171,6 @@ async fn challenge_method_must_match_before_handler_is_called() {
 }
 
 #[tokio::test]
-async fn panicking_verifier_is_refused() {
-    struct Panics;
-    impl mqtt_client::MqttAuthVerifier for Panics {
-        fn verify(&self, _: String, _: Option<Vec<u8>>) -> bool {
-            panic!("verifier failed")
-        }
-    }
-    let port = auth_reply_server(auth_ack(Properties::with_auth("X", None))).await;
-    let client = MqttClient::new(auth_options(port));
-    client.set_auth_verifier(Arc::new(Panics));
-    assert!(client.connect().await.is_err());
-    assert!(!client.is_connected());
-}
-
-#[tokio::test]
 async fn timed_out_callback_holds_single_client_slot_until_return() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Slow(Arc<AtomicUsize>);

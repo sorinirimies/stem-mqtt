@@ -305,8 +305,8 @@ def "test workflows: every smoke-tested language runs in ci on both hosts" [] {
     }
 }
 
-# Every event uses Darling instead of a native macOS runner and retains diagnostics.
-def "test workflows: darling replaces native macos on all events" [] {
+# Every event still runs Darling and retains its diagnostics.
+def "test workflows: darling runs on all events" [] {
     let jobs = (open (root | path join .github workflows ci.yml)).jobs
     assert equal $jobs.test.strategy.matrix.os [ubuntu-latest]
     assert (($jobs.test-darling.if? | default "") == "")
@@ -319,6 +319,39 @@ def "test workflows: darling replaces native macos on all events" [] {
     assert (not ($trial.steps | any {|s| ($s.run? | default "") | str contains '--allow-fail' }))
     let upload = $trial.steps | where name? == "Upload Darling trial results" | first
     assert equal $upload.if "always()"
+}
+
+# The two emulator-incompatible callback panic tests must never disappear from
+# PR/push coverage, while their nonpanic factory cases stay enabled in Darling.
+def "test workflows: native macos runs the exact darling panic exceptions" [] {
+    let wf = open (root | path join .github workflows ci.yml)
+    let events = $wf.on | columns
+    assert ('pull_request' in $events)
+    assert ('push' in $events)
+    assert equal ($wf.on.push? | default {}) {}
+    let job = $wf.jobs.test-macos-panic
+    assert equal $job.runs-on macos-15-intel
+    assert (($job.if? | default '') == '')
+    assert (($job.needs? | default []) | is-empty)
+    assert (($job.continue-on-error? | default false) == false)
+    assert ($job.steps | all {|s| (($s.if? | default '') == '') and (($s.continue-on-error? | default false) == false) })
+    let commands = $job.steps | get -o run | compact | str join "\n"
+    assert ($commands | str contains 'cargo test --locked -p stem-mqtt-client --test robustness_panic -- --test-threads=1')
+    assert (not ($commands | str contains '--skip'))
+    let tests = [panicking_verifier_is_refused exchange_factory_refusal_panic_and_static_conflict_fail_closed]
+    let src = open --raw (root | path join crates mqtt-client tests robustness_panic.rs)
+    assert (not ($src | str contains '#[ignore'))
+    let skips = open (root | path join scripts ci darling_skip.toml)
+    assert (not ($skips.skip_binary | any {|s| $s.name == 'robustness_panic' }))
+    for test in $tests {
+        assert ($src | str contains $"async fn ($test)()")
+        assert ($commands | str contains $"grep -Fx '($test): test'")
+        assert equal (($skips.skip | where test == $test) | length) 1
+    }
+    let nonpanic = 'exchange_factory_refusal_and_static_conflict_fail_closed'
+    let exchange = open --raw (root | path join crates mqtt-client tests robustness_exchange.rs)
+    assert ($exchange | str contains $"async fn ($nonpanic)()")
+    assert (not ($skips.skip | any {|s| $nonpanic | str contains $s.test }))
 }
 
 def "test workflows: darling updates require hosted verification before publishing" [] {
