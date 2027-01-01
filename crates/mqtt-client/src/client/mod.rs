@@ -629,8 +629,9 @@ impl MqttClient {
     /// Recorded in this client's own subscription bookkeeping so
     /// [`ConnectOptions::auto_reconnect`] can replay it after a reconnect
     /// — the broker has no way to tell a resumed client what it was
-    /// subscribed to beyond what a persistent (`clean_start = false`)
-    /// session already covers.
+    /// subscribed to beyond what the resumed session already covers.
+    /// MQTT 5 requires a nonzero session expiry interval for persistence
+    /// after disconnect; `clean_start = false` alone only requests resumption.
     pub async fn subscribe(&self, topic_filter: String, qos: QoS) -> MqttResult<SubscribeResult> {
         if !is_valid_filter(&topic_filter) {
             return Err(MqttError::Protocol(format!(
