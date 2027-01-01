@@ -286,6 +286,7 @@ async fn cancelled_new_session_authentication_cannot_revive_old_qos2() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
     let peer = tokio::spawn(async move {
         let v = MqttVersion::V5;
         let auth_ack = |present| {
@@ -333,22 +334,15 @@ async fn cancelled_new_session_authentication_cannot_revive_old_qos2() {
             let mut b = BytesMut::new();
             assert!(matches!(recv(&mut s, &mut b, v).await, Packet::Connect(_)));
             send(&mut s, v, auth_ack(true)).await;
-            let pubrel = Packet::PubRel(SimpleAck::success(7)).encode(v).unwrap();
-            if s.write_all(&pubrel).await.is_err() {
-                continue;
-            }
-            let n = timeout(Duration::from_secs(3), s.read_buf(&mut b))
+            let active = timeout(Duration::from_secs(5), attempt_rx.recv())
                 .await
-                .unwrap()
-                .unwrap();
-            if n == 0 {
+                .expect("client must report the authentication outcome")
+                .expect("client outcome channel must remain open");
+            if !active {
                 continue;
             }
-            while let Some(packet) = Packet::decode(&mut b, v).unwrap() {
-                if matches!(packet, Packet::PubComp(_)) {
-                    return;
-                }
-            }
+            // Do not race PUBREL against activation or a failed verifier.
+            send(&mut s, v, Packet::PubRel(SimpleAck::success(7))).await;
             assert!(matches!(recv(&mut s, &mut b, v).await, Packet::PubComp(_)));
             return;
         }
@@ -390,11 +384,13 @@ async fn cancelled_new_session_authentication_cannot_revive_old_qos2() {
             match client.connect().await {
                 Ok(result) => {
                     assert!(result.session_present);
+                    attempt_tx.send(true).unwrap();
                     break;
                 }
                 Err(mqtt_client::MqttError::ConnectionRefused(message))
                     if message.contains("previous authentication callback is still running") =>
                 {
+                    attempt_tx.send(false).unwrap();
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(error) => panic!("unexpected reconnect failure: {error}"),
@@ -408,4 +404,164 @@ async fn cancelled_new_session_authentication_cannot_revive_old_qos2() {
         client.next_message(100).await.is_none(),
         "a newly created broker session must not resurrect an old payload"
     );
+}
+
+#[tokio::test]
+async fn rejected_connack_preserves_held_qos2_for_resumed_session() {
+    rejected_connack_case(MqttVersion::V311).await;
+    rejected_connack_case(MqttVersion::V5).await;
+}
+
+async fn rejected_connack_case(v: MqttVersion) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut s, mut b) = handshake(&l, v, false).await;
+        send(
+            &mut s,
+            v,
+            Packet::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "persist".into(),
+                packet_id: Some(19),
+                payload: Bytes::from_static(b"keep"),
+                properties: Properties::new(),
+            }),
+        )
+        .await;
+        assert!(matches!(recv(&mut s, &mut b, v).await, Packet::PubRec(a) if a.packet_id == 19));
+        drop(s);
+        let _ = closed_tx.send(());
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut b = BytesMut::new();
+        assert!(matches!(recv(&mut s, &mut b, v).await, Packet::Connect(_)));
+        send(
+            &mut s,
+            v,
+            Packet::ConnAck(ConnAckPacket {
+                session_present: false,
+                reason_code: ConnectReasonCode::NOT_AUTHORIZED,
+                properties: Properties::new(),
+            }),
+        )
+        .await;
+        drop(s);
+        let (mut s, mut b) = handshake(&l, v, true).await;
+        for _ in 0..2 {
+            send(&mut s, v, Packet::PubRel(SimpleAck::success(19))).await;
+            assert!(
+                matches!(recv(&mut s, &mut b, v).await, Packet::PubComp(a) if a.packet_id == 19)
+            );
+        }
+    });
+    let mut options = ConnectOptions::new("127.0.0.1", port, "rejected-qos2", v);
+    options.clean_start = false;
+    let client = MqttClient::new(options);
+    client.enable_message_queue(8);
+    client.connect().await.unwrap();
+    closed_rx.await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while client.is_connected() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        client.connect().await,
+        Err(mqtt_client::MqttError::ConnectionRefused(_))
+    ));
+    assert!(client.connect().await.unwrap().session_present);
+    let message = client
+        .next_message(2000)
+        .await
+        .expect("rejected CONNACK cannot erase the prior broker session");
+    assert_eq!(message.payload, b"keep");
+    peer.await.unwrap();
+    assert!(client.next_message(50).await.is_none());
+}
+
+#[tokio::test]
+async fn ambiguous_connect_refuses_resume_until_new_session_is_confirmed() {
+    ambiguous_connect_case(MqttVersion::V311).await;
+    ambiguous_connect_case(MqttVersion::V5).await;
+}
+
+async fn ambiguous_connect_case(v: MqttVersion) {
+    use std::sync::Arc;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let (second_tx, second_rx) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut s, mut b) = handshake(&l, v, false).await;
+        send(
+            &mut s,
+            v,
+            Packet::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "old".into(),
+                packet_id: Some(23),
+                payload: Bytes::from_static(b"old-data"),
+                properties: Properties::new(),
+            }),
+        )
+        .await;
+        assert!(matches!(recv(&mut s, &mut b, v).await, Packet::PubRec(_)));
+        drop(s);
+        let _ = closed_tx.send(());
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut b = BytesMut::new();
+        assert!(matches!(recv(&mut s, &mut b, v).await, Packet::Connect(_)));
+        let _ = second_tx.send(());
+        let n = timeout(Duration::from_secs(5), s.read_buf(&mut b))
+            .await
+            .expect("cancelled CONNECT must close its socket")
+            .expect("read from cancelled CONNECT");
+        assert_eq!(n, 0);
+        drop(s);
+        let (s, _) = handshake(&l, v, true).await;
+        drop(s);
+        let (mut s, mut b) = handshake(&l, v, false).await;
+        send(&mut s, v, Packet::PubRel(SimpleAck::success(23))).await;
+        assert!(matches!(recv(&mut s, &mut b, v).await, Packet::PubComp(a) if a.packet_id == 23));
+    });
+    let mut options = ConnectOptions::new("127.0.0.1", port, "ambiguous-qos2", v);
+    options.clean_start = false;
+    let client = Arc::new(MqttClient::new(options));
+    client.enable_message_queue(8);
+    client.connect().await.unwrap();
+    closed_rx.await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while client.is_connected() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let c = client.clone();
+    let second = tokio::spawn(async move { c.connect().await });
+    timeout(Duration::from_secs(3), second_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    let error = client
+        .connect()
+        .await
+        .expect_err("uncertain held QoS2 must not silently resume");
+    assert!(
+        matches!(error, mqtt_client::MqttError::Session(_)),
+        "{error}"
+    );
+    assert!(!client.is_connected());
+    assert!(!client.connect().await.unwrap().session_present);
+    peer.await.unwrap();
+    assert!(client.next_message(50).await.is_none());
 }

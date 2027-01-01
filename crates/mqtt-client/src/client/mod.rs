@@ -638,13 +638,14 @@ fn subscribe_packet(packet_id: u16, topic_filter: &str, qos: QoS) -> Packet {
     })
 }
 
-/// Fence the previous reader before attempting CONNECT. If the attempt ends
-/// without activation, the broker may have created or replaced a session even
-/// when we never received its CONNACK. Conservatively forget old payloads.
+/// Fence the previous reader before attempting CONNECT. If the outcome is
+/// ambiguous, retain held payloads but mark their broker-session identity
+/// uncertain so a later resumed CONNACK cannot silently accept stale IDs.
 struct IncomingHandshake {
     session: Arc<Mutex<IncomingSession>>,
     generation: Arc<()>,
     activated: bool,
+    rejected: bool,
 }
 
 impl IncomingHandshake {
@@ -655,6 +656,7 @@ impl IncomingHandshake {
             session: session.clone(),
             generation,
             activated: false,
+            rejected: false,
         }
     }
 
@@ -663,14 +665,23 @@ impl IncomingHandshake {
         if Arc::ptr_eq(&session.generation, &self.generation) {
             session.held.clear();
             session.held_bytes = 0;
+            session.uncertain = false;
         }
+    }
+
+    fn is_uncertain(&self) -> bool {
+        let session = self.session.lock_safe();
+        Arc::ptr_eq(&session.generation, &self.generation) && session.uncertain
     }
 }
 
 impl Drop for IncomingHandshake {
     fn drop(&mut self) {
-        if !self.activated {
-            self.clear_if_current();
+        if !self.activated && !self.rejected {
+            let mut session = self.session.lock_safe();
+            if Arc::ptr_eq(&session.generation, &self.generation) && !session.held.is_empty() {
+                session.uncertain = true;
+            }
         }
     }
 }
@@ -974,6 +985,14 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
             }
         };
         if !connack.reason_code.is_success() {
+            if connack.session_present {
+                return Err(MqttError::MalformedPacket(
+                    "rejected CONNACK must not have session_present set".into(),
+                ));
+            }
+            // A rejected CONNACK did not establish or replace a session.
+            // Preserve any held state (and any pre-existing uncertainty).
+            incoming_handshake.rejected = true;
             return Err(MqttError::ConnectionRefused(format!(
                 "reason code 0x{:02X}",
                 connack.reason_code.0
@@ -984,6 +1003,10 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
         // session before final authentication or old-socket shutdown awaits.
         if !connack.session_present {
             incoming_handshake.clear_if_current();
+        } else if incoming_handshake.is_uncertain() {
+            return Err(MqttError::Session(
+                "cannot resume: inbound QoS 2 session state is uncertain after an interrupted CONNECT; start a fresh session".into(),
+            ));
         }
         if connack.session_present && options.clean_start {
             return Err(MqttError::MalformedPacket(
@@ -1084,6 +1107,7 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
                 if !connack.session_present {
                     session.held.clear();
                     session.held_bytes = 0;
+                    session.uncertain = false;
                 }
                 session.generation = inner.incoming_generation.clone();
                 incoming_handshake.activated = true;
@@ -1365,7 +1389,7 @@ mod lifecycle_regressions {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn cancelled_connect_guard_discards_only_its_own_session_generation() {
+    fn cancelled_connect_guard_marks_only_its_own_session_uncertain() {
         let session = Arc::new(Mutex::new(IncomingSession::default()));
         let make_message = || MqttMessage {
             topic: "t".into(),
@@ -1381,9 +1405,14 @@ mod lifecycle_regressions {
         let attempt = IncomingHandshake::begin(&session);
         assert_eq!(session.lock_safe().held.len(), 1);
         drop(attempt);
-        assert!(session.lock_safe().held.is_empty());
-        assert_eq!(session.lock_safe().held_bytes, 0);
+        assert!(session.lock_safe().held.contains_key(&1));
+        assert_eq!(session.lock_safe().held_bytes, 2);
+        assert!(session.lock_safe().uncertain);
 
+        let fresh = IncomingHandshake::begin(&session);
+        fresh.clear_if_current();
+        assert!(session.lock_safe().held.is_empty());
+        assert!(!session.lock_safe().uncertain);
         let old_attempt = IncomingHandshake::begin(&session);
         let replacement = IncomingHandshake::begin(&session);
         {
@@ -1393,8 +1422,10 @@ mod lifecycle_regressions {
         }
         drop(old_attempt);
         assert!(session.lock_safe().held.contains_key(&2));
+        assert!(!session.lock_safe().uncertain);
         drop(replacement);
-        assert!(session.lock_safe().held.is_empty());
+        assert!(session.lock_safe().held.contains_key(&2));
+        assert!(session.lock_safe().uncertain);
     }
 
     #[tokio::test(flavor = "current_thread")]

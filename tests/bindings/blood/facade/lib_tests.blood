@@ -1482,3 +1482,64 @@ test "MQTT 5 unsubscribe rejection crosses the Blood boundary" {
         assert(denied)
     }
 }
+
+priv fn reliability_reject_connect(move sock: std.os.Fd, connecting: Object_ClientOperation) needs { std.sys.Net, std.sys.Poll, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { std.sys.IoError, UniffiError, Error_CodecError } {
+    defer std.sys.Net.close_quiet(move sock)
+    let connect = reliability_frame(sock, false)?
+    assert(connect.view_of()[0] == 16u8)
+    // MQTT 3.1.1 CONNACK: not authorized.
+    reliability_send(sock, [32u8, 2u8, 0u8, 5u8])?
+    let rejected = try { let _result = f_ClientOperation_wait(connecting, 2000u32)?; false } catch {
+        Error_FacadeError { value } => match value {
+            .V_Client { message: _ } => true
+            .V_InvalidQos { message: _ } => false
+            .V_Broker { message: _ } => false
+        }
+        UniffiError { .. } => false
+    }
+    assert(rejected)
+}
+
+test "rejected reconnect preserves pending QoS2 and duplicate PUBREL is harmless" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let options = f_client_options("127.0.0.1", port, "blood-rejected-qos2", false, 4u32)?
+        options.f_clean_start = false
+        let client = f_Client_with_options(options)?
+        defer close_client_quiet(move client)
+        f_Client_enable_message_queue(client, 4u32)?
+        let first = f_Client_start_connect(client)?
+        defer close_operation_quiet(move first)
+        let initial_sock = std.sys.Net.accept(listener)?
+        reliability_first_qos2(move initial_sock, first)?
+        let disconnected = false
+        for _ in 0..200u64 {
+            if !f_Client_is_connected(client)? { disconnected = true; break }
+            let _none = f_Client_next_message(client, 10u32)?
+        }
+        assert(disconnected)
+        let rejected = f_Client_start_connect(client)?
+        defer close_operation_quiet(move rejected)
+        let rejected_sock = std.sys.Net.accept(listener)?
+        reliability_reject_connect(move rejected_sock, rejected)?
+        let reconnecting = f_Client_start_connect(client)?
+        defer close_operation_quiet(move reconnecting)
+        let resumed = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move resumed)
+        let connect = reliability_frame(resumed, false)?
+        assert(connect.view_of()[0] == 16u8)
+        reliability_send(resumed, [32u8, 2u8, 1u8, 0u8])?
+        let .Some(connected) = f_ClientOperation_wait(reconnecting, 2000u32)? else { assert(false); return }
+        assert(connected is .V_Connected)
+        for _ in 0..2u64 {
+            reliability_send(resumed, [98u8, 2u8, 0u8, 7u8])?
+            let ack = reliability_frame(resumed, false)?
+            assert(ack.view_of()[0] == 112u8 && ack.view_of()[3] == 7u8)
+        }
+        let .Some(message) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(message.f_topic == "t" && message.f_payload.view_of()[0] == 120u8)
+        assert(f_Client_next_message(client, 10u32)? is .None)
+    }
+}

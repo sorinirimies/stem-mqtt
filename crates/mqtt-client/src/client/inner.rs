@@ -49,6 +49,9 @@ pub(super) struct IncomingSession {
     pub generation: Arc<()>,
     pub held: HashMap<u16, MqttMessage>,
     pub held_bytes: usize,
+    /// A CONNECT may have replaced the broker session without a trustworthy
+    /// outcome. Held IDs cannot safely be associated with a resumed session.
+    pub uncertain: bool,
 }
 
 /// Everything about one live connection: the write half, in-flight
@@ -160,6 +163,7 @@ impl Inner {
             if Arc::ptr_eq(&session.generation, &self.incoming_generation) {
                 session.held.clear();
                 session.held_bytes = 0;
+                session.uncertain = false;
                 session.generation = Arc::new(());
             }
         }
