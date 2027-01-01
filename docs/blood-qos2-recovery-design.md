@@ -74,21 +74,29 @@ registered operations have completed; only an explicit caller acknowledgement
 permits a new generation. Stale and duplicate tickets cannot release a newer
 operation. QoS 2 frame-write authorizations are paired with the external write
 ticket; failed or partial writes fence the generation and late completions do
-not confirm the model. Inbound deliveries remain budgeted by the existing
-model. Tests cover ambiguous outbound replay, duplicate inbound packets,
+not confirm the model. Decoded peer events have a separate count and logical
+byte budget and remain in wire order while a write completion is outstanding;
+the driver must explicitly retry processing after confirmation. Overflow fences
+the generation and retirement discards only unprocessed generation-local input.
+Held messages can be recovered and uncertain outbound exchanges explicitly
+discarded only after retirement; discarding cannot undo remote effects.
+Inbound deliveries remain budgeted by the existing model, separately from the
+event queue. Tests cover ambiguous outbound replay, duplicate inbound packets,
 capacity denial, session loss, ticket and generation exhaustion, cross-owner
 lease/ticket misuse, and stale completions. Session leases and exchange tickets
 carry a process-local owner identity from a monotonic, non-wrapping allocator;
 owner exhaustion fails closed. These private identities are not persistent or
 transferable across processes or loaded-library instances. A scripted loopback
-TCP peer exercises a foreign-owned socket's
-outbound reconnect and QoS 2 handshake for both MQTT versions.
+TCP peer exercises a foreign-owned socket's outbound reconnect, a PUBREC
+arriving before write notification, and the QoS 2 handshake for both MQTT versions.
 
 This prototype **does not own, close, or cancel the foreign socket** and cannot
 verify the caller's acknowledgement. It does not yet carry bytes or impose a
 transport byte-queue budget, perform production framing, authenticate a peer,
 start a worker, or expose anything to Blood. The loopback peer is scripted and
-is not an actual Blood or broker integration test. A caller that acknowledges while an old foreign write can still execute
+is not an actual Blood or broker integration test. Queue limits count logical
+content, not total allocation, wire framing, copies, or foreign-owned buffers.
+A caller that acknowledges while an old foreign write can still execute
 can corrupt either stream; actual close-and-join semantics and a reviewed
 foreign API contract remain mandatory. The `BridgeClient` QoS 2 guard is
 unchanged.

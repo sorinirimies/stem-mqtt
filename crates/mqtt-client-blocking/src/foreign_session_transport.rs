@@ -8,10 +8,62 @@
 use crate::{
     MqttVersion,
     qos2_session::{
-        AckReady, Admission, InboundMessage, Lease, PubCompOutcome, PubRecOutcome, ReceiveOutcome,
-        ReleaseOutcome, ReplayItem, SendAction, SessionClient, SessionError, Ticket, WriteKind,
+        AckReady, Admission, Discarded, InboundMessage, Lease, PubCompOutcome, PubRecOutcome,
+        ReceiveOutcome, ReleaseOutcome, ReplayItem, SendAction, SessionClient, SessionError,
+        Ticket, WriteKind,
     },
 };
+use std::collections::VecDeque;
+
+/// Validated framing and MQTT property checks remain the driver's responsibility.
+/// Events are queued in wire order and must not contain topic-alias references.
+pub(crate) enum PeerEvent {
+    Publish {
+        id: u16,
+        topic: String,
+        payload: Vec<u8>,
+    },
+    PubRel {
+        id: u16,
+        reason: u8,
+    },
+    PubRec {
+        id: u16,
+        reason: u8,
+    },
+    PubComp {
+        id: u16,
+        reason: u8,
+    },
+}
+
+impl PeerEvent {
+    fn logical_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Publish { topic, payload, .. } => topic.len().checked_add(payload.len()),
+            _ => Some(0),
+        }
+    }
+
+    fn compact(self) -> Self {
+        match self {
+            Self::Publish { id, topic, payload } => Self::Publish {
+                id,
+                topic: topic.into_boxed_str().into_string(),
+                payload: payload.into_boxed_slice().into_vec(),
+            },
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PeerOutcome {
+    Publish(ReceiveOutcome),
+    PubRel(ReleaseOutcome),
+    PubRec(PubRecOutcome),
+    PubComp(PubCompOutcome),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ForeignLease {
@@ -76,6 +128,10 @@ pub(crate) struct ForeignSessionTransport {
     read: Option<IoTicket>,
     write: Option<IoTicket>,
     session_write: Option<(IoTicket, u16, Ticket, WriteKind)>,
+    peer_events: VecDeque<PeerEvent>,
+    peer_bytes: usize,
+    max_peer_events: usize,
+    max_peer_bytes: usize,
 }
 
 impl ForeignSessionTransport {
@@ -92,6 +148,10 @@ impl ForeignSessionTransport {
             read: None,
             write: None,
             session_write: None,
+            peer_events: VecDeque::new(),
+            peer_bytes: 0,
+            max_peer_events: max_in_flight,
+            max_peer_bytes: max_bytes,
         })
     }
 
@@ -175,6 +235,9 @@ impl ForeignSessionTransport {
         payload: Vec<u8>,
     ) -> Result<Admission, ForeignError> {
         self.require_active(lease)?;
+        if !mqtt_proto::topic::is_valid_topic_name(&topic) {
+            return Err(SessionError::InvalidTopic.into());
+        }
         Ok(self.session.publish(lease.session, topic, payload)?)
     }
 
@@ -250,7 +313,63 @@ impl ForeignSessionTransport {
         }
     }
 
-    pub(crate) fn receive_publish(
+    /// Queue a decoded peer event before applying it. Count and logical bytes
+    /// have their own bounds, in addition to the session's message budgets.
+    /// A frame which cannot be retained fences the generation; it is never
+    /// silently dropped while the connection remains active.
+    pub(crate) fn queue_peer_event(
+        &mut self,
+        lease: ForeignLease,
+        event: PeerEvent,
+    ) -> Result<(), ForeignError> {
+        self.require_active(lease)?;
+        let bytes = event
+            .logical_bytes()
+            .and_then(|n| self.peer_bytes.checked_add(n));
+        if self.peer_events.len() >= self.max_peer_events
+            || bytes.is_none_or(|n| n > self.max_peer_bytes)
+        {
+            self.begin_retirement(lease)?;
+            return Err(SessionError::Capacity.into());
+        }
+        self.peer_bytes = bytes.expect("capacity checked");
+        self.peer_events.push_back(event.compact());
+        Ok(())
+    }
+
+    /// Process exactly the oldest event. An outstanding session write delays
+    /// processing without consuming the event; after completion, retry this
+    /// method. This keeps peer input ordered even when notification races I/O.
+    pub(crate) fn process_peer_event(
+        &mut self,
+        lease: ForeignLease,
+    ) -> Result<Option<PeerOutcome>, ForeignError> {
+        self.require_active(lease)?;
+        if self.session_write.is_some() {
+            return Ok(None);
+        }
+        let Some(event) = self.peer_events.pop_front() else {
+            return Ok(None);
+        };
+        self.peer_bytes -= event.logical_bytes().expect("admission checked");
+        let outcome = match event {
+            PeerEvent::Publish { id, topic, payload } => {
+                PeerOutcome::Publish(self.receive_publish(lease, id, topic, payload)?)
+            }
+            PeerEvent::PubRel { id, reason } => {
+                PeerOutcome::PubRel(self.receive_pubrel(lease, id, reason)?)
+            }
+            PeerEvent::PubRec { id, reason } => {
+                PeerOutcome::PubRec(self.pubrec(lease, id, reason)?)
+            }
+            PeerEvent::PubComp { id, reason } => {
+                PeerOutcome::PubComp(self.pubcomp(lease, id, reason)?)
+            }
+        };
+        Ok(Some(outcome))
+    }
+
+    fn receive_publish(
         &mut self,
         lease: ForeignLease,
         id: u16,
@@ -264,7 +383,7 @@ impl ForeignSessionTransport {
         self.received(lease, result)
     }
 
-    pub(crate) fn receive_pubrel(
+    fn receive_pubrel(
         &mut self,
         lease: ForeignLease,
         id: u16,
@@ -287,7 +406,7 @@ impl ForeignSessionTransport {
         self.session.pop_delivery()
     }
 
-    pub(crate) fn pubrec(
+    fn pubrec(
         &mut self,
         lease: ForeignLease,
         id: u16,
@@ -298,7 +417,7 @@ impl ForeignSessionTransport {
         self.received(lease, result)
     }
 
-    pub(crate) fn pubcomp(
+    fn pubcomp(
         &mut self,
         lease: ForeignLease,
         id: u16,
@@ -339,7 +458,29 @@ impl ForeignSessionTransport {
         self.require_active(lease)?;
         self.session.begin_retirement(lease.session)?;
         self.state = State::Retiring(lease);
+        // Unprocessed packets belong to the retired generation. The broker
+        // must retransmit them; already-processed deliveries stay in the model.
+        self.peer_events.clear();
+        self.peer_bytes = 0;
         Ok(())
+    }
+
+    /// Explicitly recover a held inbound message; only after retirement.
+    pub(crate) fn recover_unsettled(
+        &mut self,
+    ) -> Result<Option<(InboundMessage, bool)>, ForeignError> {
+        if self.state != State::Detached {
+            return Err(ForeignError::State);
+        }
+        Ok(self.session.recover_unsettled()?)
+    }
+
+    /// Explicitly abandon uncertain exchanges; this cannot undo remote effects.
+    pub(crate) fn discard_uncertain(&mut self) -> Result<Vec<Discarded>, ForeignError> {
+        if self.state != State::Detached {
+            return Err(ForeignError::State);
+        }
+        Ok(self.session.discard_uncertain()?)
     }
 
     /// Caller asserts the old socket is closed and all foreign I/O has been
@@ -813,15 +954,25 @@ mod tests {
                 .begin_session_write(new, item.id, item.ticket, WriteKind::Publish)
                 .unwrap();
             write_packet(&mut socket, version, action_packet(action));
-            assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
+            // The peer responds before the delayed foreign write notification.
             let read = s.begin_read(new).unwrap();
             let Packet::PubRec(ack) = read_packet(&mut socket, version) else {
                 panic!("expected PUBREC")
             };
             assert_eq!(s.complete_read(read), Ok(Completion::Active));
+            s.queue_peer_event(
+                new,
+                PeerEvent::PubRec {
+                    id: ack.packet_id,
+                    reason: ack.reason_code,
+                },
+            )
+            .unwrap();
+            assert_eq!(s.process_peer_event(new), Ok(None));
+            assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
             assert!(matches!(
-                s.pubrec(new, ack.packet_id, ack.reason_code).unwrap(),
-                PubRecOutcome::PubRelReady { .. }
+                s.process_peer_event(new),
+                Ok(Some(PeerOutcome::PubRec(PubRecOutcome::PubRelReady { .. })))
             ));
             let (io, action) = s
                 .begin_session_write(new, item.id, item.ticket, WriteKind::PubRel)
@@ -833,9 +984,19 @@ mod tests {
                 panic!("expected PUBCOMP")
             };
             assert_eq!(s.complete_read(read), Ok(Completion::Active));
+            s.queue_peer_event(
+                new,
+                PeerEvent::PubComp {
+                    id: ack.packet_id,
+                    reason: ack.reason_code,
+                },
+            )
+            .unwrap();
             assert_eq!(
-                s.pubcomp(new, ack.packet_id, ack.reason_code),
-                Ok(PubCompOutcome::Completed { id: item.id })
+                s.process_peer_event(new),
+                Ok(Some(PeerOutcome::PubComp(PubCompOutcome::Completed {
+                    id: item.id
+                })))
             );
             peer.join().unwrap();
         }
@@ -910,5 +1071,200 @@ mod tests {
         assert_eq!(s.begin_read(lease), Err(ForeignError::State));
         assert_eq!(s.pop_delivery().unwrap().payload, vec![7]);
         s.acknowledge_retired(lease).unwrap();
+    }
+
+    #[test]
+    fn peer_event_waits_for_write_confirmation_and_preserves_wire_order() {
+        for version in [MqttVersion::V311, MqttVersion::V5] {
+            let mut s = ForeignSessionTransport::new(version, 2, 32).unwrap();
+            let lease = s.attach(false, version.is_v5().then_some(60)).unwrap();
+            s.accept_connack(lease, false, None).unwrap();
+            let item = s.publish(lease, "out".into(), vec![]).unwrap();
+            let (io, _) = s
+                .begin_session_write(lease, item.id, item.ticket, WriteKind::Publish)
+                .unwrap();
+            s.queue_peer_event(
+                lease,
+                PeerEvent::PubRec {
+                    id: item.id,
+                    reason: 0,
+                },
+            )
+            .unwrap();
+            s.queue_peer_event(
+                lease,
+                PeerEvent::Publish {
+                    id: 33,
+                    topic: "in".into(),
+                    payload: vec![5],
+                },
+            )
+            .unwrap();
+            assert_eq!(s.process_peer_event(lease), Ok(None));
+            assert_eq!(s.process_peer_event(lease), Ok(None));
+            assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
+            assert_eq!(
+                s.process_peer_event(lease),
+                Ok(Some(PeerOutcome::PubRec(PubRecOutcome::PubRelReady {
+                    id: item.id,
+                    ticket: item.ticket
+                })))
+            );
+            assert_eq!(
+                s.process_peer_event(lease),
+                Ok(Some(PeerOutcome::Publish(ReceiveOutcome::New)))
+            );
+            assert_eq!(s.process_peer_event(lease), Ok(None));
+            assert_eq!(s.next_inbound_ack(lease).unwrap().unwrap().id, 33);
+        }
+    }
+
+    #[test]
+    fn buffered_peer_events_are_bounded_and_fenced_on_retirement() {
+        let mut s = ForeignSessionTransport::new(MqttVersion::V311, 2, 3).unwrap();
+        let lease = s.attach(false, None).unwrap();
+        s.accept_connack(lease, false, None).unwrap();
+        let item = s.publish(lease, "x".into(), vec![]).unwrap();
+        let (io, _) = s
+            .begin_session_write(lease, item.id, item.ticket, WriteKind::Publish)
+            .unwrap();
+        s.queue_peer_event(
+            lease,
+            PeerEvent::Publish {
+                id: 2,
+                topic: "t".into(),
+                payload: vec![1, 2],
+            },
+        )
+        .unwrap();
+        s.queue_peer_event(
+            lease,
+            PeerEvent::PubRec {
+                id: item.id,
+                reason: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.queue_peer_event(
+                lease,
+                PeerEvent::PubComp {
+                    id: item.id,
+                    reason: 0
+                }
+            ),
+            Err(ForeignError::Session(SessionError::Capacity))
+        );
+        assert_eq!(s.process_peer_event(lease), Err(ForeignError::State));
+        assert!(s.peer_events.is_empty());
+        assert_eq!(s.peer_bytes, 0);
+        assert_eq!(s.complete_session_write(io, true), Ok(Completion::Retired));
+        s.acknowledge_retired(lease).unwrap();
+        let new = s.attach(false, None).unwrap();
+        assert_eq!(
+            s.accept_connack(new, true, None).unwrap(),
+            vec![ReplayItem::Publish {
+                id: item.id,
+                ticket: item.ticket,
+                dup: true
+            }]
+        );
+        assert_eq!(
+            s.queue_peer_event(
+                lease,
+                PeerEvent::PubRec {
+                    id: item.id,
+                    reason: 0
+                }
+            ),
+            Err(ForeignError::State)
+        );
+        assert_eq!(s.process_peer_event(new), Ok(None));
+        assert_eq!(
+            s.queue_peer_event(
+                new,
+                PeerEvent::Publish {
+                    id: 3,
+                    topic: "ab".into(),
+                    payload: vec![1, 2]
+                }
+            ),
+            Err(ForeignError::Session(SessionError::Capacity))
+        );
+    }
+
+    #[test]
+    fn invalid_outbound_topic_rejected_without_using_id_or_budget() {
+        let mut s = ForeignSessionTransport::new(MqttVersion::V311, 1, 4).unwrap();
+        let lease = s.attach(false, None).unwrap();
+        s.accept_connack(lease, false, None).unwrap();
+        for topic in ["", "a/+", "a/#", "bad\0topic"] {
+            assert_eq!(
+                s.publish(lease, topic.into(), vec![]),
+                Err(ForeignError::Session(SessionError::InvalidTopic))
+            );
+        }
+        let admission = s.publish(lease, "ok".into(), vec![1]).unwrap();
+        assert_eq!(admission.id, 1);
+    }
+
+    #[test]
+    fn session_loss_allows_only_explicit_detached_recovery_and_discard() {
+        let mut s = owner();
+        let first = s.attach(false, None).unwrap();
+        s.accept_connack(first, false, None).unwrap();
+        let out = s.publish(first, "x".into(), vec![1]).unwrap();
+        let (io, _) = s
+            .begin_session_write(first, out.id, out.ticket, WriteKind::Publish)
+            .unwrap();
+        s.complete_session_write(io, true).unwrap();
+        s.queue_peer_event(
+            first,
+            PeerEvent::Publish {
+                id: 5,
+                topic: "held".into(),
+                payload: vec![9],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.process_peer_event(first),
+            Ok(Some(PeerOutcome::Publish(ReceiveOutcome::New)))
+        );
+        let ack = s.next_inbound_ack(first).unwrap().unwrap();
+        let (io, _) = s
+            .begin_session_write(first, ack.id, ack.ticket, ack.kind)
+            .unwrap();
+        s.complete_session_write(io, true).unwrap();
+        assert!(matches!(s.recover_unsettled(), Err(ForeignError::State)));
+        assert_eq!(s.discard_uncertain(), Err(ForeignError::State));
+        s.begin_retirement(first).unwrap();
+        assert!(matches!(s.recover_unsettled(), Err(ForeignError::State)));
+        s.acknowledge_retired(first).unwrap();
+        let second = s.attach(false, None).unwrap();
+        assert_eq!(
+            s.accept_connack(second, false, None),
+            Err(ForeignError::Session(SessionError::SessionLost))
+        );
+        s.begin_retirement(second).unwrap();
+        s.acknowledge_retired(second).unwrap();
+        assert_eq!(
+            s.discard_uncertain(),
+            Err(ForeignError::Session(SessionError::UnresolvedInbound))
+        );
+        let (held, may_be_acknowledged) = s.recover_unsettled().unwrap().unwrap();
+        assert_eq!(held.payload, vec![9]);
+        assert!(may_be_acknowledged);
+        assert!(s.recover_unsettled().unwrap().is_none());
+        assert_eq!(
+            s.discard_uncertain().unwrap(),
+            vec![Discarded {
+                id: out.id,
+                ticket: out.ticket,
+                may_have_been_sent: true
+            }]
+        );
+        let fresh = s.attach(true, None).unwrap();
+        assert!(s.accept_connack(fresh, false, None).unwrap().is_empty());
     }
 }
