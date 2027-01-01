@@ -243,7 +243,10 @@ subject to independent protocol, storage and FFI review.
   rejected exchange, and retransmitting it could turn a rejection into a
   publication. Recovery then reports the operation through `abandon_operation`
   as `UnknownEffect` with `may_have_been_sent`; acknowledge it and reset before
-  new work. The abandoned packet identifier is never reused in that session.
+  new work. An abandoned packet identifier is quarantined: a reset alone does
+  not release it, only a CONNACK that confirms a fresh session (`Session
+  Present` false) does, so an identifier can never collide with an exchange the
+  peer may still hold.
   A lost session (`Session Present` false) or an unresolved read is likewise
   never resumed blindly. Replaying a PUBREL after an observed PUBREC stays
   unambiguous and is retransmitted normally.
@@ -282,9 +285,13 @@ subject to independent protocol, storage and FFI review.
   wire memory is bounded by 256 KiB + 256 KiB, excluding the journal, FFI,
   allocator, TLS and kernel buffers. If a frame can never be completed (the
   buffer is full and its declared length still exceeds the bytes present) the
-  driver durably fences input instead of waiting forever, and a staged
-  retransmission of an exchange the driver already holds is discarded so it
-  cannot block the acknowledgement that releases that exchange. MQTT 5 advertises both a Receive Maximum
+  driver durably fences input instead of waiting forever — including when the
+  remaining-length field itself is truncated. A retransmission of an exchange
+  the driver already holds is validated against the held copy before any
+  staging capacity is spent: a matching copy is deduplicated (no retention or
+  staging capacity used) and a mismatching copy is a protocol error that fences
+  input, so it can neither starve fresh admissions nor block the
+  acknowledgement that releases that exchange. MQTT 5 advertises both a Receive Maximum
   and a Maximum Packet Size of 256 KiB; a peer that outruns application
   acknowledgement is fenced with a durable input-loss report rather than
   silently dropped, and callers apply backpressure by not reading beyond

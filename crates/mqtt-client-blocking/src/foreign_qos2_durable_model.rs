@@ -423,6 +423,11 @@ impl DurableModel {
     /// An attempted MQTT 5 PUBLISH whose PUBREC was never durably observed may
     /// have been terminally rejected by the peer, which is then entitled to
     /// discard the exchange and treat a retransmission as a new PUBLISH.
+    /// True when an inbound exchange for `packet` is already tracked, so an
+    /// arriving copy consumes no fresh retention capacity.
+    pub(crate) fn tracks_inbound_packet(&self, packet: u16) -> bool {
+        self.inbound.iter().any(|entry| entry.packet == packet)
+    }
     pub(crate) fn unacknowledged_attempted_publish(&self) -> bool {
         self.version == Version::V5
             && self.outbound.iter().any(|entry| {
@@ -598,6 +603,12 @@ impl DurableModel {
                 };
                 if *present && (clean || !self.known_session) {
                     return Err(ModelError::Invalid);
+                }
+                if !*present {
+                    // The peer confirmed it holds no session, so identifiers
+                    // abandoned with a possible effect can no longer be live
+                    // there. A resumed or unvalidated session keeps them.
+                    self.quarantined_packets.clear();
                 }
                 if !present && self.known_session && self.broker_unresolved() {
                     self.fenced = true;
@@ -1139,6 +1150,92 @@ mod tests {
             },
         ]);
         records
+    }
+
+    #[test]
+    fn abandoned_packet_id_stays_quarantined_until_a_fresh_connack() {
+        for version in [Version::V311, Version::V5] {
+            let mut state = DurableModel::new(version, 8, 1024).unwrap();
+            let mut records = Vec::new();
+            apply(
+                &mut state,
+                &mut records,
+                Record::Connect {
+                    clean: false,
+                    expiry: (version == Version::V5).then_some(u32::MAX),
+                },
+            );
+            apply(
+                &mut state,
+                &mut records,
+                Record::Connack {
+                    present: false,
+                    expiry_override: None,
+                },
+            );
+            apply(
+                &mut state,
+                &mut records,
+                Record::Admit {
+                    operation: 1,
+                    packet: 1,
+                    topic: "out".into(),
+                    payload: vec![1],
+                },
+            );
+            apply(&mut state, &mut records, Record::BeginPublish { packet: 1 });
+            apply(&mut state, &mut records, Record::CompleteWrite);
+            // An attempted PUBLISH without a recorded PUBREC is fenced on
+            // retirement, and its identifier is quarantined once abandoned.
+            apply(&mut state, &mut records, Record::Retire);
+            if version == Version::V5 {
+                // Only MQTT 5 can terminally reject a written PUBLISH, so only
+                // there is an ambiguity to fence automatically.
+                assert!(state.is_fenced());
+            } else {
+                apply(&mut state, &mut records, Record::FenceSession);
+            }
+            apply(
+                &mut state,
+                &mut records,
+                Record::AbandonOutbound { packet: 1 },
+            );
+            apply(
+                &mut state,
+                &mut records,
+                Record::AckOutcome { operation: 1 },
+            );
+            assert_eq!(state.next_packet_id().unwrap(), 2, "{version:?}");
+            apply(&mut state, &mut records, Record::Reset);
+            assert_eq!(
+                state.next_packet_id().unwrap(),
+                2,
+                "a reset alone must not release an abandoned identifier ({version:?})"
+            );
+            apply(
+                &mut state,
+                &mut records,
+                Record::Connect {
+                    clean: true,
+                    expiry: (version == Version::V5).then_some(u32::MAX),
+                },
+            );
+            apply(
+                &mut state,
+                &mut records,
+                Record::Connack {
+                    present: false,
+                    expiry_override: None,
+                },
+            );
+            assert_eq!(
+                state.next_packet_id().unwrap(),
+                1,
+                "a validated fresh session releases the quarantine ({version:?})"
+            );
+            // The replayed prefix reproduces the same decision.
+            assert_eq!(replay(version, &records).next_packet_id().unwrap(), 1);
+        }
     }
 
     #[test]

@@ -56,9 +56,11 @@ prove a rejected exchange was retained. The exchange becomes an explicit
 unavailable for the session, and only an application acknowledgement and reset
 allow new work. A PUBREL after an observed PUBREC stays unambiguous and is
 retransmitted. Input that can never be completed because the buffer is full is
-fenced instead of waiting forever, and a staged retransmission of an exchange
-the driver already holds is discarded so it cannot block that exchange's
-acknowledgement. The append-only
+fenced instead of waiting forever, including a truncated remaining-length
+field. A retransmission of an exchange the driver already holds is validated
+against the held copy before staging: a match is deduplicated without spending
+retention or staging capacity, and a mismatch is a protocol error, so neither
+can block the acknowledgement that releases that exchange. The append-only
 adapter reserves room for cleanup and offers a
 validated read-only export for full legacy journals; it has no compaction and
 will eventually backpressure new work. These measures remain under review.

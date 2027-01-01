@@ -328,6 +328,12 @@ impl DurableWire {
                     break;
                 }
             }) else {
+                if self.buffer_is_full() {
+                    // The remaining-length field itself is incomplete and no
+                    // further byte can arrive, so waiting would stall every
+                    // pending acknowledgement forever.
+                    return self.bad_input();
+                }
                 return Ok(false);
             };
             if length_bytes > 1 && remaining < (1 << (7 * (length_bytes - 1))) {
@@ -567,6 +573,10 @@ impl DurableWire {
         Err(WireError::Wire)
     }
 
+    fn buffer_is_full(&self) -> bool {
+        self.input.len() >= MAX_WIRE
+    }
+
     fn publish_record(&self, publish: &DeferredPublish) -> Result<Record, WireError> {
         let delivery = self.store.state()?.incoming_delivery_id(publish.packet)?;
         Ok(Record::InboundPublish {
@@ -660,19 +670,33 @@ impl DurableWire {
     }
 
     fn accept_or_defer_publish(&mut self, publish: DeferredPublish) -> Result<(), WireError> {
-        let max_bytes = self.store.config()?.max_bytes;
-        let fits_empty_budget = publish
-            .topic
-            .len()
-            .checked_add(publish.payload.len())
-            .is_some_and(|bytes| bytes <= max_bytes);
-        if !fits_empty_budget {
-            // No amount of ACK or deferred draining can make this fit.
-            self.mark_input_uncertain()?;
-            return Err(WireError::Capacity);
+        let (tracked, redundant) = {
+            let state = self.store.state()?;
+            let tracked = state.tracks_inbound_packet(publish.packet);
+            let redundant = tracked
+                && state.staged_copy_is_redundant(publish.packet, &publish.topic, &publish.payload);
+            (tracked, redundant)
+        };
+        if tracked && !redundant {
+            // A copy that disagrees with the tracked exchange can never be
+            // valid, whatever the staging order, and must not consume capacity.
+            return self.bad_input();
         }
-        if !self.deferred.is_empty() {
-            return self.defer_publish(publish);
+        if !redundant {
+            let max_bytes = self.store.config()?.max_bytes;
+            let fits_empty_budget = publish
+                .topic
+                .len()
+                .checked_add(publish.payload.len())
+                .is_some_and(|bytes| bytes <= max_bytes);
+            if !fits_empty_budget {
+                // No amount of ACK or deferred draining can make this fit.
+                self.mark_input_uncertain()?;
+                return Err(WireError::Capacity);
+            }
+            if !self.deferred.is_empty() {
+                return self.defer_publish(publish);
+            }
         }
         let record = self.publish_record(&publish)?;
         match self.store.state()?.prepare(&record) {
@@ -718,6 +742,11 @@ impl DurableWire {
             Ok(value) => value,
             Err(_) => return self.bad_input(),
         }) else {
+            if self.buffer_is_full() {
+                // An incomplete remaining length at a full buffer can never be
+                // satisfied; fail closed instead of reporting no progress.
+                return self.bad_input();
+            }
             return Ok(None);
         };
         if length_bytes > 1 && remaining < (1 << (7 * (length_bytes - 1))) {
@@ -1436,7 +1465,12 @@ mod tests {
             feed(&mut w, generation, duplicate),
             WireEvent::Progress
         ));
-        assert_eq!(w.deferred.len(), 2);
+        // The tracked duplicate is validated against held state and admitted
+        // through the deduplication path, so it spends no staging capacity.
+        assert_eq!(w.deferred.len(), 1);
+        let rec = w.next_write(generation).unwrap().unwrap();
+        assert!(matches!(decode(&rec.bytes, w.version), Packet::PubRec(a) if a.packet_id == 5));
+        w.complete_write(generation, rec.id, true).unwrap();
         // The PUBREL that releases packet 5 must not wait behind the staging.
         assert!(matches!(
             feed(&mut w, generation, Packet::PubRel(SimpleAck::success(5))),
@@ -1459,6 +1493,108 @@ mod tests {
         ));
         assert!(w.deferred.is_empty());
         assert_eq!(w.state().unwrap().held_inbound_packets(), vec![6, 7]);
+    }
+
+    #[test]
+    fn incomplete_remaining_length_at_full_buffer_fences_instead_of_waiting() {
+        for version in [Version::V311, Version::V5] {
+            let dir = Dir::new();
+            let mut w = create(&dir, version);
+            let generation = connect(&mut w, false);
+            // A pending inbound acknowledgement makes next_write scan the
+            // already consumed bytes before it may emit anything.
+            assert!(matches!(
+                feed(&mut w, generation, incoming_publish(1)),
+                WireEvent::Progress
+            ));
+            // One complete frame the scan skips, then a truncated length field
+            // that no further byte can complete.
+            let mut bytes = Packet::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "in".into(),
+                packet_id: Some(8),
+                payload: vec![8u8; 32].into(),
+                properties: Properties::new(),
+            })
+            .encode(w.version)
+            .unwrap()
+            .to_vec();
+            bytes.extend(std::iter::repeat_n(0x00u8, MAX_WIRE - bytes.len() - 2));
+            bytes.extend_from_slice(&[0x30, 0x80]);
+            assert_eq!(bytes.len(), MAX_WIRE);
+
+            // With one byte of room left the same prefix is merely incomplete:
+            // the scan waits for more input instead of reporting an error.
+            let read = w.begin_read(generation).unwrap();
+            w.complete_read(generation, read, &bytes[..bytes.len() - 1])
+                .unwrap();
+            assert!(w.next_write(generation).unwrap().is_none());
+            assert!(!w.state().unwrap().input_uncertain());
+
+            let read = w.begin_read(generation).unwrap();
+            w.complete_read(generation, read, &bytes[bytes.len() - 1..])
+                .unwrap();
+            assert_eq!(w.input_remaining(generation).unwrap(), 0);
+            assert!(matches!(w.next_write(generation), Err(WireError::Wire)));
+            assert!(w.state().unwrap().input_uncertain());
+            assert!(w.state().unwrap().is_fenced());
+        }
+    }
+
+    #[test]
+    fn duplicate_copies_are_validated_before_they_spend_staging_capacity() {
+        let dir = Dir::new();
+        let mut cfg = config(Version::V311);
+        cfg.max_in_flight = 1;
+        let mut w = DurableWire::new(DurableStore::create_new(&dir.file(), cfg).unwrap()).unwrap();
+        let generation = connect(&mut w, false);
+        assert!(matches!(
+            feed(&mut w, generation, incoming_publish(5)),
+            WireEvent::Progress
+        ));
+        let rec = w.next_write(generation).unwrap().unwrap();
+        w.complete_write(generation, rec.id, true).unwrap();
+        // Retention is full, so a fresh message stages instead of being lost.
+        assert!(matches!(
+            feed(&mut w, generation, incoming_publish(6)),
+            WireEvent::Progress
+        ));
+        assert_eq!(w.deferred.len(), 1);
+        // A matching retransmission is deduplicated without touching staging.
+        let matching = Packet::Publish(PublishPacket {
+            dup: true,
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            topic: "in".into(),
+            packet_id: Some(5),
+            payload: vec![5u8].into(),
+            properties: Properties::new(),
+        });
+        assert!(matches!(
+            feed(&mut w, generation, matching),
+            WireEvent::Progress
+        ));
+        assert_eq!(w.deferred.len(), 1);
+        let rec = w.next_write(generation).unwrap().unwrap();
+        assert!(matches!(decode(&rec.bytes, w.version), Packet::PubRec(a) if a.packet_id == 5));
+        w.complete_write(generation, rec.id, true).unwrap();
+        // A copy that disagrees with the tracked exchange can never be valid.
+        let mismatched = Packet::Publish(PublishPacket {
+            dup: true,
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            topic: "in".into(),
+            packet_id: Some(5),
+            payload: vec![0xEE].into(),
+            properties: Properties::new(),
+        });
+        let bytes = mismatched.encode(w.version).unwrap();
+        let read = w.begin_read(generation).unwrap();
+        w.complete_read(generation, read, &bytes).unwrap();
+        assert!(matches!(w.poll(generation), Err(WireError::Wire)));
+        assert!(w.state().unwrap().input_uncertain());
     }
 
     #[test]
@@ -1623,10 +1759,18 @@ mod tests {
                 may_have_been_sent: true
             })
         );
+        // Until the peer confirms a fresh session the identifier stays
+        // quarantined, so it cannot be handed to a new exchange.
+        assert_ne!(w.state().unwrap().next_packet_id().unwrap(), 1);
         w.acknowledge_outcome(1).unwrap();
         // Recovery already fenced the owner; only the reset remains.
         w.reset_uncertain().unwrap();
         assert!(!w.state().unwrap().is_fenced());
+        assert_ne!(
+            w.state().unwrap().next_packet_id().unwrap(),
+            1,
+            "a reset alone must not release an abandoned identifier"
+        );
 
         // Only after an explicit reset can a fresh session carry new work.
         let generation = connect(&mut w, false);
@@ -1635,7 +1779,7 @@ mod tests {
         let retry = w.next_write(generation).unwrap().unwrap();
         assert!(matches!(
             decode(&retry.bytes, w.version),
-            Packet::Publish(p) if !p.dup && p.packet_id == Some(2)
+            Packet::Publish(p) if !p.dup && p.packet_id == Some(1)
         ));
     }
 
