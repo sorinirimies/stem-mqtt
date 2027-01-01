@@ -169,16 +169,19 @@ must validate the actual endpoint, TLS certificate and transport itself.
    read or unprocessed/invalid bytes may require an explicit uncertain reset.
    If CONNECT was issued but its CONNACK was not reconciled, a reset is always
    required: a later Session Present could refer to a different broker session.
-4. Drain `poll_retired` before reattaching. If an event cannot be reconciled,
-   `recover_unprocessed` transfers it to the caller and requires an explicit
-   reset. `recover_unsettled` **destructively removes** one held inbound message;
-   after taking any message, resuming the old session is forbidden. Drain all
-   held inbound messages with `recover_unsettled`, then call `discard_uncertain`
-   before reattaching. Its return contains **all** outstanding outbound
-   operations, including never-attempted ones; `may_have_been_sent` distinguishes
-   possible remote effects. Neither recovery report undoes effects or proves
-   delivery. Without a reset, Session Present must confirm a retained broker
-   session before exchanges can resume.
+4. Drain `poll_retired` in order. Then choose one path:
+   - **Resume:** If reconciliation succeeds and no reset is required, reattach
+     with the same identity and clean start disabled. Resume exchanges only
+     when the broker confirms Session Present. Do not call the recovery or
+     discard methods on this path.
+   - **Reset:** If required or deliberately abandoning the session, transfer
+     unreconciled events with `recover_unprocessed`. Drain all held inbound
+     messages with `recover_unsettled`. Taking even one message permanently
+     prevents resumption. Then call `discard_uncertain`; it returns **all**
+     abandoned outbound operations, including never-attempted ones.
+     `may_have_been_sent` flags possible remote effects, not confirmed delivery.
+     Use clean start or a fresh client identity as appropriate. The broker must
+     confirm a fresh session (Session Present false) after reset.
 
 Up to 16 sessions are admitted per loaded facade library. `max_bytes` is an
 independent limit on each of three logical budgets: outbound messages, held or
