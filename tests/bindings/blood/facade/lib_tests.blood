@@ -1376,3 +1376,109 @@ test "custom transport bridge rejects unsolicited inbound QoS2" {
         assert(f_BridgeClient_take_write(bridge)? is .None)
     }
 }
+
+// A real loopback peer runs on this Blood thread while the native client
+// operation runs on its Rust-owned task. Read one byte at a time so that
+// successive frames cannot be accidentally consumed together.
+priv fn reliability_frame(sock: std.os.Fd, v5: bool) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_CodecError } {
+    let poll = std.sys.Poll.open()?
+    defer close_codec_poll_quiet(mut poll)
+    std.sys.Poll.register(mut poll, sock.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let wire = Vec.new<u8>()
+    let input = std.bytes.Bytes.with_capacity(1u64)
+    for _ in 0..4096u64 {
+        assert(codec_recv(sock, mut poll, mut input, 1u64)? == 1)
+        wire.push(input.view_of()[input.len() - 1u64])
+        if f_codec_decode_packet(wire, v5, 4096u32)? is .Some(_) { return wire }
+    }
+    assert(false)
+    wire
+}
+
+priv fn reliability_send(sock: std.os.Fd, raw: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(sock, raw)?
+}
+
+priv fn reliability_first_qos2(move sock: std.os.Fd, connecting: Object_ClientOperation) needs { std.sys.Net, std.sys.Poll, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { std.sys.IoError, UniffiError, Error_CodecError, Error_FacadeError } {
+    defer std.sys.Net.close_quiet(move sock)
+    let connect = reliability_frame(sock, false)?
+    assert(connect.view_of()[0] == 16u8)
+    reliability_send(sock, [32u8, 2u8, 0u8, 0u8])?
+    let .Some(connected) = f_ClientOperation_wait(connecting, 2000u32)? else { assert(false); return }
+    assert(connected is .V_Connected)
+    reliability_send(sock, [52u8, 6u8, 0u8, 1u8, 116u8, 0u8, 7u8, 120u8])?
+    let pubrec = reliability_frame(sock, false)?
+    assert(pubrec.len() == 4 && pubrec.view_of()[0] == 80u8 && pubrec.view_of()[3] == 7u8)
+}
+
+test "resumed MQTT 3.1.1 session retains inbound QoS2 across sockets" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let options = f_client_options("127.0.0.1", port, "blood-resume-qos2", false, 4u32)?
+        options.f_clean_start = false
+        let client = f_Client_with_options(options)?
+        defer close_client_quiet(move client)
+        f_Client_enable_message_queue(client, 4u32)?
+        let connecting = f_Client_start_connect(client)?
+        defer close_operation_quiet(move connecting)
+        let sock = std.sys.Net.accept(listener)?
+        reliability_first_qos2(move sock, connecting)?
+        let disconnected = false
+        for _ in 0..200u64 {
+            if !f_Client_is_connected(client)? { disconnected = true; break }
+            let _none = f_Client_next_message(client, 10u32)?
+        }
+        assert(disconnected)
+        let reconnecting = f_Client_start_connect(client)?
+        defer close_operation_quiet(move reconnecting)
+        let resumed = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move resumed)
+        let connect2 = reliability_frame(resumed, false)?
+        assert(connect2.view_of()[0] == 16u8)
+        reliability_send(resumed, [32u8, 2u8, 1u8, 0u8])?
+        let .Some(reconnected) = f_ClientOperation_wait(reconnecting, 2000u32)? else { assert(false); return }
+        assert(reconnected is .V_Connected)
+        reliability_send(resumed, [98u8, 2u8, 0u8, 7u8])?
+        let pubcomp = reliability_frame(resumed, false)?
+        assert(pubcomp.len() == 4 && pubcomp.view_of()[0] == 112u8 && pubcomp.view_of()[3] == 7u8)
+        let .Some(message) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(message.f_topic == "t" && message.f_payload.len() == 1 && message.f_payload.view_of()[0] == 120u8)
+        assert(f_Client_next_message(client, 10u32)? is .None)
+    }
+}
+
+test "MQTT 5 unsubscribe rejection crosses the Blood boundary" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = f_Client_new("127.0.0.1", port, "blood-unsub-reject", true, 4u32)?
+        defer close_client_quiet(move client)
+        let connecting = f_Client_start_connect(client)?
+        defer close_operation_quiet(move connecting)
+        let sock = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move sock)
+        let connect = reliability_frame(sock, true)?
+        assert(connect.view_of()[0] == 16u8)
+        reliability_send(sock, [32u8, 3u8, 0u8, 0u8, 0u8])?
+        let .Some(connected) = f_ClientOperation_wait(connecting, 2000u32)? else { assert(false); return }
+        assert(connected is .V_Connected)
+        let unsub = f_Client_start_unsubscribe(client, "blocked")?
+        defer close_operation_quiet(move unsub)
+        let frame = reliability_frame(sock, true)?
+        assert(frame.view_of()[0] == 162u8)
+        let id_hi = frame.view_of()[2]; let id_lo = frame.view_of()[3]
+        reliability_send(sock, [176u8, 4u8, id_hi, id_lo, 0u8, 135u8])?
+        let denied = try { let _result = f_ClientOperation_wait(unsub, 2000u32)?; false } catch {
+            Error_FacadeError { value } => match value {
+                .V_Client { message: _ } => true
+                .V_InvalidQos { message: _ } => false
+                .V_Broker { message: _ } => false
+            }
+            UniffiError { .. } => false
+        }
+        assert(denied)
+    }
+}

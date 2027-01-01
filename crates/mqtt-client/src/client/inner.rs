@@ -42,6 +42,15 @@ pub(super) struct Delivery {
 
 pub(super) type ListenerSlot = Arc<Delivery>;
 
+/// Inbound QoS 2 state belongs to the broker session, not a TCP connection.
+/// The generation fences late packets from an old read task after reconnect.
+#[derive(Default)]
+pub(super) struct IncomingSession {
+    pub generation: Arc<()>,
+    pub held: HashMap<u16, MqttMessage>,
+    pub held_bytes: usize,
+}
+
 /// Everything about one live connection: the write half, in-flight
 /// operations awaiting a broker ack, the registered listener, and the
 /// background tasks (read loop, keep-alive) that keep it all moving.
@@ -53,7 +62,8 @@ pub(super) struct Inner {
     /// QoS 2 PUBLISHes received from the broker, held until the matching
     /// PUBREL arrives (MQTT-5.0 §4.3.3): dedups redelivery and defers
     /// handing the message to the listener until the handshake completes.
-    pub incoming_qos2: Mutex<HashMap<u16, MqttMessage>>,
+    pub incoming_qos2: Arc<Mutex<IncomingSession>>,
+    pub incoming_generation: Arc<()>,
     listener: ListenerSlot,
     pub connected: AtomicBool,
     pub read_task: AsyncMutex<Option<JoinHandle<()>>>,
@@ -76,12 +86,18 @@ impl Inner {
         listener: ListenerSlot,
         operation_timeout: Duration,
     ) -> Self {
+        let incoming_generation = Arc::new(());
+        let incoming_qos2 = Arc::new(Mutex::new(IncomingSession {
+            generation: incoming_generation.clone(),
+            ..IncomingSession::default()
+        }));
         Inner {
             version,
             writer: AsyncMutex::new(Some(writer)),
             next_packet_id: AtomicU16::new(1),
             pending: Mutex::new(HashMap::new()),
-            incoming_qos2: Mutex::new(HashMap::new()),
+            incoming_qos2,
+            incoming_generation,
             listener,
             connected: AtomicBool::new(true),
             read_task: AsyncMutex::new(None),

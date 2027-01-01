@@ -31,6 +31,9 @@ use crate::support::LockExt;
 /// Most inbound QoS 2 PUBLISHes (awaiting PUBREL) held at once. A broker that
 /// never sends PUBREL would otherwise grow this map without bound.
 const MAX_INCOMING_QOS2: usize = 1024;
+/// Logical topic and payload bytes retained while awaiting PUBREL. This is not
+/// a total allocation bound; decoder, metadata and delivery copies are separate.
+const MAX_INCOMING_QOS2_BYTES: usize = 16 * 1024 * 1024;
 
 /// Build the CONNECT packet body for a [`ConnectOptions`].
 pub(super) fn build_connect_packet(options: &ConnectOptions) -> ConnectPacket {
@@ -226,16 +229,28 @@ pub(super) async fn handle_incoming(inner: &Arc<Inner>, packet: Packet) -> bool 
                 }
                 (QoS::ExactlyOnce, Some(id)) => {
                     {
-                        let mut held = inner.incoming_qos2.lock_safe();
-                        if held.len() >= MAX_INCOMING_QOS2 && !held.contains_key(&id) {
-                            drop(held);
-                            finish_disconnected(
-                                inner,
-                                "broker exceeded the inbound QoS 2 limit".into(),
-                            );
+                        let mut session = inner.incoming_qos2.lock_safe();
+                        if !Arc::ptr_eq(&session.generation, &inner.incoming_generation)
+                            || !inner.is_connected()
+                        {
                             return false;
                         }
-                        held.insert(id, message);
+                        if !session.held.contains_key(&id) {
+                            let bytes = message.topic.len().saturating_add(message.payload.len());
+                            if session.held.len() >= MAX_INCOMING_QOS2
+                                || bytes
+                                    > MAX_INCOMING_QOS2_BYTES.saturating_sub(session.held_bytes)
+                            {
+                                drop(session);
+                                finish_disconnected(
+                                    inner,
+                                    "broker exceeded the inbound QoS 2 limit".into(),
+                                );
+                                return false;
+                            }
+                            session.held_bytes += bytes;
+                            session.held.insert(id, message);
+                        }
                     }
                     let _ = send_packet(inner, &Packet::PubRec(SimpleAck::success(id))).await;
                 }
@@ -245,7 +260,19 @@ pub(super) async fn handle_incoming(inner: &Arc<Inner>, packet: Packet) -> bool 
             true
         }
         Packet::PubRel(ack) => {
-            let message = inner.incoming_qos2.lock_safe().remove(&ack.packet_id);
+            let message = {
+                let mut session = inner.incoming_qos2.lock_safe();
+                if !Arc::ptr_eq(&session.generation, &inner.incoming_generation)
+                    || !inner.is_connected()
+                {
+                    return false;
+                }
+                let message = session.held.remove(&ack.packet_id);
+                if let Some(message) = &message {
+                    session.held_bytes -= message.topic.len() + message.payload.len();
+                }
+                message
+            };
             if let Some(message) = message {
                 deliver(inner, message);
             }
@@ -311,7 +338,17 @@ mod tests {
     use crate::protocol::publish::PublishPacket;
 
     fn inner() -> Arc<Inner> {
-        let (a, _b) = tokio::io::duplex(1 << 16);
+        let (a, mut peer) = tokio::io::duplex(1 << 16);
+        // Drain acknowledgements until the client side closes so that these
+        // tests exercise inbound state rather than a disconnected writer.
+        tokio::spawn(async move {
+            let mut buf = [0; 1024];
+            while let Ok(n) = peer.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
         let transport: Box<dyn Transport> = Box::new(a);
         let (_r, w) = tokio::io::split(transport);
         let slot: ListenerSlot = Arc::default();
@@ -344,12 +381,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inbound_qos2_byte_limit_fails_closed_without_replacing_held_work() {
+        let inner = inner();
+        assert!(handle_incoming(&inner, qos2(5)).await);
+        let Packet::Publish(mut oversized) = qos2(6) else {
+            unreachable!()
+        };
+        oversized.payload = Bytes::from(vec![0; MAX_INCOMING_QOS2_BYTES]);
+        assert!(!handle_incoming(&inner, Packet::Publish(oversized)).await);
+        let session = inner.incoming_qos2.lock_safe();
+        assert_eq!(session.held.len(), 1);
+        assert_eq!(session.held_bytes, 2);
+        assert!(session.held.contains_key(&5));
+        assert!(!inner.is_connected());
+    }
+
+    #[tokio::test]
+    async fn stale_connection_cannot_mutate_reused_session_ids() {
+        let old = inner();
+        let new = inner();
+        let old_generation = old.incoming_generation.clone();
+        {
+            let mut session = old.incoming_qos2.lock_safe();
+            session.generation = new.incoming_generation.clone();
+        }
+        assert!(!Arc::ptr_eq(&old_generation, &new.incoming_generation));
+        assert!(!handle_incoming(&old, qos2(5)).await);
+        assert!(old.incoming_qos2.lock_safe().held.is_empty());
+        {
+            let mut session = old.incoming_qos2.lock_safe();
+            session.held.insert(
+                5,
+                MqttMessage::from(&match qos2(5) {
+                    Packet::Publish(p) => p,
+                    _ => unreachable!(),
+                }),
+            );
+            session.held_bytes = 2;
+        }
+        assert!(!handle_incoming(&old, Packet::PubRel(SimpleAck::success(5))).await);
+        assert!(old.incoming_qos2.lock_safe().held.contains_key(&5));
+    }
+
+    #[tokio::test]
+    async fn qos2_duplicate_does_not_replace_original_message() {
+        let inner = inner();
+        assert!(handle_incoming(&inner, qos2(5)).await);
+        let Packet::Publish(mut duplicate) = qos2(5) else {
+            unreachable!()
+        };
+        duplicate.payload = Bytes::from_static(b"different");
+        assert!(handle_incoming(&inner, Packet::Publish(duplicate)).await);
+        let session = inner.incoming_qos2.lock_safe();
+        assert_eq!(session.held[&5].payload, b"x");
+        assert_eq!(session.held_bytes, 2);
+    }
+
+    #[tokio::test]
     async fn pubrel_releases_a_held_qos2_slot() {
         let inner = inner();
         assert!(handle_incoming(&inner, qos2(5)).await);
-        assert_eq!(inner.incoming_qos2.lock_safe().len(), 1);
+        assert_eq!(inner.incoming_qos2.lock_safe().held.len(), 1);
         let rel = Packet::PubRel(SimpleAck::success(5));
         assert!(handle_incoming(&inner, rel).await);
-        assert!(inner.incoming_qos2.lock_safe().is_empty());
+        assert!(inner.incoming_qos2.lock_safe().held.is_empty());
     }
 }

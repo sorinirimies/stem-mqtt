@@ -51,7 +51,7 @@ use crate::protocol::{
 };
 use crate::support::{LockExt, guard_callback};
 
-use inner::{Delivery, Inner, ListenerSlot, unexpected};
+use inner::{Delivery, IncomingSession, Inner, ListenerSlot, unexpected};
 use io::{
     build_connect_packet, exchange, exchange_with_retry, keepalive_loop, read_loop,
     read_one_packet, send_packet,
@@ -107,6 +107,8 @@ struct ClientShared {
     /// this client ever creates, so registering it never races with
     /// `connect()` and it survives reconnects.
     delivery: ListenerSlot,
+    /// Bounded inbound QoS 2 state preserved only across a resumed session.
+    incoming_qos2: Arc<Mutex<IncomingSession>>,
     /// Topic filters this client is currently subscribed to, tracked
     /// client-side (the broker doesn't tell us this) so the reconnect
     /// supervisor can replay them after re-establishing the connection.
@@ -180,6 +182,7 @@ impl MqttClient {
                 queued_auth: Arc::new(crate::decision_queue::DecisionQueue::default()),
                 next_auth_attempt: AtomicU64::new(0),
                 delivery: Arc::new(Delivery::default()),
+                incoming_qos2: Arc::new(Mutex::new(IncomingSession::default())),
                 subscriptions: Mutex::new(HashMap::new()),
                 auth_hooks: Mutex::new(AuthHooks::default()),
                 auth_callback_slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -473,7 +476,19 @@ impl MqttClient {
         })
         .await?;
         match response {
-            Packet::UnsubAck(_) => {
+            Packet::UnsubAck(ack) => {
+                if inner.version.is_v5() {
+                    let [reason] = ack.reason_codes.as_slice() else {
+                        return Err(MqttError::MalformedPacket(
+                            "UNSUBACK must contain exactly one reason code".into(),
+                        ));
+                    };
+                    if !matches!(*reason, 0x00 | 0x11) {
+                        return Err(MqttError::Session(format!(
+                            "UNSUBSCRIBE rejected by broker: reason code 0x{reason:02X}"
+                        )));
+                    }
+                }
                 self.shared.subscriptions.lock_safe().remove(&topic_filter);
                 Ok(())
             }
@@ -925,6 +940,17 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
             )));
         }
 
+        if connack.session_present && options.clean_start {
+            return Err(MqttError::MalformedPacket(
+                "CONNACK session present is invalid for a clean start".into(),
+            ));
+        }
+        if connack.session_present && options.client_id.is_empty() {
+            return Err(MqttError::MalformedPacket(
+                "cannot resume a session without a stable client id".into(),
+            ));
+        }
+
         match (
             options.auth_method.as_deref(),
             connack.properties.checked_auth()?,
@@ -985,12 +1011,14 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
             guard.take();
         }
 
-        let inner = Arc::new(Inner::new(
+        let mut inner = Inner::new(
             options.version,
             writer,
             shared.delivery.clone(),
             options.operation_timeout(),
-        ));
+        );
+        inner.incoming_qos2 = shared.incoming_qos2.clone();
+        let inner = Arc::new(inner);
 
         // Reserve the new task slots before taking the synchronous generation
         // gate. Disconnect/drop can invalidate until the exact activation point.
@@ -1004,6 +1032,14 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
                 return Err(MqttError::ConnectionRefused(
                     "connection attempt cancelled".into(),
                 ));
+            }
+            {
+                let mut session = shared.incoming_qos2.lock_safe();
+                if !connack.session_present {
+                    session.held.clear();
+                    session.held_bytes = 0;
+                }
+                session.generation = inner.incoming_generation.clone();
             }
             *read_slot = Some(tokio::spawn(read_loop(
                 inner.clone(),
