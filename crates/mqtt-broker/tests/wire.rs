@@ -420,9 +420,15 @@ async fn event_listener_sees_connect_publish_and_disconnect() {
     .await
     .expect("events");
     let got = events.0.lock().unwrap().clone();
-    assert!(got.contains(&"connected:ev".to_string()), "{got:?}");
-    assert!(got.contains(&"published:ev:e/1".to_string()), "{got:?}");
-    assert!(got.contains(&"disconnected:ev".to_string()), "{got:?}");
+    assert!(got.iter().any(|event| event == "connected:ev"), "{got:?}");
+    assert!(
+        got.iter().any(|event| event == "published:ev:e/1"),
+        "{got:?}"
+    );
+    assert!(
+        got.iter().any(|event| event == "disconnected:ev"),
+        "{got:?}"
+    );
     b.stop().await.unwrap();
 }
 
