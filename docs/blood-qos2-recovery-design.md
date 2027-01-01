@@ -94,10 +94,16 @@ transferable across processes or loaded-library instances. A scripted loopback
 TCP peer exercises a foreign-owned socket's outbound reconnect, a PUBREC
 arriving before write notification, and the QoS 2 handshake for both MQTT versions.
 
+A narrow input stage now accepts read-ticket-fenced bytes, caps its byte
+buffer at 256 KiB, and frames a restricted QoS 2 subset in order. It rejects
+unsupported packet kinds and properties rather than claiming full MQTT
+coverage; fragmented, pipelined and malformed input are tested. Undecoded
+bytes at retirement force an explicit uncertain reset. This does not implement
+CONNECT/CONNACK processing, full validation, a write-byte queue, or a driver.
+
 This prototype **does not own, close, or cancel the foreign socket** and cannot
-verify the caller's acknowledgement. It does not yet carry bytes or impose a
-transport byte-queue budget, perform production framing, authenticate a peer,
-start a worker, or expose anything to Blood. The loopback peer is scripted and
+verify the caller's acknowledgement. It does not yet perform production
+framing, authenticate a peer, start a worker, or expose anything to Blood. The loopback peer is scripted and
 is not an actual Blood or broker integration test. Queue limits count logical
 content, not total allocation, wire framing, copies, or foreign-owned buffers.
 A caller that acknowledges while an old foreign write can still execute

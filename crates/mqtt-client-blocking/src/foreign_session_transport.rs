@@ -1,9 +1,10 @@
 //! Private staging for a foreign-owned transport retirement barrier.
 //!
-//! This has no FFI or wire adapter. The caller must serialize access, close the
-//! old transport, and truthfully acknowledge that no external I/O can continue.
-//! Tickets fence stale completions but cannot prevent a foreign caller from
-//! writing bytes it already pulled to an old socket.
+//! This has a narrow QoS 2 input framing stage but no complete MQTT driver or
+//! FFI. The caller must serialize access, close the old transport, and
+//! truthfully acknowledge that no external I/O can continue. Tickets fence
+//! stale completions but cannot prevent a foreign caller from writing bytes it
+//! already pulled to an old socket.
 
 use crate::{
     MqttVersion,
@@ -13,7 +14,10 @@ use crate::{
         Ticket, WriteKind,
     },
 };
+use bytes::BytesMut;
 use std::collections::VecDeque;
+
+const MAX_WIRE_INPUT: usize = 262_144;
 
 /// Validated framing and MQTT property checks remain the driver's responsibility.
 /// Events are queued in wire order and must not contain topic-alias references.
@@ -100,6 +104,7 @@ pub(crate) enum ForeignError {
     Busy,
     Outstanding,
     Exhausted,
+    Wire,
 }
 
 impl From<SessionError> for ForeignError {
@@ -123,6 +128,8 @@ enum State {
 /// has stopped; the application must close and join it before acknowledgement.
 pub(crate) struct ForeignSessionTransport {
     session: SessionClient,
+    version: MqttVersion,
+    wire_input: BytesMut,
     state: State,
     generation: u64,
     next_id: u64,
@@ -145,6 +152,8 @@ impl ForeignSessionTransport {
     ) -> Result<Self, SessionError> {
         Ok(Self {
             session: SessionClient::new(version, max_in_flight, max_bytes)?,
+            version,
+            wire_input: BytesMut::new(),
             state: State::Detached,
             generation: 0,
             next_id: 0,
@@ -321,11 +330,123 @@ impl ForeignSessionTransport {
         }
     }
 
+    /// Complete a registered read and retain the returned bytes. The entire
+    /// chunk is accepted or the generation is fenced with unknown effect.
+    /// A zero-length chunk does not itself signal EOF.
+    pub(crate) fn finish_read_bytes(
+        &mut self,
+        io: IoTicket,
+        bytes: &[u8],
+    ) -> Result<Completion, ForeignError> {
+        let completion = self.complete_read(io)?;
+        if completion == Completion::Retired {
+            return Ok(completion);
+        }
+        if self
+            .wire_input
+            .len()
+            .checked_add(bytes.len())
+            .is_none_or(|n| n > MAX_WIRE_INPUT)
+        {
+            self.peer_uncertain = true;
+            self.begin_retirement(io.lease)?;
+            return Err(SessionError::Capacity.into());
+        }
+        self.wire_input.extend_from_slice(bytes);
+        Ok(completion)
+    }
+
+    fn wire_failure<T>(&mut self, lease: ForeignLease) -> Result<T, ForeignError> {
+        self.peer_uncertain = true;
+        self.begin_retirement(lease)?;
+        Err(ForeignError::Wire)
+    }
+
+    /// Decode one supported QoS 2 frame and enqueue it in receive order.
+    /// A complete CONNECT/CONNACK, other packet kinds, MQTT 5 properties,
+    /// topic aliases, and retained messages are deliberately unsupported.
+    /// Such packets fence this private stage rather than being ignored.
+    pub(crate) fn queue_one_wire_frame(
+        &mut self,
+        lease: ForeignLease,
+    ) -> Result<bool, ForeignError> {
+        use mqtt_proto::{QoS, packet::Packet, varint::peek_varint};
+        self.require_active(lease)?;
+        if self.wire_input.is_empty() {
+            return Ok(false);
+        }
+        let Some((remaining, length_bytes)) = (match peek_varint(&self.wire_input[1..]) {
+            Ok(value) => value,
+            Err(_) => return self.wire_failure(lease),
+        }) else {
+            return Ok(false);
+        };
+        if length_bytes > 1 && remaining < (1 << (7 * (length_bytes - 1))) {
+            return self.wire_failure(lease);
+        }
+        let header = 1 + length_bytes;
+        let total = header + remaining as usize;
+        if total > MAX_WIRE_INPUT {
+            return self.wire_failure(lease);
+        }
+        if self.wire_input.len() < total {
+            return Ok(false);
+        }
+        let packet_type = self.wire_input[0] >> 4;
+        if matches!(packet_type, 5..=7) {
+            let body = &self.wire_input[header..total];
+            // SimpleAck's general parser permits trailing bytes, so enforce
+            // the supported exact body shape before parsing.
+            let exact = if self.version.is_v5() {
+                body.len() == 2 || body.len() == 3 || (body.len() == 4 && body[3] == 0)
+            } else {
+                body.len() == 2
+            };
+            if !exact {
+                return self.wire_failure(lease);
+            }
+        }
+        let packet =
+            match Packet::decode_with_limit(&mut self.wire_input, self.version, MAX_WIRE_INPUT) {
+                Ok(Some(packet)) => packet,
+                _ => return self.wire_failure(lease),
+            };
+        let event = match packet {
+            Packet::Publish(p)
+                if p.qos == QoS::ExactlyOnce && !p.retain && p.properties.0.is_empty() =>
+            {
+                let Some(id) = p.packet_id else {
+                    return self.wire_failure(lease);
+                };
+                PeerEvent::Publish {
+                    id,
+                    topic: p.topic,
+                    payload: p.payload.to_vec(),
+                }
+            }
+            Packet::PubRec(a) if a.properties.0.is_empty() => PeerEvent::PubRec {
+                id: a.packet_id,
+                reason: a.reason_code,
+            },
+            Packet::PubRel(a) if a.properties.0.is_empty() => PeerEvent::PubRel {
+                id: a.packet_id,
+                reason: a.reason_code,
+            },
+            Packet::PubComp(a) if a.properties.0.is_empty() => PeerEvent::PubComp {
+                id: a.packet_id,
+                reason: a.reason_code,
+            },
+            _ => return self.wire_failure(lease),
+        };
+        self.queue_peer_event(lease, event)?;
+        Ok(true)
+    }
+
     /// Queue a decoded peer event before applying it. Count and logical bytes
     /// have their own bounds, in addition to the session's message budgets.
     /// A frame which cannot be retained fences the generation; it is never
     /// silently dropped while the connection remains active.
-    pub(crate) fn queue_peer_event(
+    fn queue_peer_event(
         &mut self,
         lease: ForeignLease,
         event: PeerEvent,
@@ -500,7 +621,7 @@ impl ForeignSessionTransport {
         Ok(completion)
     }
 
-    pub(crate) fn complete_read(&mut self, io: IoTicket) -> Result<Completion, ForeignError> {
+    fn complete_read(&mut self, io: IoTicket) -> Result<Completion, ForeignError> {
         if io.direction != Direction::Read {
             return Err(ForeignError::State);
         }
@@ -518,6 +639,12 @@ impl ForeignSessionTransport {
         self.require_active(lease)?;
         self.session.begin_retirement(lease.session)?;
         self.state = State::Retiring(lease);
+        if !self.wire_input.is_empty() {
+            // Without a complete decoded packet we cannot infer what the peer
+            // already sent. Do not silently resume after discarding bytes.
+            self.peer_uncertain = true;
+            self.wire_input.clear();
+        }
         // Already-received packets remain ordered and must be reconciled or
         // explicitly recovered before a new transport may replay anything.
         Ok(())
@@ -876,6 +1003,21 @@ mod tests {
         fn write_packet(stream: &mut TcpStream, version: MqttVersion, packet: Packet) {
             stream.write_all(&packet.encode(version).unwrap()).unwrap();
         }
+        fn read_and_queue(
+            owner: &mut ForeignSessionTransport,
+            lease: ForeignLease,
+            stream: &mut TcpStream,
+        ) {
+            loop {
+                let mut byte = [0];
+                let read = owner.begin_read(lease).unwrap();
+                stream.read_exact(&mut byte).unwrap();
+                assert_eq!(owner.finish_read_bytes(read, &byte), Ok(Completion::Active));
+                if owner.queue_one_wire_frame(lease).unwrap() {
+                    break;
+                }
+            }
+        }
         fn connect(version: MqttVersion) -> Packet {
             let mut properties = Properties::new();
             if version == MqttVersion::V5 {
@@ -1021,19 +1163,7 @@ mod tests {
                 .unwrap();
             write_packet(&mut socket, version, action_packet(action));
             // The peer responds before the delayed foreign write notification.
-            let read = s.begin_read(new).unwrap();
-            let Packet::PubRec(ack) = read_packet(&mut socket, version) else {
-                panic!("expected PUBREC")
-            };
-            assert_eq!(s.complete_read(read), Ok(Completion::Active));
-            s.queue_peer_event(
-                new,
-                PeerEvent::PubRec {
-                    id: ack.packet_id,
-                    reason: ack.reason_code,
-                },
-            )
-            .unwrap();
+            read_and_queue(&mut s, new, &mut socket);
             assert_eq!(s.process_peer_event(new), Ok(None));
             assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
             assert!(matches!(
@@ -1045,19 +1175,7 @@ mod tests {
                 .unwrap();
             write_packet(&mut socket, version, action_packet(action));
             assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
-            let read = s.begin_read(new).unwrap();
-            let Packet::PubComp(ack) = read_packet(&mut socket, version) else {
-                panic!("expected PUBCOMP")
-            };
-            assert_eq!(s.complete_read(read), Ok(Completion::Active));
-            s.queue_peer_event(
-                new,
-                PeerEvent::PubComp {
-                    id: ack.packet_id,
-                    reason: ack.reason_code,
-                },
-            )
-            .unwrap();
+            read_and_queue(&mut s, new, &mut socket);
             assert_eq!(
                 s.process_peer_event(new),
                 Ok(Some(PeerOutcome::PubComp(PubCompOutcome::Completed {
@@ -1401,6 +1519,133 @@ mod tests {
                 ticket: b.ticket,
                 dup: true
             }]
+        );
+    }
+
+    #[test]
+    fn foreign_wire_fragments_and_pipelines_reconcile_before_replay() {
+        use bytes::Bytes;
+        use mqtt_proto::{
+            QoS, ack::SimpleAck, packet::Packet, properties::Properties, publish::PublishPacket,
+        };
+        for version in [MqttVersion::V311, MqttVersion::V5] {
+            let mut s = ForeignSessionTransport::new(version, 4, 1024).unwrap();
+            let expiry = version.is_v5().then_some(60);
+            let lease = s.attach(false, expiry).unwrap();
+            s.accept_connack(lease, false, None).unwrap();
+            let a = s.publish(lease, "out".into(), vec![]).unwrap();
+            let (io, _) = s
+                .begin_session_write(lease, a.id, a.ticket, WriteKind::Publish)
+                .unwrap();
+            s.complete_session_write(io, true).unwrap();
+            let b = s.publish(lease, "other".into(), vec![]).unwrap();
+            let (write, _) = s
+                .begin_session_write(lease, b.id, b.ticket, WriteKind::Publish)
+                .unwrap();
+            let ack = SimpleAck {
+                packet_id: a.id,
+                reason_code: if version.is_v5() { 0x87 } else { 0 },
+                properties: Properties::new(),
+            };
+            let mut frame = Packet::PubRec(ack).encode(version).unwrap().to_vec();
+            let publish = Packet::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "in".into(),
+                packet_id: Some(19),
+                payload: Bytes::from_static(b"wire"),
+                properties: Properties::new(),
+            })
+            .encode(version)
+            .unwrap();
+            let first = frame.remove(0);
+            let read = s.begin_read(lease).unwrap();
+            assert_eq!(s.finish_read_bytes(read, &[first]), Ok(Completion::Active));
+            assert_eq!(s.queue_one_wire_frame(lease), Ok(false));
+            frame.extend_from_slice(&publish);
+            let read = s.begin_read(lease).unwrap();
+            assert_eq!(s.finish_read_bytes(read, &frame), Ok(Completion::Active));
+            assert_eq!(s.queue_one_wire_frame(lease), Ok(true));
+            assert_eq!(s.queue_one_wire_frame(lease), Ok(true));
+            assert_eq!(s.queue_one_wire_frame(lease), Ok(false));
+            assert_eq!(s.process_peer_event(lease), Ok(None));
+            assert_eq!(
+                s.complete_session_write(write, false),
+                Ok(Completion::Retired)
+            );
+            s.acknowledge_retired(lease).unwrap();
+            assert_eq!(s.attach(false, expiry), Err(ForeignError::Outstanding));
+            let first_outcome = s.process_retired_peer_event().unwrap().unwrap();
+            if version.is_v5() {
+                assert_eq!(
+                    first_outcome,
+                    PeerOutcome::PubRec(PubRecOutcome::Rejected {
+                        id: a.id,
+                        reason: 0x87
+                    })
+                );
+            } else {
+                assert_eq!(
+                    first_outcome,
+                    PeerOutcome::PubRec(PubRecOutcome::PubRelReady {
+                        id: a.id,
+                        ticket: a.ticket
+                    })
+                );
+            }
+            assert_eq!(
+                s.process_retired_peer_event(),
+                Ok(Some(PeerOutcome::Publish(ReceiveOutcome::New)))
+            );
+            let new = s.attach(false, expiry).unwrap();
+            let replay = s.accept_connack(new, true, None).unwrap();
+            assert!(replay.iter().any(
+                |entry| matches!(entry, ReplayItem::Publish { id, dup: true, .. } if *id == b.id)
+            ));
+            if version.is_v5() {
+                assert!(
+                    !replay.iter().any(
+                        |entry| matches!(entry, ReplayItem::Publish { id, .. } if *id == a.id)
+                    )
+                );
+            } else {
+                assert!(
+                    replay
+                        .iter()
+                        .any(|entry| matches!(entry, ReplayItem::PubRel { id, .. } if *id == a.id))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_wire_invalid_or_undecoded_bytes_force_uncertain_reset() {
+        let mut s = owner();
+        let lease = s.attach(false, None).unwrap();
+        s.accept_connack(lease, false, None).unwrap();
+        let read = s.begin_read(lease).unwrap();
+        // 3.1.1 PUBREC with forbidden trailing body byte.
+        s.finish_read_bytes(read, &[0x50, 0x03, 0, 1, 0]).unwrap();
+        assert_eq!(s.queue_one_wire_frame(lease), Err(ForeignError::Wire));
+        s.acknowledge_retired(lease).unwrap();
+        assert_eq!(s.attach(false, None), Err(ForeignError::Outstanding));
+        s.discard_uncertain().unwrap();
+        let next = s.attach(true, None).unwrap();
+        s.accept_connack(next, false, None).unwrap();
+        let read = s.begin_read(next).unwrap();
+        s.finish_read_bytes(read, &[0x50]).unwrap();
+        assert_eq!(s.queue_one_wire_frame(next), Ok(false));
+        s.begin_retirement(next).unwrap();
+        s.acknowledge_retired(next).unwrap();
+        assert_eq!(s.attach(false, None), Err(ForeignError::Outstanding));
+        s.discard_uncertain().unwrap();
+        let next = s.attach(true, None).unwrap();
+        s.accept_connack(next, false, None).unwrap();
+        let read = s.begin_read(next).unwrap();
+        assert_eq!(
+            s.finish_read_bytes(read, &vec![0; MAX_WIRE_INPUT + 1]),
+            Err(ForeignError::Session(SessionError::Capacity))
         );
     }
 }
