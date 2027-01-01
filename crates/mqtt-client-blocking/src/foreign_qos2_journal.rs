@@ -43,6 +43,8 @@ pub(crate) enum JournalError {
     Permissions,
     #[error("journal path must be absolute")]
     InvalidPath,
+    #[error("journal final path component must not be a symbolic link")]
+    Symlink,
 }
 
 /// The lock is held on `file` for this value's entire lifetime. `records` are
@@ -137,6 +139,12 @@ impl Journal {
     ) -> Result<(Self, Vec<Vec<u8>>), JournalError> {
         if !path.is_absolute() {
             return Err(JournalError::InvalidPath);
+        }
+        // The parent directory barrier must cover the file's actual directory
+        // entry, not a symlink located in a different directory. The caller's
+        // exclusive no-replacement contract also covers this check/open gap.
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(JournalError::Symlink);
         }
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         file.try_lock().map_err(|error| match error {
@@ -556,6 +564,26 @@ mod tests {
                 assert!(records.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn recovery_rejects_final_symlink_into_another_directory() {
+        let dir = TestDir::new();
+        let config = dir.0.join("config");
+        let data = dir.0.join("data");
+        fs::create_dir(&config).unwrap();
+        fs::create_dir(&data).unwrap();
+        let direct = data.join("journal");
+        let mut journal = Journal::create_new(&direct).unwrap();
+        journal.append(b"retained").unwrap();
+        drop(journal);
+        let before = fs::read(&direct).unwrap();
+        let link = config.join("current");
+        std::os::unix::fs::symlink(&direct, &link).unwrap();
+        assert!(matches!(recover(&link), Err(JournalError::Symlink)));
+        assert_eq!(fs::read(&direct).unwrap(), before);
+        let (_, records) = recover(&direct).unwrap();
+        assert_eq!(records, [b"retained".to_vec()]);
     }
 
     #[test]

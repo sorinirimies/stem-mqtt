@@ -8,8 +8,11 @@ claim of crash recovery.
 
 A private, Linux-only append-only journal experiment exists in
 `foreign_qos2_journal.rs`; it is not wired to the session, not exposed to Blood,
-and has no compaction. Journal paths must be absolute. First creation is
-exclusive and uses mode 0600 (subject to umask); owner read/write and no
+and has no compaction. Journal paths must be absolute and their final
+component must be a direct file, not a symbolic link. The deployment must
+prevent concurrent path replacement (the preliminary symlink check is not a
+race-resistant security boundary). First creation is exclusive and uses mode
+0600 (subject to umask); owner read/write and no
 group/world access are checked before writing. Recovery is a separate
 open-existing operation that never creates a missing file. An incomplete first
 creation fails closed. Under the exclusive lock, recovery validates the file,
