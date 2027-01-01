@@ -62,6 +62,33 @@ count/byte exhaustion, disconnect/reconnect with Session Present both true and
 false, session reset, real MQTT 3.1.1/5 brokers, and the actual Blood FFI. None
 of these tests alone establishes a crash-durability or total-memory guarantee.
 
+## Foreign I/O retirement barrier prototype
+
+`crates/mqtt-client-blocking/src/foreign_session_transport.rs` is a private,
+unwired control-thread prototype. It couples the existing QoS 2 model's lease
+lifecycle to one registered foreign read and one registered foreign write.
+Each receives a non-reused operation ticket. Starting retirement fences new
+operations, and a completion after fencing is explicitly marked retired and
+must not be applied to session state. Retirement remains blocked until both
+registered operations have completed; only an explicit caller acknowledgement
+permits a new generation. Stale and duplicate tickets cannot release a newer
+operation. QoS 2 frame-write authorizations are paired with the external write
+ticket; failed or partial writes fence the generation and late completions do
+not confirm the model. Inbound deliveries remain budgeted by the existing
+model. Tests cover ambiguous outbound replay, duplicate inbound packets,
+capacity denial, session loss, ticket and generation exhaustion, and stale
+completions. A scripted loopback TCP peer exercises a foreign-owned socket's
+outbound reconnect and QoS 2 handshake for both MQTT versions.
+
+This prototype **does not own, close, or cancel the foreign socket** and cannot
+verify the caller's acknowledgement. It does not yet carry bytes or impose a
+transport byte-queue budget, perform production framing, authenticate a peer,
+start a worker, or expose anything to Blood. The loopback peer is scripted and
+is not an actual Blood or broker integration test. A caller that acknowledges while an old foreign write can still execute
+can corrupt either stream; actual close-and-join semantics and a reviewed
+foreign API contract remain mandatory. The `BridgeClient` QoS 2 guard is
+unchanged.
+
 ## Official-source check and first stage
 
 On this development run, the official OASIS Standard HTML sources were fetched

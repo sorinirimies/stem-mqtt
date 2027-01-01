@@ -31,6 +31,10 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+// Staged foreign I/O retirement barrier; not wired to the legacy client or FFI.
+#[allow(dead_code)]
+mod foreign_session_transport;
+
 // Staged internal model, deliberately not wired to the legacy client or FFI.
 #[allow(dead_code)]
 mod qos2_session;

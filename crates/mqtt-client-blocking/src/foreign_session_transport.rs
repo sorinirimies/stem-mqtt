@@ -1,0 +1,847 @@
+//! Private staging for a foreign-owned transport retirement barrier.
+//!
+//! This has no FFI or wire adapter. The caller must serialize access, close the
+//! old transport, and truthfully acknowledge that no external I/O can continue.
+//! Tickets fence stale completions but cannot prevent a foreign caller from
+//! writing bytes it already pulled to an old socket.
+
+use crate::{
+    MqttVersion,
+    qos2_session::{
+        AckReady, Admission, InboundMessage, Lease, PubCompOutcome, PubRecOutcome, ReceiveOutcome,
+        ReleaseOutcome, ReplayItem, SendAction, SessionClient, SessionError, Ticket, WriteKind,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ForeignLease {
+    generation: u64,
+    session: Lease,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Read,
+    Write,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IoTicket {
+    lease: ForeignLease,
+    id: u64,
+    direction: Direction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Completion {
+    /// A current-generation completion may be considered by the driver.
+    Active,
+    /// The generation was fenced. The completion must not enter the model.
+    Retired,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ForeignError {
+    Session(SessionError),
+    State,
+    Busy,
+    Outstanding,
+    Exhausted,
+}
+
+impl From<SessionError> for ForeignError {
+    fn from(value: SessionError) -> Self {
+        Self::Session(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Detached,
+    Active(ForeignLease),
+    Retiring(ForeignLease),
+}
+
+/// One control-thread owner. The external transport is *not* owned here.
+///
+/// At most one read and one write may be registered. A registered operation
+/// remains outstanding until its exact ticket completes, even after fencing.
+/// A dropped caller or timed-out operation is not evidence that foreign I/O
+/// has stopped; the application must close and join it before acknowledgement.
+pub(crate) struct ForeignSessionTransport {
+    session: SessionClient,
+    state: State,
+    generation: u64,
+    next_id: u64,
+    read: Option<IoTicket>,
+    write: Option<IoTicket>,
+    session_write: Option<(IoTicket, u16, Ticket, WriteKind)>,
+}
+
+impl ForeignSessionTransport {
+    pub(crate) fn new(
+        version: MqttVersion,
+        max_in_flight: usize,
+        max_bytes: usize,
+    ) -> Result<Self, SessionError> {
+        Ok(Self {
+            session: SessionClient::new(version, max_in_flight, max_bytes)?,
+            state: State::Detached,
+            generation: 0,
+            next_id: 0,
+            read: None,
+            write: None,
+            session_write: None,
+        })
+    }
+
+    pub(crate) fn attach(
+        &mut self,
+        clean_start: bool,
+        expiry: Option<u32>,
+    ) -> Result<ForeignLease, ForeignError> {
+        if self.state != State::Detached {
+            return Err(ForeignError::State);
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(ForeignError::Exhausted)?;
+        let session = self
+            .session
+            .begin_transport_with_expiry(clean_start, expiry)?;
+        let lease = ForeignLease {
+            generation,
+            session,
+        };
+        self.generation = generation;
+        self.state = State::Active(lease);
+        Ok(lease)
+    }
+
+    pub(crate) fn accept_connack(
+        &mut self,
+        lease: ForeignLease,
+        present: bool,
+        expiry: Option<u32>,
+    ) -> Result<Vec<ReplayItem>, ForeignError> {
+        self.require_active(lease)?;
+        Ok(self
+            .session
+            .accept_connack_with_expiry(lease.session, present, expiry)?)
+    }
+
+    fn require_active(&self, lease: ForeignLease) -> Result<(), ForeignError> {
+        if self.state == State::Active(lease) {
+            Ok(())
+        } else {
+            Err(ForeignError::State)
+        }
+    }
+
+    /// Register before transferring any operation or bytes to foreign code.
+    fn begin_io(
+        &mut self,
+        lease: ForeignLease,
+        direction: Direction,
+    ) -> Result<IoTicket, ForeignError> {
+        self.require_active(lease)?;
+        let slot = match direction {
+            Direction::Read => &mut self.read,
+            Direction::Write => &mut self.write,
+        };
+        if slot.is_some() {
+            return Err(ForeignError::Busy);
+        }
+        let id = self.next_id.checked_add(1).ok_or(ForeignError::Exhausted)?;
+        let ticket = IoTicket {
+            lease,
+            id,
+            direction,
+        };
+        self.next_id = id;
+        *slot = Some(ticket);
+        Ok(ticket)
+    }
+
+    pub(crate) fn begin_read(&mut self, lease: ForeignLease) -> Result<IoTicket, ForeignError> {
+        self.begin_io(lease, Direction::Read)
+    }
+
+    pub(crate) fn publish(
+        &mut self,
+        lease: ForeignLease,
+        topic: String,
+        payload: Vec<u8>,
+    ) -> Result<Admission, ForeignError> {
+        self.require_active(lease)?;
+        Ok(self.session.publish(lease.session, topic, payload)?)
+    }
+
+    /// Atomically register one foreign write and authorize its QoS 2 frame.
+    /// From this point the remote effect is uncertain until confirmed.
+    pub(crate) fn begin_session_write(
+        &mut self,
+        lease: ForeignLease,
+        id: u16,
+        exchange: Ticket,
+        kind: WriteKind,
+    ) -> Result<(IoTicket, SendAction), ForeignError> {
+        let io = self.begin_io(lease, Direction::Write)?;
+        match self.session.begin_write(lease.session, id, exchange, kind) {
+            Ok(action) => {
+                self.session_write = Some((io, id, exchange, kind));
+                Ok((io, action))
+            }
+            Err(error) => {
+                self.write = None;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Confirm only a fully accepted frame. A failed or partial write fences
+    /// the generation, because its external effect cannot be rolled back.
+    /// The caller still has to close and join the foreign transport.
+    pub(crate) fn complete_session_write(
+        &mut self,
+        io: IoTicket,
+        full_frame_accepted: bool,
+    ) -> Result<Completion, ForeignError> {
+        let Some((expected, id, exchange, kind)) = self.session_write else {
+            return Err(ForeignError::State);
+        };
+        if io != expected {
+            return Err(ForeignError::State);
+        }
+        if !full_frame_accepted && self.state == State::Active(io.lease) {
+            self.begin_retirement(io.lease)?;
+        }
+        let completion = self.complete_io(io)?;
+        if completion == Completion::Active
+            && let Err(error) = self
+                .session
+                .write_complete(io.lease.session, id, exchange, kind)
+        {
+            self.begin_retirement(io.lease)?;
+            self.session_write = None;
+            return Err(error.into());
+        }
+        self.session_write = None;
+        Ok(completion)
+    }
+
+    /// A received frame that cannot be accepted must not be silently skipped.
+    fn received<T>(
+        &mut self,
+        lease: ForeignLease,
+        result: Result<T, SessionError>,
+    ) -> Result<T, ForeignError> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                self.begin_retirement(lease)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    pub(crate) fn receive_publish(
+        &mut self,
+        lease: ForeignLease,
+        id: u16,
+        topic: String,
+        payload: Vec<u8>,
+    ) -> Result<ReceiveOutcome, ForeignError> {
+        self.require_active(lease)?;
+        let result = self
+            .session
+            .receive_publish(lease.session, id, topic, payload);
+        self.received(lease, result)
+    }
+
+    pub(crate) fn receive_pubrel(
+        &mut self,
+        lease: ForeignLease,
+        id: u16,
+        reason: u8,
+    ) -> Result<ReleaseOutcome, ForeignError> {
+        self.require_active(lease)?;
+        let result = self.session.receive_pubrel(lease.session, id, reason);
+        self.received(lease, result)
+    }
+
+    pub(crate) fn next_inbound_ack(
+        &self,
+        lease: ForeignLease,
+    ) -> Result<Option<AckReady>, ForeignError> {
+        self.require_active(lease)?;
+        Ok(self.session.next_inbound_ack(lease.session)?)
+    }
+
+    pub(crate) fn pop_delivery(&mut self) -> Option<InboundMessage> {
+        self.session.pop_delivery()
+    }
+
+    pub(crate) fn pubrec(
+        &mut self,
+        lease: ForeignLease,
+        id: u16,
+        reason: u8,
+    ) -> Result<PubRecOutcome, ForeignError> {
+        self.require_active(lease)?;
+        let result = self.session.pubrec(lease.session, id, reason);
+        self.received(lease, result)
+    }
+
+    pub(crate) fn pubcomp(
+        &mut self,
+        lease: ForeignLease,
+        id: u16,
+        reason: u8,
+    ) -> Result<PubCompOutcome, ForeignError> {
+        self.require_active(lease)?;
+        let result = self.session.pubcomp(lease.session, id, reason);
+        self.received(lease, result)
+    }
+
+    /// A timeout is not completion: call this only after external I/O has
+    /// stopped. A fenced completion is consumed but must not be applied.
+    fn complete_io(&mut self, ticket: IoTicket) -> Result<Completion, ForeignError> {
+        let completion = match self.state {
+            State::Active(lease) if lease == ticket.lease => Completion::Active,
+            State::Retiring(lease) if lease == ticket.lease => Completion::Retired,
+            _ => return Err(ForeignError::State),
+        };
+        let slot = match ticket.direction {
+            Direction::Read => &mut self.read,
+            Direction::Write => &mut self.write,
+        };
+        if *slot != Some(ticket) {
+            return Err(ForeignError::State);
+        }
+        *slot = None;
+        Ok(completion)
+    }
+
+    pub(crate) fn complete_read(&mut self, io: IoTicket) -> Result<Completion, ForeignError> {
+        if io.direction != Direction::Read {
+            return Err(ForeignError::State);
+        }
+        self.complete_io(io)
+    }
+
+    pub(crate) fn begin_retirement(&mut self, lease: ForeignLease) -> Result<(), ForeignError> {
+        self.require_active(lease)?;
+        self.session.begin_retirement(lease.session)?;
+        self.state = State::Retiring(lease);
+        Ok(())
+    }
+
+    /// Caller asserts the old socket is closed and all foreign I/O has been
+    /// joined. Ticket accounting cannot independently verify this assertion.
+    pub(crate) fn acknowledge_retired(&mut self, lease: ForeignLease) -> Result<(), ForeignError> {
+        if self.state != State::Retiring(lease) {
+            return Err(ForeignError::State);
+        }
+        if self.read.is_some() || self.write.is_some() {
+            return Err(ForeignError::Outstanding);
+        }
+        self.session.retirement_complete(lease.session)?;
+        self.state = State::Detached;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner() -> ForeignSessionTransport {
+        ForeignSessionTransport::new(MqttVersion::V311, 8, 1024).unwrap()
+    }
+
+    #[test]
+    fn pending_foreign_io_fences_retirement_and_stale_completion() {
+        let mut s = owner();
+        let old = s.attach(false, None).unwrap();
+        s.accept_connack(old, false, None).unwrap();
+        let read = s.begin_io(old, Direction::Read).unwrap();
+        let write = s.begin_io(old, Direction::Write).unwrap();
+        assert_eq!(s.begin_io(old, Direction::Read), Err(ForeignError::Busy));
+        s.begin_retirement(old).unwrap();
+        assert_eq!(s.begin_io(old, Direction::Write), Err(ForeignError::State));
+        assert_eq!(s.acknowledge_retired(old), Err(ForeignError::Outstanding));
+        assert_eq!(s.complete_io(read), Ok(Completion::Retired));
+        assert_eq!(s.acknowledge_retired(old), Err(ForeignError::Outstanding));
+        assert_eq!(s.complete_io(write), Ok(Completion::Retired));
+        s.acknowledge_retired(old).unwrap();
+        let new = s.attach(false, None).unwrap();
+        assert_ne!(old, new);
+        let next = s.begin_io(new, Direction::Read).unwrap();
+        assert_eq!(s.complete_io(read), Err(ForeignError::State));
+        assert_eq!(s.complete_io(next), Ok(Completion::Active));
+        assert_eq!(s.complete_io(next), Err(ForeignError::State));
+    }
+
+    #[test]
+    fn retirement_must_be_explicit_and_never_implicitly_reattaches() {
+        let mut s = owner();
+        let old = s.attach(false, None).unwrap();
+        assert_eq!(s.attach(false, None), Err(ForeignError::State));
+        s.begin_retirement(old).unwrap();
+        assert_eq!(s.attach(false, None), Err(ForeignError::State));
+        s.acknowledge_retired(old).unwrap();
+        assert!(s.attach(false, None).is_ok());
+    }
+
+    #[test]
+    fn exhausted_ticket_does_not_consume_a_slot() {
+        let mut s = owner();
+        let lease = s.attach(false, None).unwrap();
+        s.next_id = u64::MAX;
+        assert_eq!(
+            s.begin_io(lease, Direction::Read),
+            Err(ForeignError::Exhausted)
+        );
+        s.begin_retirement(lease).unwrap();
+        assert_eq!(s.acknowledge_retired(lease), Ok(()));
+    }
+
+    #[test]
+    fn stale_wrong_and_duplicate_tickets_cannot_release_another_slot() {
+        let mut s = owner();
+        let lease = s.attach(false, None).unwrap();
+        let first = s.begin_io(lease, Direction::Write).unwrap();
+        assert_eq!(s.complete_io(first), Ok(Completion::Active));
+        let second = s.begin_io(lease, Direction::Write).unwrap();
+        assert_eq!(s.complete_io(first), Err(ForeignError::State));
+        s.begin_retirement(lease).unwrap();
+        assert_eq!(s.acknowledge_retired(lease), Err(ForeignError::Outstanding));
+        assert_eq!(s.complete_io(second), Ok(Completion::Retired));
+        assert_eq!(s.acknowledge_retired(lease), Ok(()));
+    }
+
+    #[test]
+    fn ambiguous_write_is_replayed_only_after_explicit_retirement() {
+        use crate::qos2_session::{ReplayItem, SendAction, WriteKind};
+        let mut s = owner();
+        let old = s.attach(false, None).unwrap();
+        s.accept_connack(old, false, None).unwrap();
+        let admission = s
+            .session
+            .publish(old.session, "sensors/x".into(), vec![1, 2])
+            .unwrap();
+        let io = s.begin_io(old, Direction::Write).unwrap();
+        let action = s
+            .session
+            .begin_write(
+                old.session,
+                admission.id,
+                admission.ticket,
+                WriteKind::Publish,
+            )
+            .unwrap();
+        assert!(matches!(action, SendAction::Publish { dup: false, .. }));
+        // A timeout cannot release a still-running foreign operation.
+        s.begin_retirement(old).unwrap();
+        assert_eq!(s.acknowledge_retired(old), Err(ForeignError::Outstanding));
+        assert_eq!(s.attach(false, None), Err(ForeignError::State));
+        assert_eq!(s.complete_io(io), Ok(Completion::Retired));
+        s.acknowledge_retired(old).unwrap();
+        let new = s.attach(false, None).unwrap();
+        let replay = s.accept_connack(new, true, None).unwrap();
+        assert_eq!(
+            replay,
+            vec![ReplayItem::Publish {
+                id: admission.id,
+                ticket: admission.ticket,
+                dup: true
+            }]
+        );
+        assert_eq!(s.complete_io(io), Err(ForeignError::State));
+    }
+
+    #[test]
+    fn session_loss_does_not_silently_replay_ambiguous_write() {
+        use crate::qos2_session::WriteKind;
+        let mut s = owner();
+        let old = s.attach(false, None).unwrap();
+        s.accept_connack(old, false, None).unwrap();
+        let item = s.session.publish(old.session, "x".into(), vec![3]).unwrap();
+        let io = s.begin_io(old, Direction::Write).unwrap();
+        s.session
+            .begin_write(old.session, item.id, item.ticket, WriteKind::Publish)
+            .unwrap();
+        s.begin_retirement(old).unwrap();
+        s.complete_io(io).unwrap();
+        s.acknowledge_retired(old).unwrap();
+        let new = s.attach(false, None).unwrap();
+        assert_eq!(
+            s.accept_connack(new, false, None),
+            Err(ForeignError::Session(SessionError::SessionLost))
+        );
+    }
+
+    #[test]
+    fn generation_exhaustion_leaves_transport_detached() {
+        let mut s = owner();
+        s.generation = u64::MAX;
+        assert_eq!(s.attach(false, None), Err(ForeignError::Exhausted));
+        assert_eq!(s.state, State::Detached);
+    }
+
+    #[test]
+    fn mqtt5_retains_only_with_explicit_expiry_and_confirmed_resume() {
+        use crate::qos2_session::{ReplayItem, WriteKind};
+        let mut s = ForeignSessionTransport::new(MqttVersion::V5, 1, 16).unwrap();
+        let old = s.attach(false, Some(60)).unwrap();
+        s.accept_connack(old, false, None).unwrap();
+        let item = s.session.publish(old.session, "x".into(), vec![7]).unwrap();
+        let io = s.begin_io(old, Direction::Write).unwrap();
+        s.session
+            .begin_write(old.session, item.id, item.ticket, WriteKind::Publish)
+            .unwrap();
+        s.begin_retirement(old).unwrap();
+        assert_eq!(s.complete_io(io), Ok(Completion::Retired));
+        s.acknowledge_retired(old).unwrap();
+        let resumed = s.attach(false, Some(60)).unwrap();
+        assert_eq!(
+            s.accept_connack(resumed, true, None).unwrap(),
+            vec![ReplayItem::Publish {
+                id: item.id,
+                ticket: item.ticket,
+                dup: true
+            }]
+        );
+    }
+
+    #[test]
+    fn partial_foreign_write_fences_and_is_never_confirmed() {
+        use crate::qos2_session::{ReplayItem, WriteKind};
+        let mut s = owner();
+        let lease = s.attach(false, None).unwrap();
+        s.accept_connack(lease, false, None).unwrap();
+        let item = s.publish(lease, "x".into(), vec![9]).unwrap();
+        let (io, _) = s
+            .begin_session_write(lease, item.id, item.ticket, WriteKind::Publish)
+            .unwrap();
+        assert_eq!(s.complete_session_write(io, false), Ok(Completion::Retired));
+        assert_eq!(s.begin_read(lease), Err(ForeignError::State));
+        s.acknowledge_retired(lease).unwrap();
+        let new = s.attach(false, None).unwrap();
+        assert_eq!(
+            s.accept_connack(new, true, None).unwrap(),
+            vec![ReplayItem::Publish {
+                id: item.id,
+                ticket: item.ticket,
+                dup: true,
+            }]
+        );
+        assert_eq!(s.complete_session_write(io, true), Err(ForeignError::State));
+    }
+
+    #[test]
+    fn failed_authorization_releases_io_slot_without_marking_sent() {
+        use crate::qos2_session::{ReplayItem, WriteKind};
+        let mut s = owner();
+        let lease = s.attach(false, None).unwrap();
+        s.accept_connack(lease, false, None).unwrap();
+        let item = s.publish(lease, "x".into(), vec![]).unwrap();
+        assert!(matches!(
+            s.begin_session_write(
+                lease,
+                item.id.wrapping_add(1),
+                item.ticket,
+                WriteKind::Publish
+            ),
+            Err(ForeignError::Session(SessionError::UnknownPacket))
+        ));
+        s.begin_retirement(lease).unwrap();
+        s.acknowledge_retired(lease).unwrap();
+        let new = s.attach(false, None).unwrap();
+        assert_eq!(
+            s.accept_connack(new, true, None).unwrap(),
+            vec![ReplayItem::Publish {
+                id: item.id,
+                ticket: item.ticket,
+                dup: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn foreign_owned_tcp_replays_ambiguous_publish_after_retirement() {
+        use bytes::{Bytes, BytesMut};
+        use mqtt_proto::{
+            QoS,
+            ack::SimpleAck,
+            connect::{ConnAckPacket, ConnectPacket, ConnectReasonCode},
+            packet::Packet,
+            properties::{Properties, Property},
+            publish::PublishPacket,
+        };
+        use std::{
+            io::{Read, Write},
+            net::{Shutdown, TcpListener, TcpStream},
+            thread,
+            time::Duration,
+        };
+
+        fn read_packet(stream: &mut TcpStream, version: MqttVersion) -> Packet {
+            let mut input = BytesMut::new();
+            loop {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                input.extend_from_slice(&byte);
+                if let Some(packet) = Packet::decode(&mut input, version).unwrap() {
+                    return packet;
+                }
+            }
+        }
+        fn write_packet(stream: &mut TcpStream, version: MqttVersion, packet: Packet) {
+            stream.write_all(&packet.encode(version).unwrap()).unwrap();
+        }
+        fn connect(version: MqttVersion) -> Packet {
+            let mut properties = Properties::new();
+            if version == MqttVersion::V5 {
+                properties.push(Property::SessionExpiryInterval(60));
+            }
+            Packet::Connect(ConnectPacket {
+                version,
+                client_id: "foreign-test".into(),
+                clean_start: false,
+                keep_alive: 30,
+                username: None,
+                password: None,
+                will: None,
+                properties,
+            })
+        }
+        fn connack(present: bool) -> Packet {
+            Packet::ConnAck(ConnAckPacket {
+                session_present: present,
+                reason_code: ConnectReasonCode::SUCCESS,
+                properties: Properties::new(),
+            })
+        }
+        fn action_packet(action: SendAction) -> Packet {
+            match action {
+                SendAction::Publish {
+                    id,
+                    dup,
+                    topic,
+                    payload,
+                    ..
+                } => Packet::Publish(PublishPacket {
+                    dup,
+                    qos: QoS::ExactlyOnce,
+                    retain: false,
+                    topic,
+                    packet_id: Some(id),
+                    payload: Bytes::from(payload),
+                    properties: Properties::new(),
+                }),
+                SendAction::PubRel { id, .. } => Packet::PubRel(SimpleAck::success(id)),
+                _ => panic!("unexpected action"),
+            }
+        }
+        for version in [MqttVersion::V311, MqttVersion::V5] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+            let peer = thread::spawn(move || {
+                let (mut first, _) = listener.accept().unwrap();
+                first
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                assert!(matches!(
+                    read_packet(&mut first, version),
+                    Packet::Connect(_)
+                ));
+                write_packet(&mut first, version, connack(false));
+                let Packet::Publish(initial) = read_packet(&mut first, version) else {
+                    panic!("expected PUBLISH")
+                };
+                assert!(!initial.dup);
+                let id = initial.packet_id.unwrap();
+                seen_tx.send(()).unwrap();
+                drop(first);
+                let (mut second, _) = listener.accept().unwrap();
+                second
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                assert!(matches!(
+                    read_packet(&mut second, version),
+                    Packet::Connect(_)
+                ));
+                write_packet(&mut second, version, connack(true));
+                let Packet::Publish(resent) = read_packet(&mut second, version) else {
+                    panic!("expected replay")
+                };
+                assert!(resent.dup);
+                assert_eq!(resent.packet_id, Some(id));
+                assert_eq!(resent.payload, initial.payload);
+                write_packet(&mut second, version, Packet::PubRec(SimpleAck::success(id)));
+                assert!(
+                    matches!(read_packet(&mut second, version), Packet::PubRel(ack) if ack.packet_id == id)
+                );
+                write_packet(
+                    &mut second,
+                    version,
+                    Packet::PubComp(SimpleAck::success(id)),
+                );
+            });
+            let mut s = ForeignSessionTransport::new(version, 4, 1024).unwrap();
+            let expiry = (version == MqttVersion::V5).then_some(60);
+            let old = s.attach(false, expiry).unwrap();
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let ticket = s.begin_io(old, Direction::Write).unwrap();
+            write_packet(&mut socket, version, connect(version));
+            assert_eq!(s.complete_io(ticket), Ok(Completion::Active));
+            let ticket = s.begin_read(old).unwrap();
+            assert!(
+                matches!(read_packet(&mut socket, version), Packet::ConnAck(ack) if !ack.session_present)
+            );
+            assert_eq!(s.complete_read(ticket), Ok(Completion::Active));
+            s.accept_connack(old, false, None).unwrap();
+            let item = s.publish(old, "sensors/x".into(), vec![1, 2, 3]).unwrap();
+            let (io, action) = s
+                .begin_session_write(old, item.id, item.ticket, WriteKind::Publish)
+                .unwrap();
+            write_packet(&mut socket, version, action_packet(action));
+            // The peer confirms receipt; the foreign completion is delayed.
+            seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            s.begin_retirement(old).unwrap();
+            assert_eq!(s.acknowledge_retired(old), Err(ForeignError::Outstanding));
+            socket.shutdown(Shutdown::Both).unwrap();
+            drop(socket);
+            assert_eq!(s.complete_session_write(io, true), Ok(Completion::Retired));
+            s.acknowledge_retired(old).unwrap();
+            let new = s.attach(false, expiry).unwrap();
+            let mut socket = TcpStream::connect(address).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let ticket = s.begin_io(new, Direction::Write).unwrap();
+            write_packet(&mut socket, version, connect(version));
+            assert_eq!(s.complete_io(ticket), Ok(Completion::Active));
+            let ticket = s.begin_read(new).unwrap();
+            assert!(
+                matches!(read_packet(&mut socket, version), Packet::ConnAck(ack) if ack.session_present)
+            );
+            assert_eq!(s.complete_read(ticket), Ok(Completion::Active));
+            assert_eq!(
+                s.accept_connack(new, true, None).unwrap(),
+                vec![ReplayItem::Publish {
+                    id: item.id,
+                    ticket: item.ticket,
+                    dup: true
+                }]
+            );
+            let (io, action) = s
+                .begin_session_write(new, item.id, item.ticket, WriteKind::Publish)
+                .unwrap();
+            write_packet(&mut socket, version, action_packet(action));
+            assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
+            let read = s.begin_read(new).unwrap();
+            let Packet::PubRec(ack) = read_packet(&mut socket, version) else {
+                panic!("expected PUBREC")
+            };
+            assert_eq!(s.complete_read(read), Ok(Completion::Active));
+            assert!(matches!(
+                s.pubrec(new, ack.packet_id, ack.reason_code).unwrap(),
+                PubRecOutcome::PubRelReady { .. }
+            ));
+            let (io, action) = s
+                .begin_session_write(new, item.id, item.ticket, WriteKind::PubRel)
+                .unwrap();
+            write_packet(&mut socket, version, action_packet(action));
+            assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
+            let read = s.begin_read(new).unwrap();
+            let Packet::PubComp(ack) = read_packet(&mut socket, version) else {
+                panic!("expected PUBCOMP")
+            };
+            assert_eq!(s.complete_read(read), Ok(Completion::Active));
+            assert_eq!(
+                s.pubcomp(new, ack.packet_id, ack.reason_code),
+                Ok(PubCompOutcome::Completed { id: item.id })
+            );
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn inbound_duplicates_reserve_once_and_survive_foreign_retirement() {
+        let mut s = owner();
+        let first = s.attach(false, None).unwrap();
+        s.accept_connack(first, false, None).unwrap();
+        assert_eq!(
+            s.receive_publish(first, 9, "t".into(), vec![1]),
+            Ok(ReceiveOutcome::New)
+        );
+        let ack = s.next_inbound_ack(first).unwrap().unwrap();
+        let (io, _) = s
+            .begin_session_write(first, ack.id, ack.ticket, ack.kind)
+            .unwrap();
+        s.begin_retirement(first).unwrap();
+        assert_eq!(s.complete_session_write(io, true), Ok(Completion::Retired));
+        s.acknowledge_retired(first).unwrap();
+        let second = s.attach(false, None).unwrap();
+        s.accept_connack(second, true, None).unwrap();
+        assert_eq!(
+            s.receive_publish(second, 9, "different".into(), vec![2]),
+            Ok(ReceiveOutcome::Duplicate)
+        );
+        let ack = s.next_inbound_ack(second).unwrap().unwrap();
+        let (io, _) = s
+            .begin_session_write(second, ack.id, ack.ticket, ack.kind)
+            .unwrap();
+        assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
+        assert_eq!(
+            s.receive_pubrel(second, 9, 0),
+            Ok(ReleaseOutcome::Delivered)
+        );
+        assert_eq!(s.pop_delivery().unwrap().payload, vec![1]);
+        assert!(s.pop_delivery().is_none());
+        let ack = s.next_inbound_ack(second).unwrap().unwrap();
+        let (io, _) = s
+            .begin_session_write(second, ack.id, ack.ticket, ack.kind)
+            .unwrap();
+        assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
+        assert_eq!(s.receive_pubrel(second, 9, 0), Ok(ReleaseOutcome::Unknown));
+        assert!(s.pop_delivery().is_none());
+    }
+
+    #[test]
+    fn rejected_inbound_capacity_fences_without_losing_prior_delivery() {
+        let mut s = ForeignSessionTransport::new(MqttVersion::V311, 1, 16).unwrap();
+        let lease = s.attach(false, None).unwrap();
+        s.accept_connack(lease, false, None).unwrap();
+        assert_eq!(
+            s.receive_publish(lease, 1, "t".into(), vec![7]),
+            Ok(ReceiveOutcome::New)
+        );
+        let ack = s.next_inbound_ack(lease).unwrap().unwrap();
+        let (io, _) = s
+            .begin_session_write(lease, ack.id, ack.ticket, ack.kind)
+            .unwrap();
+        s.complete_session_write(io, true).unwrap();
+        assert_eq!(s.receive_pubrel(lease, 1, 0), Ok(ReleaseOutcome::Delivered));
+        let ack = s.next_inbound_ack(lease).unwrap().unwrap();
+        let (io, _) = s
+            .begin_session_write(lease, ack.id, ack.ticket, ack.kind)
+            .unwrap();
+        s.complete_session_write(io, true).unwrap();
+        assert_eq!(
+            s.receive_publish(lease, 2, "t".into(), vec![8]),
+            Err(ForeignError::Session(SessionError::Capacity))
+        );
+        assert_eq!(s.begin_read(lease), Err(ForeignError::State));
+        assert_eq!(s.pop_delivery().unwrap().payload, vec![7]);
+        s.acknowledge_retired(lease).unwrap();
+    }
+}
