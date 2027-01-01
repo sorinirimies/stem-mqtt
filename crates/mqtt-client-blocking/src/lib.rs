@@ -35,6 +35,11 @@ struct ReadmeDoctests;
 #[cfg(feature = "foreign-qos2")]
 pub mod foreign_qos2;
 
+// Private durability reducer; not wired to storage, networking or FFI.
+#[cfg(feature = "foreign-qos2")]
+#[allow(dead_code)]
+mod foreign_qos2_durable_model;
+
 // Private storage experiment; not wired to any session or foreign API.
 #[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
 #[allow(dead_code)]
