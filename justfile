@@ -148,7 +148,7 @@ check-all: fmt clippy test doc test-nu
     @echo "✅ All checks passed!"
 
 # Strict Blood gate: provide a clean checkout of the pinned generator in
-# BLOOD_BINDGEN_SOURCE, with Blood 0.0.29 on PATH. It never installs tools.
+# BLOOD_BINDGEN_SOURCE, with Blood 0.0.30 on PATH. It never installs tools.
 check-blood: _check-nu
     @[ -n "${BLOOD_BINDGEN_SOURCE:-}" ] || { echo "❌ Set BLOOD_BINDGEN_SOURCE to the pinned generator checkout"; exit 1; }
     nu scripts/ci/blood_gate.nu "$BLOOD_BINDGEN_SOURCE"

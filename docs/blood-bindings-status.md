@@ -103,7 +103,15 @@ The client has no WebSocket transport. Broker `tls_only` does not disable a
 separately enabled, cleartext WebSocket listener. Foreign async wrappers block
 the calling thread; auth consumers must run concurrently with connecting clients.
 
-The strict release gate also passed on Linux x86-64 with Blood 0.0.29
+The Blood package gate passed on Linux x86-64 with Blood 0.0.30
+(`#b47e811c`, store vintage `#0a10e4f8`) and the generator commit below:
+37 compiled and linked Blood facade tests and both local `.Path` and pinned
+`.Git` consumer tests (four each) passed, along with generated-source comparison,
+`blood check` and `blood lint`. Lint emitted advice for generated code. The
+`.Git` test used a disposable local repository, not a public fetch or actual
+Blood Bank indexing.
+
+The strict release gate previously passed on Linux x86-64 with Blood 0.0.29
 (`#60aab0c7`, store vintage `#0a10e4f8`) and the generator commit below:
 28 compiled and linked Blood facade tests and both local `.Path` and pinned
 `.Git` consumer tests (two each) passed, along with `blood check` and
@@ -321,7 +329,7 @@ claim that every combination has been tested from Blood.
 | `mqtt-proto::{ack,connect,error,packet,properties,publish,subscribe,support,topic,varint}`, QoS/version helpers | **Partial:** first-frame/type decoding for all packet kinds, typed encode/decode across all 15 control-packet families through separate PUBLISH, control and session APIs, ordered typed MQTT 5 property block encode/decode for all 27 `mqtt-proto` properties, and topic validation/matching. `CodecStream` adds bounded incremental first-frame buffering with caller-provided version, explicit error recovery and a 16 MiB maximum logical unconsumed-byte cap; this is not complete Rust codec API parity or a transport. Buffer capacity, FFI and parser copies, returned values and number of streams are outside that cap. The core decoder can accept zero packet IDs, reserved CONNECT flags and extraneous body bytes; re-encoding may discard or normalize such bytes. Unknown MQTT 3.1.1 CONNACK return codes are mapped to a generic value and may not re-encode. Property placement, multiplicity and authentication semantics are not validated; property conversion has no facade-level memory budget. The parser is not a full MQTT semantic/security validator; the frame limit is not a total-memory bound. |
 | `stem-mqtt-client-blocking::{Transport,Options,Client,Message,Stats,Error}`, TLS transport | **Experimental partial adaptation:** callback-free `BridgeClient` uses a dedicated bounded Rust worker and byte FIFOs atop opt-in logical frame/inbox limits. Its QoS 2 guard remains: publish/subscription are unavailable and inbound QoS 2 fails closed. Separately, `ExperimentalQos2Session` provides a narrow in-memory QoS 2 foreign-I/O driver with reconnect and explicit caller-asserted close-and-join retirement; it does not support subscriptions, QoS 0/1, keepalive, credentials, Will, retain or MQTT 5 message properties. The application owns transport and TLS; neither API establishes total-memory bounds or full parity. Independent integration review remains outstanding. See the [driver contract](../crates/mqtt-blood-facade/README.md#experimental-foreign-owned-qos-2-session) and [blocking bridge design](blood-blocking-transport-design.md). |
 | Rust convenience/default functions, builder methods, support modules, benchmark-only `bench-internals` | Only documented facade constructors/default helpers and wrappers are exposed; the remainder is not covered. |
-| Platforms, WebSocket client, FFI callbacks, cancellation and threading | Only Linux x86-64 Blood 0.0.25/0.0.26/0.0.28/0.0.29 has the listed facade tests, including typed property, control-family, session-family, incremental-stream and callback-free bridge additions. The Rust client itself has no WebSocket transport; foreign callbacks and safe arbitrary-thread FFI entry remain unsupported. Operation-handle drop does not cancel MQTT work. |
+| Platforms, WebSocket client, FFI callbacks, cancellation and threading | Only Linux x86-64 Blood 0.0.25/0.0.26/0.0.28/0.0.29/0.0.30 has the listed facade tests, including typed property, control-family, session-family, incremental-stream and callback-free bridge additions. The Rust client itself has no WebSocket transport; foreign callbacks and safe arbitrary-thread FFI entry remain unsupported. Operation-handle drop does not cancel MQTT work. |
 
 `packages/blood/stem_mqtt` contains a library manifest with a leading
 experimental description, no entry, and generated sources; its native Rust
@@ -334,7 +342,7 @@ in this offline run. Public repository discovery, indexing and public-network
 ### Strict generated-binding and consumer gate
 
 On Linux x86-64, set `BLOOD_BINDGEN_SOURCE` to a **clean Git checkout** at
-`4f6922aa6f6d74845334666ec45d5e20a2afb544`, put Blood 0.0.29 on `PATH`, and
+`4f6922aa6f6d74845334666ec45d5e20a2afb544`, put Blood 0.0.30 on `PATH`, and
 run `just check-blood`. The gate builds the pinned generator with `--locked`,
 executes the real facade tests, regenerates the source package, compares all
 three generated files byte-for-byte, and runs both `.Path` and disposable local
@@ -355,7 +363,7 @@ this equality check. `push-release-all` requires a clean tree, runs
 commit plus only explicitly selected annotated tags that peel to it. It reports
 failure if no release remote is configured or any configured remote fails. The GitHub
 repository's branch protection must separately require the CI check.
-CI verifies the downloaded Blood 0.0.29 archive against its pinned SHA-256
+CI verifies the downloaded Blood 0.0.30 archive against its pinned SHA-256
 before extraction or execution; local `check-blood` uses the caller's installed
 compiler and does not download tools.
 Passing does not establish safety, actual Blood Bank indexing or public fetching.

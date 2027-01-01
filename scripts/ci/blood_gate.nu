@@ -4,7 +4,7 @@
 # This script never downloads a toolchain or changes the generator checkout.
 
 export const GENERATOR_REV = "4f6922aa6f6d74845334666ec45d5e20a2afb544"
-export const BLOOD_VERSION = "blood 0.0.29 ("
+export const BLOOD_VERSION = "blood 0.0.30 ("
 
 def run-checked [cmd: string, ...args: string] {
     run-external $cmd ...$args
@@ -29,7 +29,7 @@ export def verify_generator [source: path] {
 
 export def verify_blood_version [actual: string] {
     if not ($actual | str starts-with $BLOOD_VERSION) {
-        error make {msg: $"Blood 0.0.29 required; got ($actual)"}
+        error make {msg: $"Blood 0.0.30 required; got ($actual)"}
     }
 }
 
@@ -40,7 +40,7 @@ def main [generator_source: path] {
     let root = ($env.FILE_PWD | path join .. .. | path expand)
     let source = ($generator_source | path expand)
     verify_generator $source
-    if (which blood | is-empty) { error make {msg: "Blood 0.0.29 must be on PATH"} }
+    if (which blood | is-empty) { error make {msg: "Blood 0.0.30 must be on PATH"} }
     let version = (do { ^blood --version } | complete)
     if $version.exit_code != 0 { error make {msg: "could not run blood --version"} }
     verify_blood_version ($version.stdout | str trim)
