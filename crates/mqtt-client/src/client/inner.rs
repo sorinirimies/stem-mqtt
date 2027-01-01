@@ -6,13 +6,13 @@
 //! [`crate::client::io`], which only ever touches `Inner` through the
 //! helpers defined here.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncWriteExt, WriteHalf};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::error::{MqttError, MqttResult};
@@ -54,13 +54,56 @@ pub(super) struct IncomingSession {
     pub uncertain: bool,
 }
 
+struct PacketIds {
+    next: u16,
+    reserved: HashSet<u16>,
+}
+impl Default for PacketIds {
+    fn default() -> Self {
+        Self {
+            next: 1,
+            reserved: HashSet::new(),
+        }
+    }
+}
+
+/// Remains reserved through the full exchange, even when no ACK waiter is
+/// registered (notably between PUBREC and PUBCOMP). Uncertain operations keep
+/// their ID reserved for the life of this connection, preventing late ACKs
+/// from being routed to a different operation.
+pub(super) struct PacketId {
+    inner: Arc<Inner>,
+    id: u16,
+    complete: bool,
+}
+impl PacketId {
+    pub fn id(&self) -> u16 {
+        self.id
+    }
+    pub fn complete(&mut self) {
+        self.complete = true;
+    }
+}
+impl Drop for PacketId {
+    fn drop(&mut self) {
+        self.inner.pending.lock_safe().remove(&self.id);
+        if self.complete {
+            self.inner.packet_ids.lock_safe().reserved.remove(&self.id);
+        }
+    }
+}
+
+type SharedWriter = Arc<AsyncMutex<Option<WriteHalf<Box<dyn Transport>>>>>;
+
 /// Everything about one live connection: the write half, in-flight
 /// operations awaiting a broker ack, the registered listener, and the
 /// background tasks (read loop, keep-alive) that keep it all moving.
 pub(super) struct Inner {
     pub version: MqttVersion,
-    pub writer: AsyncMutex<Option<WriteHalf<Box<dyn Transport>>>>,
-    next_packet_id: AtomicU16,
+    pub writer: SharedWriter,
+    retired: Notify,
+    writer_close_scheduled: AtomicBool,
+    packet_ids: Mutex<PacketIds>,
     pub pending: Mutex<HashMap<u16, oneshot::Sender<Packet>>>,
     /// QoS 2 PUBLISHes received from the broker, held until the matching
     /// PUBREL arrives (MQTT-5.0 §4.3.3): dedups redelivery and defers
@@ -98,8 +141,10 @@ impl Inner {
         }));
         Inner {
             version,
-            writer: AsyncMutex::new(Some(writer)),
-            next_packet_id: AtomicU16::new(1),
+            writer: Arc::new(AsyncMutex::new(Some(writer))),
+            retired: Notify::new(),
+            writer_close_scheduled: AtomicBool::new(false),
+            packet_ids: Mutex::new(PacketIds::default()),
             pending: Mutex::new(HashMap::new()),
             incoming_qos2,
             incoming_generation,
@@ -115,22 +160,48 @@ impl Inner {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+        self.connected.load(Ordering::Acquire)
     }
 
-    /// Next non-zero packet id that isn't already awaiting an ack
-    /// (MQTT-2.2.1-3: ids are non-zero, and one may not be reused while its
-    /// exchange is still in flight).
-    pub fn alloc_packet_id(&self) -> u16 {
-        let pending = self.pending.lock_safe();
-        let mut id = 0;
-        for _ in 0..=u16::MAX {
-            id = self.next_packet_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 && !pending.contains_key(&id) {
-                break;
+    fn retire(&self) -> bool {
+        let was_connected = self.connected.swap(false, Ordering::AcqRel);
+        self.retired.notify_waiters();
+        was_connected
+    }
+
+    /// Race-free wait for retirement, including notification before polling.
+    pub async fn wait_retired(&self) {
+        loop {
+            let notified = self.retired.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_connected() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Atomically allocate and reserve an ID for the entire exchange.
+    pub fn reserve_packet_id(self: &Arc<Self>) -> MqttResult<PacketId> {
+        let mut ids = self.packet_ids.lock_safe();
+        if !self.is_connected() {
+            return Err(MqttError::NotConnected);
+        }
+        for _ in 0..u16::MAX {
+            let id = ids.next;
+            ids.next = if id == u16::MAX { 1 } else { id + 1 };
+            if ids.reserved.insert(id) {
+                return Ok(PacketId {
+                    inner: self.clone(),
+                    id,
+                    complete: false,
+                });
             }
         }
-        id
+        Err(MqttError::Session(
+            "all MQTT packet identifiers are in use".into(),
+        ))
     }
 
     pub fn take_listener(&self) -> Option<Arc<dyn MqttMessageListener>> {
@@ -169,16 +240,26 @@ impl Inner {
         }
     }
 
-    /// Best-effort synchronous teardown (used from `Drop` and from sync
-    /// contexts): mark disconnected, drop the write half, abort the
-    /// background tasks. Never blocks; a lock that's busy is skipped (its
-    /// holder is already in the middle of tearing the connection down).
+    /// Nonblocking teardown for Drop and synchronous contexts. Retirement
+    /// interrupts active sends; on a Tokio runtime, a busy writer also gets a
+    /// deferred close once its lock becomes available. Task abort remains
+    /// best-effort if its slot is concurrently locked.
     pub fn shutdown_now(&self) {
-        self.connected.store(false, Ordering::Relaxed);
+        self.retire();
         self.discard_clean_incoming();
         self.pending.lock_safe().clear();
         if let Ok(mut writer) = self.writer.try_lock() {
             writer.take();
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && !self.writer_close_scheduled.swap(true, Ordering::AcqRel)
+        {
+            // A concurrent writer may own the mutex. Close as soon as it
+            // releases even if it is not the normal send_packet path. Only
+            // one deferred task is needed even if many operations fail.
+            let writer = self.writer.clone();
+            runtime.spawn(async move {
+                writer.lock().await.take();
+            });
         }
         for task in [&self.read_task, &self.keepalive_task] {
             if let Ok(mut task) = task.try_lock()
@@ -192,16 +273,19 @@ impl Inner {
     /// Graceful asynchronous teardown: flush-close the socket and abort the
     /// background tasks. Safe to call on an already-dead connection.
     pub async fn shutdown(&self) {
-        self.connected.store(false, Ordering::Relaxed);
+        self.retire();
         self.discard_clean_incoming();
         self.pending.lock_safe().clear();
-        if let Some(mut w) = self.writer.lock().await.take() {
-            let _ = w.shutdown().await;
-        }
+        // Never hold the writer mutex across a potentially stalled TLS
+        // shutdown; cancellation or the timeout drops the write half.
+        let writer = { self.writer.lock().await.take() };
         for task in [&self.read_task, &self.keepalive_task] {
             if let Some(handle) = task.lock().await.take() {
                 handle.abort();
             }
+        }
+        if let Some(mut writer) = writer {
+            let _ = tokio::time::timeout(self.operation_timeout, writer.shutdown()).await;
         }
     }
 }
@@ -271,7 +355,7 @@ pub(super) fn deliver(inner: &Arc<Inner>, message: MqttMessage) {
 /// listener — exactly once, however many of the read loop, the keep-alive
 /// loop, and a failed write race to report the same loss.
 pub(super) fn finish_disconnected(inner: &Arc<Inner>, reason: String) {
-    let was_connected = inner.connected.swap(false, Ordering::Relaxed);
+    let was_connected = inner.retire();
     inner.discard_clean_incoming();
     // Dropping the senders wakes every `wait_for` with "connection closed".
     inner.pending.lock_safe().clear();
@@ -327,18 +411,98 @@ mod tests {
     #[tokio::test]
     async fn packet_ids_are_nonzero_and_skip_in_flight() {
         let (inner, _) = inner(Duration::from_secs(1));
-        let _rx = register_pending(&inner, 2);
-        let ids: Vec<u16> = (0..4).map(|_| inner.alloc_packet_id()).collect();
-        assert!(ids.iter().all(|&i| i != 0));
-        assert!(!ids.contains(&2), "in-flight id must not be reused");
+        inner.packet_ids.lock_safe().next = 2;
+        let held = inner.reserve_packet_id().unwrap();
+        assert_eq!(held.id(), 2);
+        inner.packet_ids.lock_safe().next = 1;
+        let ids: Vec<_> = (0..4).map(|_| inner.reserve_packet_id().unwrap()).collect();
+        assert!(ids.iter().all(|id| id.id() != 0 && id.id() != 2));
+    }
+
+    #[tokio::test]
+    async fn qos2_id_remains_reserved_between_pubrec_and_pubcomp() {
+        let (inner, _) = inner(Duration::from_secs(1));
+        let mut qos2 = inner.reserve_packet_id().unwrap();
+        let id = qos2.id();
+        let _rx = register_pending(&inner, id);
+        resolve_pending(
+            &inner,
+            id,
+            Packet::PubRec(crate::protocol::ack::SimpleAck::success(id)),
+        );
+        inner.packet_ids.lock_safe().next = id;
+        let mut other = Vec::new();
+        for _ in 1..u16::MAX {
+            let lease = inner.reserve_packet_id().unwrap();
+            assert_ne!(lease.id(), id, "QoS 2 ID must remain owned after PUBREC");
+            other.push(lease);
+        }
+        assert!(
+            matches!(inner.reserve_packet_id(), Err(MqttError::Session(message)) if message.contains("identifiers are in use"))
+        );
+        assert!(
+            inner.is_connected(),
+            "exhaustion must not retire the connection"
+        );
+        let pubcomp = register_pending(&inner, id);
+        resolve_pending(
+            &inner,
+            id,
+            Packet::PubComp(crate::protocol::ack::SimpleAck::success(id)),
+        );
+        assert!(matches!(
+            wait_for(&inner, id, pubcomp).await,
+            Ok(Packet::PubComp(_))
+        ));
+        qos2.complete();
+        drop(qos2);
+        assert_eq!(inner.reserve_packet_id().unwrap().id(), id);
     }
 
     #[tokio::test]
     async fn packet_ids_wrap_past_zero() {
         let (inner, _) = inner(Duration::from_secs(1));
-        inner.next_packet_id.store(u16::MAX, Ordering::Relaxed);
-        assert_eq!(inner.alloc_packet_id(), u16::MAX);
-        assert_eq!(inner.alloc_packet_id(), 1, "0 is skipped on wrap");
+        inner.packet_ids.lock_safe().next = u16::MAX;
+        let last = inner.reserve_packet_id().unwrap();
+        let first = inner.reserve_packet_id().unwrap();
+        assert_eq!(last.id(), u16::MAX);
+        assert_eq!(first.id(), 1, "0 is skipped on wrap");
+    }
+
+    #[tokio::test]
+    async fn concurrent_packet_id_reservations_are_unique_across_wrap() {
+        let (inner, _) = inner(Duration::from_secs(1));
+        inner.packet_ids.lock_safe().next = u16::MAX - 4;
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let inner = inner.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    (0..256)
+                        .map(|_| inner.reserve_packet_id().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let leases: Vec<_> = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect();
+        let unique: HashSet<_> = leases.iter().map(PacketId::id).collect();
+        assert_eq!(unique.len(), 8 * 256);
+        assert!(!unique.contains(&0));
+    }
+
+    #[tokio::test]
+    async fn interrupted_operation_does_not_release_packet_id() {
+        let (inner, _) = inner(Duration::from_secs(1));
+        let lease = inner.reserve_packet_id().unwrap();
+        let id = lease.id();
+        drop(lease);
+        inner.packet_ids.lock_safe().next = id;
+        assert_ne!(inner.reserve_packet_id().unwrap().id(), id);
     }
 
     #[tokio::test]
@@ -392,6 +556,25 @@ mod tests {
         deliver(&inner, message());
         assert_eq!(recorder.messages.load(Ordering::Relaxed), 1);
         assert!(slot.queue.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn shutdown_now_defers_closure_if_writer_lock_is_held() {
+        let (inner, _) = inner(Duration::from_secs(1));
+        let held = inner.writer.lock().await;
+        inner.shutdown_now();
+        assert!(!inner.is_connected());
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if inner.writer.lock().await.is_none() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer must close after lock release");
     }
 
     #[tokio::test]

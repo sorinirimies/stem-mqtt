@@ -465,14 +465,32 @@ impl MqttClient {
         } else {
             MAX_PUBLISH_RETRIES
         };
+        let mut packet_id = if qos != QoS::AtMostOnce {
+            match inner.reserve_packet_id() {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    // No packet was attempted; exhaustion must not fence an
+                    // otherwise healthy MQTT 5 connection.
+                    if let Some(guard) = &mut outbound {
+                        guard.complete();
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         match qos {
             QoS::AtMostOnce => send_packet(&inner, &publish(None, false)).await,
             QoS::AtLeastOnce => {
-                let id = inner.alloc_packet_id();
+                let id = packet_id.as_ref().expect("QoS 1 requires packet id").id();
                 let ack =
                     exchange_with_retry(&inner, id, retries, |dup| publish(Some(id), dup)).await?;
                 match ack {
                     Packet::PubAck(ack) => {
+                        if let Some(id) = &mut packet_id {
+                            id.complete();
+                        }
                         if let Some(guard) = &mut outbound {
                             guard.complete();
                         }
@@ -482,16 +500,19 @@ impl MqttClient {
                 }
             }
             QoS::ExactlyOnce => {
-                let id = inner.alloc_packet_id();
+                let id = packet_id.as_ref().expect("QoS 2 requires packet id").id();
                 // Step 1: PUBLISH -> PUBREC.
                 let rec =
                     exchange_with_retry(&inner, id, retries, |dup| publish(Some(id), dup)).await?;
                 match rec {
                     Packet::PubRec(ack) => {
-                        if ack.reason_code >= REASON_FAILURE_THRESHOLD
-                            && let Some(guard) = &mut outbound
-                        {
-                            guard.complete();
+                        if ack.reason_code >= REASON_FAILURE_THRESHOLD {
+                            if let Some(id) = &mut packet_id {
+                                id.complete();
+                            }
+                            if let Some(guard) = &mut outbound {
+                                guard.complete();
+                            }
                         }
                         check_reason("PUBLISH", ack.reason_code)?
                     }
@@ -505,6 +526,9 @@ impl MqttClient {
                 .await?;
                 match comp {
                     Packet::PubComp(ack) => {
+                        if let Some(id) = &mut packet_id {
+                            id.complete();
+                        }
                         if let Some(guard) = &mut outbound {
                             guard.complete();
                         }
@@ -1544,6 +1568,35 @@ mod lifecycle_regressions {
     use super::*;
     use crate::protocol::MqttVersion;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn publish_packet_id_exhaustion_is_explicit_and_keeps_connection_live() {
+        let client = MqttClient::new(ConnectOptions::new(
+            "127.0.0.1",
+            1,
+            "id-exhaustion",
+            MqttVersion::V5,
+        ));
+        let (socket, _peer) = tokio::io::duplex(64);
+        let transport: Box<dyn tls::Transport> = Box::new(socket);
+        let (_reader, writer) = tokio::io::split(transport);
+        let inner = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            client.shared.delivery.clone(),
+            Duration::from_secs(1),
+        ));
+        client.shared.outbound_qos.lock_safe().generation = inner.incoming_generation.clone();
+        *client.shared.inner.lock().await = Some(inner.clone());
+        let _ids: Vec<_> = (0..u16::MAX)
+            .map(|_| inner.reserve_packet_id().unwrap())
+            .collect();
+        assert!(
+            matches!(client.publish("t".into(), vec![1], QoS::ExactlyOnce, false).await,
+            Err(MqttError::Session(message)) if message.contains("identifiers are in use"))
+        );
+        assert!(client.is_connected(), "no publish was attempted");
+    }
 
     #[tokio::test]
     async fn terminal_state_fences_automatic_attempt_admission() {

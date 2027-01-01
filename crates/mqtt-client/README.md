@@ -90,6 +90,8 @@ impl MqttMessageListener for Printer {
   retransmit on a live connection: an uncertain QoS 1/2 outcome retires it. Outbound in-flight
   work is not replayed; a resumed session is refused while its outcome is uncertain. A confirmed
   fresh session permits new work but does not establish whether the old message was delivered.
+  Packet IDs remain reserved throughout their exchanges; an uncertain operation retains its ID
+  until the connection ends. Exhausting all 65,535 IDs returns a session error without sending.
 - **Half-open connections** are detected: no data from the broker for 1.5× the keep-alive interval
   declares the connection dead (reported once via `on_disconnected`).
 - **Packet-size limit:** `ConnectOptions::max_packet_size` rejects an oversized packet from its header.

@@ -94,7 +94,9 @@ pub struct ConnectOptions {
     /// Seconds allowed for an operation write or acknowledgement step. MQTT 5
     /// QoS 1/2 steps are sent once; an uncertain outcome retires the connection.
     /// MQTT 3.1.1 QoS 1/2 steps have up to three additional attempts, each
-    /// with its own timeout. `0` selects the built-in default (15s).
+    /// with its own timeout. Uncertain operations retain their packet IDs until
+    /// connection retirement; exhausting all 65,535 IDs returns a session
+    /// error. `0` selects the built-in default (15s).
     pub operation_timeout_secs: u32,
     /// If true, [`crate::client::MqttClient`] automatically reconnects
     /// (with exponential backoff, see [`Self::reconnect_backoff_secs`] /

@@ -80,19 +80,30 @@ pub(super) async fn send_packet(inner: &Arc<Inner>, packet: &Packet) -> MqttResu
     let Some(writer) = guard.as_mut() else {
         return Err(MqttError::NotConnected);
     };
-    match tokio::time::timeout(inner.operation_timeout, writer.write_all(&encoded)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => {
-            drop(guard);
-            finish_disconnected(inner, format!("write error: {e}"));
-            Err(e.into())
+    let result = tokio::select! {
+        biased;
+        () = inner.wait_retired() => Err(MqttError::NotConnected),
+        result = tokio::time::timeout(inner.operation_timeout, writer.write_all(&encoded)) => {
+            match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(MqttError::Io(e.to_string())),
+                Err(_) => Err(MqttError::Timeout),
+            }
         }
-        Err(_) => {
-            drop(guard);
-            finish_disconnected(inner, "write timed out".into());
-            Err(MqttError::Timeout)
-        }
+    };
+    // Retirement wins even if write_all became ready at the same time. Drop
+    // the write half while still holding the mutex; never report success.
+    if !inner.is_connected() {
+        guard.take();
+        return Err(MqttError::NotConnected);
     }
+    if let Err(error) = &result {
+        guard.take();
+        drop(guard);
+        finish_disconnected(inner, format!("write failed: {error}"));
+        inner.shutdown_now();
+    }
+    result
 }
 
 /// Send the packet built by `build(packet_id)` under a freshly allocated
@@ -103,13 +114,22 @@ pub(super) async fn exchange(
     inner: &Arc<Inner>,
     build: impl FnOnce(u16) -> Packet,
 ) -> MqttResult<Packet> {
-    let id = inner.alloc_packet_id();
+    let mut lease = inner.reserve_packet_id()?;
+    let id = lease.id();
+    let request = build(id);
     let rx = register_pending(inner, id);
-    if let Err(e) = send_packet(inner, &build(id)).await {
+    if let Err(e) = send_packet(inner, &request).await {
         forget_pending(inner, id);
         return Err(e);
     }
-    wait_for(inner, id, rx).await
+    let response = wait_for(inner, id, rx).await?;
+    if matches!(
+        (&request, &response),
+        (Packet::Subscribe(_), Packet::SubAck(_)) | (Packet::Unsubscribe(_), Packet::UnsubAck(_))
+    ) {
+        lease.complete();
+    }
+    Ok(response)
 }
 
 /// Like [`exchange`] for a fixed, caller-chosen `id`, but retransmitting
@@ -385,6 +405,128 @@ mod tests {
             payload: Bytes::from_static(b"x"),
             properties: Properties::new(),
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn publish_timeout_interrupts_busy_writer_and_closes_transport() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let transport: Box<dyn Transport> = Box::new(stream);
+        let (reader, writer) = tokio::io::split(transport);
+        drop(reader);
+        let inner = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            Arc::default(),
+            Duration::from_secs(1),
+        ));
+        let first = inner.clone();
+        let publish = tokio::spawn(async move {
+            exchange_with_retry(&first, 7, 0, |_| {
+                Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::AtLeastOnce,
+                    retain: false,
+                    topic: "first".into(),
+                    packet_id: Some(7),
+                    payload: Bytes::from_static(b"x"),
+                    properties: Properties::new(),
+                })
+            })
+            .await
+        });
+        let mut buf = BytesMut::new();
+        loop {
+            if Packet::decode(&mut buf, MqttVersion::V5).unwrap().is_some() {
+                break;
+            }
+            assert!(peer.read_buf(&mut buf).await.unwrap() > 0);
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let concurrent = inner.clone();
+        let writer = tokio::spawn(async move {
+            send_packet(
+                &concurrent,
+                &Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    topic: "large".into(),
+                    packet_id: None,
+                    payload: Bytes::from(vec![0; 4096]),
+                    properties: Properties::new(),
+                }),
+            )
+            .await
+        });
+        let mut fragment = [0; 8];
+        assert!(peer.read(&mut fragment).await.unwrap() > 0);
+        assert!(
+            inner.writer.try_lock().is_err(),
+            "concurrent write must own the mutex"
+        );
+        tokio::time::advance(Duration::from_millis(600)).await;
+        assert!(matches!(publish.await.unwrap(), Err(MqttError::Timeout)));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(100), writer)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(MqttError::NotConnected)
+        ));
+        let mut remainder = Vec::new();
+        tokio::time::timeout(Duration::from_millis(100), peer.read_to_end(&mut remainder))
+            .await
+            .expect("retired socket must close")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_from_non_runtime_thread_interrupts_active_write() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let transport: Box<dyn Transport> = Box::new(stream);
+        let (reader, writer) = tokio::io::split(transport);
+        drop(reader);
+        let inner = Arc::new(Inner::new(
+            MqttVersion::V5,
+            writer,
+            Arc::default(),
+            Duration::from_secs(5),
+        ));
+        let sending = inner.clone();
+        let writer = tokio::spawn(async move {
+            send_packet(
+                &sending,
+                &Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    topic: "large".into(),
+                    packet_id: None,
+                    payload: Bytes::from(vec![0; 4096]),
+                    properties: Properties::new(),
+                }),
+            )
+            .await
+        });
+        let mut fragment = [0; 8];
+        assert!(peer.read(&mut fragment).await.unwrap() > 0);
+        assert!(inner.writer.try_lock().is_err());
+        let outside_runtime = inner.clone();
+        std::thread::spawn(move || outside_runtime.shutdown_now())
+            .join()
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), writer)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(MqttError::NotConnected)
+        ));
+        let mut remainder = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut remainder))
+            .await
+            .expect("retired socket must close")
+            .unwrap();
     }
 
     #[tokio::test]
