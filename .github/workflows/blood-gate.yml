@@ -1,0 +1,46 @@
+# Strict gate for the experimental, callback-free Blood source package.
+# Called on every CI run and on the exact source ref of a release. This is not
+# a Blood Bank submission, public-fetch test, or native-artifact publication.
+name: Blood package gate
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Source ref to test (defaults to the calling workflow SHA)
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    name: pinned generator / Blood 0.0.29
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Fetch exact generator source
+        uses: actions/checkout@v7
+        with:
+          repository: sorinirimies/uniffi-bindgen-blood
+          ref: 4f6922aa6f6d74845334666ec45d5e20a2afb544
+          path: .ci-tools/uniffi-bindgen-blood
+          persist-credentials: false
+      - name: Install verified Blood compiler
+        run: nu scripts/ci/blood_setup.nu "$RUNNER_TEMP/blood-0.0.29"
+      - name: Gate generated source and real consumers
+        run: |
+          echo "$RUNNER_TEMP/blood-0.0.29" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/blood-0.0.29:$PATH"
+          nu scripts/ci/blood_gate.nu .ci-tools/uniffi-bindgen-blood

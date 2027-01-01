@@ -139,16 +139,23 @@ fmt-check:
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run all quality checks (format, clippy, test, doc, nu) — must pass before a release.
+# Run the general quality checks (format, clippy, test, doc, nu).
 # Auto-formats first, then verifies no changes remain (catches unstaged format diffs).
+# Blood's pinned toolchain/consumer gate is separate and required by check-release.
 check-all: fmt clippy test doc test-nu
     @echo "🔍 Verifying formatting is clean…"
     cargo fmt --all -- --check
     @echo "✅ All checks passed!"
 
-# Full pre-release quality gate — everything in check-all plus a release build.
-check-release: check-all build-release
-    @echo "✅ Release quality gate passed (fmt + clippy + test + doc + nu + release build)!"
+# Strict Blood gate: provide a clean checkout of the pinned generator in
+# BLOOD_BINDGEN_SOURCE, with Blood 0.0.29 on PATH. It never installs tools.
+check-blood: _check-nu
+    @[ -n "${BLOOD_BINDGEN_SOURCE:-}" ] || { echo "❌ Set BLOOD_BINDGEN_SOURCE to the pinned generator checkout"; exit 1; }
+    nu scripts/ci/blood_gate.nu "$BLOOD_BINDGEN_SOURCE"
+
+# Full pre-release gate — general checks, release build and Blood consumers.
+check-release: check-all build-release check-blood
+    @echo "✅ Release quality gate passed (general checks + release build + Blood gate)!"
 
 # ── UniFFI bindings ───────────────────────────────────────────────────────────
 
@@ -741,25 +748,9 @@ release-all version:
         echo "✅ Release v{{ version }} pushed to GitHub, Gitea Microlab, Gitea Starscream, and Gitea (nexus-lab)!"
     fi
 
-# Push the latest commit and all tags to every remote (no bump, continues on failure).
-push-release-all: check-all
-    #!/usr/bin/env sh
-    git_try() {
-        r=$1; shift
-        if git remote get-url "$r" >/dev/null 2>&1; then "$@"; else echo "↷ skipping $r (not configured here; add with: git remote add $r <url>)"; skipped="$skipped $r"; fi
-    }
-    skipped=""
-    failed=""
-    git_try origin git push --follow-tags origin "$(git branch --show-current)"             || failed="$failed origin"
-    git_try gitea-microlab git push --follow-tags gitea-microlab "$(git branch --show-current)"              || failed="$failed gitea-microlab"
-    git_try gitea-starscream git push --follow-tags gitea-starscream "$(git branch --show-current)"   || failed="$failed gitea-starscream"
-    git_try gitea-nexus-lab git push --follow-tags gitea-nexus-lab "$(git branch --show-current)"    || failed="$failed gitea-nexus-lab"
-    if [ -n "$skipped" ]; then echo "ℹ️  Skipped (not configured):$skipped"; fi
-    if [ -n "$failed" ]; then
-        echo "⚠️  Failed to push to:$failed"
-    else
-        echo "✅ Latest commit + tags pushed to all remotes."
-    fi
+# Gate a clean, unchanged commit before pushing it and reachable tags.
+push-release-all: _check-nu
+    nu scripts/ci/push_release_all.nu
 
 # Manually re-trigger the Release workflow for an existing tag via the gh CLI.
 release-retrigger version:

@@ -103,6 +103,43 @@ impl Properties {
         })
     }
 
+    /// Return the unique, nonempty authentication method and optional data.
+    /// Reject duplicate authentication properties and data without a method.
+    /// This checks only these two properties, not all packet-specific rules.
+    pub fn checked_auth(&self) -> MqttResult<Option<(&str, Option<&Bytes>)>> {
+        let mut method = None;
+        let mut data = None;
+        for property in &self.0 {
+            match property {
+                Property::AuthenticationMethod(value) => {
+                    if method.replace(value.as_str()).is_some() {
+                        return Err(MqttError::MalformedPacket(
+                            "duplicate authentication method".into(),
+                        ));
+                    }
+                }
+                Property::AuthenticationData(value) => {
+                    if data.replace(value).is_some() {
+                        return Err(MqttError::MalformedPacket(
+                            "duplicate authentication data".into(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        match (method, data) {
+            (Some(""), _) => Err(MqttError::MalformedPacket(
+                "empty authentication method".into(),
+            )),
+            (Some(method), data) => Ok(Some((method, data))),
+            (None, Some(_)) => Err(MqttError::MalformedPacket(
+                "authentication data without method".into(),
+            )),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// Properties naming an authentication `method`, optionally with `data`.
     pub fn with_auth(method: &str, data: Option<Bytes>) -> Self {
         let mut props = Properties::new();
@@ -157,6 +194,26 @@ impl Properties {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_auth_rejects_ambiguous_properties() {
+        assert_eq!(Properties::new().checked_auth().unwrap(), None);
+        let mut p = Properties::with_auth("X", Some(Bytes::from_static(b"secret")));
+        assert_eq!(
+            p.checked_auth().unwrap(),
+            Some(("X", Some(&Bytes::from_static(b"secret"))))
+        );
+        p.push(Property::AuthenticationMethod("Y".into()));
+        assert!(p.checked_auth().is_err());
+        let mut p = Properties::with_auth("X", None);
+        p.push(Property::AuthenticationData(Bytes::new()));
+        p.push(Property::AuthenticationData(Bytes::new()));
+        assert!(p.checked_auth().is_err());
+        let mut p = Properties::new();
+        p.push(Property::AuthenticationData(Bytes::new()));
+        assert!(p.checked_auth().is_err());
+        assert!(Properties::with_auth("", None).checked_auth().is_err());
+    }
 
     #[test]
     fn properties_roundtrip() {

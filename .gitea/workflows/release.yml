@@ -37,25 +37,26 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
-      # What every job checks out: the tag, or `source` when re-publishing.
-      ref: ${{ github.event.inputs.source || steps.resolve.outputs.tag }}
+      # Immutable commit actually checked out and validated in this job.
+      ref: ${{ steps.source.outputs.sha }}
       version: ${{ steps.resolve.outputs.version }}
     steps:
-      - name: Resolve and validate tag
+      # Tag pushes use the event SHA; manual sources are resolved only once.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || github.event.inputs.source || github.event.inputs.tag || github.sha }}
+          persist-credentials: false
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Capture the checked-out source commit
+        id: source
+        run: nu scripts/ci/release_source.nu >> "$GITHUB_OUTPUT"
+      - name: Validate tag against the selected source workspace
         id: resolve
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "❌ Tag '${TAG}' does not match vX.Y.Z — aborting."
-            exit 1
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=${TAG}"         >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: nu scripts/ci/validate_tag.nu "$RELEASE_TAG" --check-workspace >> "$GITHUB_OUTPUT"
 
   # ── 1. Quality gate ───────────────────────────────────────────────────────────
   test:
@@ -90,6 +91,16 @@ jobs:
           nu --version
       - name: Quality gate
         run: nu scripts/ci/quality_gate.nu
+      # The Blood compiler and generator are checksum/revision pinned. This
+      # is mandatory, not a best-effort or skipped Gitea-only lane.
+      - name: Prepare pinned Blood gate tools
+        run: |
+          nu scripts/ci/blood_setup.nu "$RUNNER_TEMP/blood-0.0.29"
+          nu scripts/ci/blood_fetch_generator.nu "$RUNNER_TEMP/uniffi-bindgen-blood"
+      - name: Gate Blood generated source and consumers
+        run: |
+          export PATH="$RUNNER_TEMP/blood-0.0.29:$PATH"
+          nu scripts/ci/blood_gate.nu "$RUNNER_TEMP/uniffi-bindgen-blood"
 
   # ── 2. Linux builds (native + aarch64 cross) ──────────────────────────────────
   build-linux:
@@ -255,6 +266,14 @@ jobs:
           find . -mindepth 2 -type f -exec mv {} . \; 2>/dev/null || true
           find . -empty -type d -delete 2>/dev/null || true
 
+      # The check and API write are not atomic; protected immutable release
+      # tags remain required. Only an explicit manual source override skips it.
+      - name: Verify remote tag before publishing release assets
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !github.event.inputs.source)
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.validate.outputs.ref }}
+        run: nu scripts/ci/verify_remote_tag.nu "$RELEASE_TAG" "$RELEASE_SHA"
       - name: Create Gitea Release
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}

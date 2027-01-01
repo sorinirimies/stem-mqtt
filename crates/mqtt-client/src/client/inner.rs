@@ -42,6 +42,18 @@ pub(super) struct Delivery {
 
 pub(super) type ListenerSlot = Arc<Delivery>;
 
+/// Inbound QoS 2 state belongs to the broker session, not a TCP connection.
+/// The generation fences late packets from an old read task after reconnect.
+#[derive(Default)]
+pub(super) struct IncomingSession {
+    pub generation: Arc<()>,
+    pub held: HashMap<u16, MqttMessage>,
+    pub held_bytes: usize,
+    /// A CONNECT may have replaced the broker session without a trustworthy
+    /// outcome. Held IDs cannot safely be associated with a resumed session.
+    pub uncertain: bool,
+}
+
 /// Everything about one live connection: the write half, in-flight
 /// operations awaiting a broker ack, the registered listener, and the
 /// background tasks (read loop, keep-alive) that keep it all moving.
@@ -53,7 +65,10 @@ pub(super) struct Inner {
     /// QoS 2 PUBLISHes received from the broker, held until the matching
     /// PUBREL arrives (MQTT-5.0 §4.3.3): dedups redelivery and defers
     /// handing the message to the listener until the handshake completes.
-    pub incoming_qos2: Mutex<HashMap<u16, MqttMessage>>,
+    pub incoming_qos2: Arc<Mutex<IncomingSession>>,
+    pub incoming_generation: Arc<()>,
+    /// Clean sessions cannot resume after this connection terminates.
+    pub discard_incoming_on_disconnect: bool,
     listener: ListenerSlot,
     pub connected: AtomicBool,
     pub read_task: AsyncMutex<Option<JoinHandle<()>>>,
@@ -76,12 +91,19 @@ impl Inner {
         listener: ListenerSlot,
         operation_timeout: Duration,
     ) -> Self {
+        let incoming_generation = Arc::new(());
+        let incoming_qos2 = Arc::new(Mutex::new(IncomingSession {
+            generation: incoming_generation.clone(),
+            ..IncomingSession::default()
+        }));
         Inner {
             version,
             writer: AsyncMutex::new(Some(writer)),
             next_packet_id: AtomicU16::new(1),
             pending: Mutex::new(HashMap::new()),
-            incoming_qos2: Mutex::new(HashMap::new()),
+            incoming_qos2,
+            incoming_generation,
+            discard_incoming_on_disconnect: false,
             listener,
             connected: AtomicBool::new(true),
             read_task: AsyncMutex::new(None),
@@ -133,12 +155,27 @@ impl Inner {
         self.last_rx.lock_safe().elapsed()
     }
 
+    /// Discard clean-session payloads only when this connection still owns the
+    /// session. A late old teardown must not clear a replacement's messages.
+    fn discard_clean_incoming(&self) {
+        if self.discard_incoming_on_disconnect {
+            let mut session = self.incoming_qos2.lock_safe();
+            if Arc::ptr_eq(&session.generation, &self.incoming_generation) {
+                session.held.clear();
+                session.held_bytes = 0;
+                session.uncertain = false;
+                session.generation = Arc::new(());
+            }
+        }
+    }
+
     /// Best-effort synchronous teardown (used from `Drop` and from sync
     /// contexts): mark disconnected, drop the write half, abort the
     /// background tasks. Never blocks; a lock that's busy is skipped (its
     /// holder is already in the middle of tearing the connection down).
     pub fn shutdown_now(&self) {
         self.connected.store(false, Ordering::Relaxed);
+        self.discard_clean_incoming();
         self.pending.lock_safe().clear();
         if let Ok(mut writer) = self.writer.try_lock() {
             writer.take();
@@ -156,6 +193,7 @@ impl Inner {
     /// background tasks. Safe to call on an already-dead connection.
     pub async fn shutdown(&self) {
         self.connected.store(false, Ordering::Relaxed);
+        self.discard_clean_incoming();
         self.pending.lock_safe().clear();
         if let Some(mut w) = self.writer.lock().await.take() {
             let _ = w.shutdown().await;
@@ -234,6 +272,7 @@ pub(super) fn deliver(inner: &Arc<Inner>, message: MqttMessage) {
 /// loop, and a failed write race to report the same loss.
 pub(super) fn finish_disconnected(inner: &Arc<Inner>, reason: String) {
     let was_connected = inner.connected.swap(false, Ordering::Relaxed);
+    inner.discard_clean_incoming();
     // Dropping the senders wakes every `wait_for` with "connection closed".
     inner.pending.lock_safe().clear();
     if !was_connected {

@@ -3,6 +3,7 @@
 //! No I/O or connection-state logic lives here — see
 //! [`crate::client::inner`] and [`crate::client::io`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::protocol::packet::MAX_PACKET_SIZE;
@@ -125,12 +126,17 @@ pub struct ConnectOptions {
     /// MQTT 5.0 enhanced authentication (SCRAM, Kerberos, OAuth, …): the
     /// `Authentication Method` to announce in CONNECT. The broker may then
     /// send challenges, which are answered by the
-    /// [`MqttAuthHandler`] registered with `MqttClient::set_auth_handler`.
-    /// Requires [`MqttVersion::V5`].
+    /// [`MqttAuthHandler`] registered with `MqttClient::set_auth_handler`, or
+    /// a presence-aware [`MqttAuthExchange`]. A final-data verifier is mandatory
+    /// even if the server sends no final data. Enhanced-auth auto-reconnect
+    /// requires an exchange providing per-attempt initial data. Requires
+    /// [`MqttVersion::V5`] and a nonempty method.
     #[uniffi(default = None)]
     pub auth_method: Option<String>,
     /// Initial `Authentication Data` sent with CONNECT (e.g. a SCRAM
-    /// client-first message). Requires [`Self::auth_method`].
+    /// client-first message). Requires [`Self::auth_method`]. Static data is
+    /// single-use per client instance and cannot be combined with an exchange;
+    /// use [`MqttAuthExchange::initial`] for data refreshed on each attempt.
     #[uniffi(default = None)]
     pub auth_data: Option<Vec<u8>>,
 }
@@ -220,6 +226,9 @@ impl ConnectOptions {
         if self.auth_data.is_some() && self.auth_method.is_none() {
             return Err(Protocol("auth_data requires auth_method".into()));
         }
+        if self.auth_method.as_deref() == Some("") {
+            return Err(Protocol("auth_method must not be empty".into()));
+        }
         if let Some(will) = &self.will
             && !is_valid_topic_name(&will.topic)
         {
@@ -270,13 +279,79 @@ pub struct SubscribeResult {
     pub reason_code: u8,
 }
 
+/// Authentication data for one CONNECT or AUTH step. `None` omits the
+/// Authentication Data property; `Some(empty)` sends an empty property.
+/// A callback returns `None` instead of this record to abort the handshake.
+#[derive(Clone, uniffi::Record)]
+pub struct MqttAuthData {
+    pub data: Option<Vec<u8>>,
+}
+crate::redacted_debug!(MqttAuthData {} secret { data });
+
+/// One stateful, method-specific enhanced-authentication exchange. The same
+/// snapshotted object handles the complete handshake, including final server
+/// verification. `initial` runs once before **every** connection attempt; it
+/// must reset transcript state and supply fresh method-specific initial data
+/// whenever the method requires it. Returning `None` from `initial` or
+/// `respond`, returning false from `verify`, a panic or a timeout aborts.
+/// The application is responsible for freshness and full transcript
+/// verification; this interface does not itself implement an auth method.
+/// Callbacks run on blocking workers without the connection-state mutex held.
+/// A connection attempt occupies this client's single-flight slot until it
+/// finishes; synchronous re-entry into operations expecting a connected client
+/// or a second connection attempt will not complete the current handshake.
+/// **Do not share a stateful exchange instance between clients:** their
+/// handshakes can run concurrently and the per-client callback slots do not
+/// isolate a shared transcript. Prefer [`MqttAuthExchangeFactory`], which
+/// supplies a fresh, independent exchange for each attempt.
+#[uniffi::export(with_foreign)]
+pub trait MqttAuthExchange: Send + Sync {
+    fn initial(&self, method: String) -> Option<MqttAuthData>;
+    fn respond(&self, method: String, challenge: Option<Vec<u8>>) -> Option<MqttAuthData>;
+    fn verify(&self, method: String, data: Option<Vec<u8>>) -> bool;
+}
+
+/// Creates the exchange object for one authentication attempt. `create` is
+/// called before every manual connect and reconnect and must return a **fresh,
+/// independent** exchange each time, not an object shared with another active
+/// or timed-out attempt. `None`, a panic or a timeout aborts the attempt.
+/// The application must enforce this contract; object identity or transcript
+/// isolation cannot be verified across foreign runtimes. Factory callbacks run
+/// on blocking workers under the same per-client slot restrictions as
+/// [`MqttAuthExchange`].
+#[uniffi::export(with_foreign)]
+pub trait MqttAuthExchangeFactory: Send + Sync {
+    fn create(&self, method: String) -> Option<Arc<dyn MqttAuthExchange>>;
+}
+
 /// Answers the broker's authentication challenges during an MQTT 5.0
 /// enhanced-authentication handshake (see [`ConnectOptions::auth_method`]).
+/// This callback runs on a blocking worker without the connection-state
+/// mutex held. A timed-out callback can continue running; it retains this client's
+/// callback slot until it actually returns.
 #[uniffi::export(with_foreign)]
 pub trait MqttAuthHandler: Send + Sync {
     /// The broker sent `challenge` for `method`; return the response, or
-    /// `None` to abort the connection attempt.
+    /// `None` to abort the connection attempt. This legacy interface maps
+    /// absent and present-empty Authentication Data to the same empty vector;
+    /// use [`MqttAuthExchange`] when the distinction matters.
     fn respond(&self, method: String, challenge: Vec<u8>) -> Option<Vec<u8>>;
+}
+
+/// Verifies final authentication data on a successful MQTT 5 CONNACK, before
+/// the client becomes connected. It is called for every enhanced-auth success,
+/// including when `data` is absent, and on every reconnect. The application
+/// must validate the full method-specific transcript and reject missing data
+/// whenever its chosen method requires it. Returning false or panicking fails
+/// the connection closed. This interface is not itself an authentication
+/// algorithm and does not replace TLS or a reviewed implementation. Like the
+/// challenge handler, it runs on a blocking worker without the connection-state
+/// mutex held.
+/// The broker has already sent CONNACK by this point and may have attached a
+/// session; rejecting the server cannot undo remote effects such as a Will.
+#[uniffi::export(with_foreign)]
+pub trait MqttAuthVerifier: Send + Sync {
+    fn verify(&self, method: String, data: Option<Vec<u8>>) -> bool;
 }
 
 /// Callback interface implemented by foreign code to receive events from an
@@ -296,6 +371,17 @@ mod tests {
 
     fn opts() -> ConnectOptions {
         ConnectOptions::new("localhost", 1883, "cid", MqttVersion::V5)
+    }
+
+    #[test]
+    fn enhanced_auth_data_debug_is_redacted() {
+        let data = MqttAuthData {
+            data: Some(b"secret-nonce".to_vec()),
+        };
+        let shown = format!("{data:?}");
+        assert!(!shown.contains("secret-nonce"));
+        assert!(!shown.contains("115, 101"));
+        assert!(shown.contains("<redacted>"));
     }
 
     #[test]

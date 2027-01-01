@@ -467,6 +467,227 @@ impl MqttAuthProvider for FixedCredentials {
     }
 }
 
+/// Holds a CONNECT inside the broker's existing blocking authentication pool.
+struct HeldAuthentication {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl MqttAuthProvider for HeldAuthentication {
+    fn authenticate(&self, _: String, _: Option<String>, _: Option<Vec<u8>>) -> bool {
+        if let Some(entered) = self.entered.lock().unwrap().take() {
+            let _ = entered.send(());
+        }
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok()
+    }
+}
+
+#[tokio::test]
+async fn old_authentication_cannot_attach_after_broker_restart() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    broker.set_auth_provider(Arc::new(HeldAuthentication {
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(release_rx),
+    }));
+    let old = tokio::spawn(async move { client(port, "old-handshake").connect().await });
+    timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    broker.stop().await.unwrap();
+    broker.start().await.unwrap();
+    release_tx.send(()).unwrap();
+    let result = timeout(Duration::from_secs(5), old).await.unwrap().unwrap();
+    assert!(result.is_err(), "old handshake attached after restart");
+    assert_eq!(broker.client_count(), 0);
+    broker.stop().await.unwrap();
+}
+
+struct StopFromObserver {
+    broker: std::sync::Weak<MqttBroker>,
+    result: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+}
+
+impl mqtt_broker::MqttMessageObserver for StopFromObserver {
+    fn on_message(&self, _: String, _: mqtt_broker::ObservedMessage) {
+        let Some(broker) = self.broker.upgrade() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let stopped = runtime.block_on(broker.stop()).is_ok();
+            let _ = tx.send(stopped);
+        });
+        let stopped = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+        if let Some(result) = self.result.lock().unwrap().take() {
+            let _ = result.send(stopped);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observer_can_wait_for_reentrant_stop_without_commit_gate_deadlock() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let broker = Arc::new(broker);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    broker.set_message_observer(Arc::new(StopFromObserver {
+        broker: Arc::downgrade(&broker),
+        result: std::sync::Mutex::new(Some(tx)),
+    }));
+    let publisher = client(port, "reentrant-publisher");
+    publisher.connect().await.unwrap();
+    let _ = publisher
+        .publish("reentrant".into(), b"x".to_vec(), QoS::AtMostOnce, false)
+        .await;
+    assert!(
+        timeout(Duration::from_secs(5), rx).await.unwrap().unwrap(),
+        "reentrant stop waited for observer's commit gate"
+    );
+    assert!(!broker.is_running());
+}
+
+struct HeldTopicAuthorization {
+    action: mqtt_broker::TopicAction,
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl mqtt_broker::MqttAuthorizer for HeldTopicAuthorization {
+    fn authorize(
+        &self,
+        client_id: String,
+        action: mqtt_broker::TopicAction,
+        topic: String,
+    ) -> bool {
+        if client_id == "racing-client" && action == self.action && topic == "race/topic" {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            return self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .is_ok();
+        }
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn takeover_during_publish_authorization_drops_old_publish_and_retained_message() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let subscriber = client(port, "race-subscriber");
+    subscriber.set_message_listener(Arc::new(ChannelListener { tx }));
+    subscriber.connect().await.unwrap();
+    subscriber
+        .subscribe("race/topic".into(), QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    let old = Arc::new(client(port, "racing-client"));
+    old.connect().await.unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    broker.set_authorizer(Arc::new(HeldTopicAuthorization {
+        action: mqtt_broker::TopicAction::Publish,
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(release_rx),
+    }));
+    let publish = tokio::spawn({
+        let old = old.clone();
+        async move {
+            old.publish(
+                "race/topic".into(),
+                b"stale".to_vec(),
+                QoS::AtLeastOnce,
+                true,
+            )
+            .await
+        }
+    });
+    timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let replacement = client(port, "racing-client");
+    replacement.connect().await.unwrap();
+    release_tx.send(()).unwrap();
+    let _ = timeout(Duration::from_secs(5), publish)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_no_message(&mut rx).await;
+    // A fresh subscription would replay a retained stale PUBLISH if one was committed.
+    let (retained_tx, mut retained_rx) = mpsc::unbounded_channel();
+    let retained = client(port, "retained-check");
+    retained.set_message_listener(Arc::new(ChannelListener { tx: retained_tx }));
+    retained.connect().await.unwrap();
+    retained
+        .subscribe("race/topic".into(), QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    assert_no_message(&mut retained_rx).await;
+    retained.disconnect().await.unwrap();
+    replacement.disconnect().await.unwrap();
+    subscriber.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn takeover_during_subscribe_authorization_does_not_subscribe_replacement() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let old = Arc::new(client(port, "racing-client"));
+    old.connect().await.unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    broker.set_authorizer(Arc::new(HeldTopicAuthorization {
+        action: mqtt_broker::TopicAction::Subscribe,
+        entered: std::sync::Mutex::new(Some(entered_tx)),
+        release: std::sync::Mutex::new(release_rx),
+    }));
+    let subscribe = tokio::spawn({
+        let old = old.clone();
+        async move { old.subscribe("race/topic".into(), QoS::AtLeastOnce).await }
+    });
+    timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let replacement = client(port, "racing-client");
+    replacement.set_message_listener(Arc::new(ChannelListener { tx }));
+    replacement.connect().await.unwrap();
+    release_tx.send(()).unwrap();
+    let _ = timeout(Duration::from_secs(5), subscribe)
+        .await
+        .unwrap()
+        .unwrap();
+    let publisher = client(port, "race-publisher");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "race/topic".into(),
+            b"message".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_no_message(&mut rx).await;
+    publisher.disconnect().await.unwrap();
+    replacement.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn auth_provider_accepts_correct_credentials() {
     let (broker, port) = start_broker(|_| {}).await;
@@ -1301,7 +1522,14 @@ async fn polled_messages_and_events_work_without_any_callback() {
 mod enhanced_auth {
     use super::*;
     use mqtt_broker::{EnhancedAuthStep, MqttEnhancedAuthProvider};
-    use mqtt_client::MqttAuthHandler;
+    use mqtt_client::{MqttAuthHandler, MqttAuthVerifier};
+
+    struct Verify;
+    impl MqttAuthVerifier for Verify {
+        fn verify(&self, method: String, data: Option<Vec<u8>>) -> bool {
+            method == "X-ADD-ONE" && data.as_deref() == Some(b"welcome")
+        }
+    }
 
     /// Round 0: challenge with [7]. Round 1: the response must be [8].
     struct AddOne;
@@ -1344,6 +1572,7 @@ mod enhanced_auth {
         broker.set_enhanced_auth_provider(Arc::new(AddOne));
         let c = MqttClient::new(options(port, "eauth-ok"));
         c.set_auth_handler(Arc::new(Answer(None)));
+        c.set_auth_verifier(Arc::new(Verify));
         c.connect()
             .await
             .expect("challenge/response should succeed");
@@ -1360,6 +1589,7 @@ mod enhanced_auth {
         broker.set_enhanced_auth_provider(Arc::new(AddOne));
         let c = MqttClient::new(options(port, "eauth-bad"));
         c.set_auth_handler(Arc::new(Answer(Some(vec![99]))));
+        c.set_auth_verifier(Arc::new(Verify));
         let err = c.connect().await.unwrap_err();
         assert!(
             matches!(err, mqtt_client::MqttError::ConnectionRefused(_)),
@@ -1374,6 +1604,7 @@ mod enhanced_auth {
         let (broker, port) = start_broker(|_| {}).await;
         let c = MqttClient::new(options(port, "eauth-none"));
         c.set_auth_handler(Arc::new(Answer(None)));
+        c.set_auth_verifier(Arc::new(Verify));
         let err = c.connect().await.unwrap_err();
         assert!(
             matches!(err, mqtt_client::MqttError::ConnectionRefused(_)),
@@ -1387,6 +1618,7 @@ mod enhanced_auth {
         let (broker, port) = start_broker(|_| {}).await;
         broker.set_enhanced_auth_provider(Arc::new(AddOne));
         let c = MqttClient::new(options(port, "eauth-nohandler"));
+        c.set_auth_verifier(Arc::new(Verify));
         let err = c.connect().await.unwrap_err();
         assert!(
             matches!(&err, mqtt_client::MqttError::ConnectionRefused(m) if m.contains("MqttAuthHandler")),
@@ -1598,5 +1830,89 @@ async fn pull_style_auth_admits_and_refuses_per_the_applications_answer() {
     assert_eq!(broker.client_count(), 1);
 
     app.abort();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn websocket_peer_close_cancels_pending_topic_decision() {
+    let mut config = MqttBrokerConfig::new("127.0.0.1", 0);
+    config.ws_port = Some(0);
+    let broker = MqttBroker::new(config);
+    assert!(broker.configure_topic_queue(1, 2 * 1024 * 1024, 5000));
+    broker.enable_event_queue(8);
+    broker.start().await.unwrap();
+    let mut ws = connect_ws(broker.bound_ws_port().unwrap()).await;
+    let connect = Packet::Connect(ConnectPacket {
+        version: MqttVersion::V5,
+        client_id: "ws-policy".into(),
+        clean_start: true,
+        keep_alive: 30,
+        username: None,
+        password: None,
+        will: None,
+        properties: Properties::new(),
+    });
+    ws.send(Message::Binary(
+        connect.encode(MqttVersion::V5).unwrap().to_vec().into(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(ws.next().await, Some(Ok(Message::Binary(_)))));
+    let publish = Packet::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        topic: "ws/policy".into(),
+        packet_id: Some(1),
+        payload: bytes::Bytes::from_static(b"x"),
+        properties: Properties::new(),
+    });
+    ws.send(Message::Binary(
+        publish.encode(MqttVersion::V5).unwrap().to_vec().into(),
+    ))
+    .await
+    .unwrap();
+    let first = broker.next_topic_request(2000).await.unwrap();
+    let second = Packet::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        topic: "ws/large".into(),
+        packet_id: Some(2),
+        payload: bytes::Bytes::from(vec![7; 8192]),
+        properties: Properties::new(),
+    });
+    ws.send(Message::Binary(
+        second.encode(MqttVersion::V5).unwrap().to_vec().into(),
+    ))
+    .await
+    .unwrap();
+    assert!(broker.next_topic_request(50).await.is_none());
+    assert!(broker.resolve_topic_request(first.id, true));
+    let Some(Ok(Message::Binary(bytes))) =
+        timeout(Duration::from_secs(3), ws.next()).await.unwrap()
+    else {
+        panic!("expected PUBACK")
+    };
+    let mut buffer = bytes::BytesMut::from(&bytes[..]);
+    assert!(
+        matches!(Packet::decode(&mut buffer, MqttVersion::V5).unwrap(), Some(Packet::PubAck(a)) if a.packet_id == 1)
+    );
+    let req = broker.next_topic_request(2000).await.unwrap();
+    assert_eq!(req.topic, "ws/large");
+    ws.close(None).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(mqtt_broker::BrokerEvent::ClientDisconnected { client_id, .. }) =
+                broker.next_event(500).await
+                && client_id == "ws-policy"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!broker.resolve_topic_request(req.id, true));
     broker.stop().await.unwrap();
 }

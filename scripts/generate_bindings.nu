@@ -56,6 +56,18 @@ def main [
     # Build the library in the workspace the generator is compatible with.
     let tool = if $spec.kind == "external" { find-tool $spec.tool } else { "" }
     let root = (library-root $spec.uniffi)
+    if $spec.language == "haskell" {
+        # The 0.32 generator cannot lift a foreign interface returned inside
+        # Option. Adapt only this freshly copied workspace; never the native
+        # workspace or other languages. Fail if the patch no longer applies.
+        let patch = ($repo | path join "packaging" "haskell" "uniffi-compat.patch")
+        # Scratch lives beneath the repository. Without a discovery ceiling,
+        # `git apply` silently skips paths outside its current repo subdirectory.
+        with-env { GIT_CEILING_DIRECTORIES: ($root | path dirname) } {
+            ^git -C $root apply -p1 --check $patch
+            ^git -C $root apply -p1 $patch
+        }
+    }
 
     print $"==> building ($crate) \(release, cdylib + staticlib\) in ($root)"
     cd $root

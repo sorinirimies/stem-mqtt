@@ -63,6 +63,27 @@ defmodule StemMqttTest do
     assert {:error, {:io, _}} = Client.connect(client)
   end
 
+  defp start_connect_without_retaining_handle(port, request) do
+    {ref, _id} =
+      StemMqtt.Native.client_new(%{host: "127.0.0.1", port: port, version: :v311}, self())
+
+    :ok = StemMqtt.Native.client_connect(ref, request)
+  end
+
+  test "garbage collection cannot cancel an in-flight client connect" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    on_exit(fn -> :gen_tcp.close(listener) end)
+    {:ok, {_address, port}} = :inet.sockname(listener)
+    request = System.unique_integer([:positive, :monotonic])
+    start_connect_without_retaining_handle(port, request)
+    {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+    on_exit(fn -> :gen_tcp.close(socket) end)
+    assert {:ok, <<0x10, _rest::binary>>} = :gen_tcp.recv(socket, 0, 2_000)
+    :erlang.garbage_collect(self())
+    assert :ok = :gen_tcp.send(socket, <<0x20, 2, 0, 0>>)
+    assert_receive {:stem_mqtt_reply, ^request, {:ok, %{reason_code: 0}}}, 2_000
+  end
+
   test "invalid topics are rejected before reaching the network" do
     broker = started_broker()
     client = connected_client(broker, "bad-topic")

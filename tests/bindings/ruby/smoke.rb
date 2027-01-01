@@ -69,6 +69,10 @@ class AddOneHandler
   def respond(_method, challenge) = challenge.bytes.map { |b| b + 1 }.pack("C*")
 end
 
+class AddOneVerifier
+  def verify(method, data) = method == "X-ADD-ONE" && !data.nil? && data.b == "welcome".b
+end
+
 def options(port, client_id, username: nil, **extra)
   C::ConnectOptions.new(
     host: "127.0.0.1", port: port, client_id: client_id, version: C::MqttVersion::V5,
@@ -136,6 +140,7 @@ broker.set_enhanced_auth_provider(AddOneAuth.new)
 eopts = options(port, "rb-eauth", auth_method: "X-ADD-ONE", auth_data: "hello".b)
 eclient = C::MqttClient.new(eopts)
 eclient.set_auth_handler(AddOneHandler.new)
+eclient.set_auth_verifier(AddOneVerifier.new)
 eclient.connect
 check(eclient.is_connected, "enhanced auth connected")
 eclient.disconnect

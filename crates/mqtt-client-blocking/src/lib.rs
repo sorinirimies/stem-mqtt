@@ -22,14 +22,22 @@
 //! # Ok::<(), mqtt_client_blocking::Error>(())
 //! ```
 //!
-//! Scope: QoS 0 and 1 for publishing, QoS 0, 1 and 2 for receiving (a QoS 2 message is delivered
-//! once, when the PUBLISH arrives, and completed with PUBREC/PUBCOMP). Publishing at QoS 2 is
-//! refused with [`Error::Unsupported`]. Reconnecting is the caller's job: after an error, drop the
+//! Scope: QoS 0 and 1 for publishing. Legacy receiving accepts QoS 2 but does not track packet
+//! IDs, so a retransmitted PUBLISH can be delivered again; it is not exactly-once delivery.
+//! Publishing at QoS 2 is refused with [`Error::Unsupported`]. Reconnecting is the caller's job: after an error, drop the
 //! client and connect again.
 
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
+
+// Staged internal model, deliberately not wired to the legacy client or FFI.
+#[allow(dead_code)]
+mod qos2_session;
+
+// Private TCP retirement/rebind stage; not exposed by the legacy client or FFI.
+#[allow(dead_code)]
+mod tcp_session_transport;
 
 #[cfg(feature = "rustls")]
 pub mod tls;
@@ -43,7 +51,7 @@ use bytes::{Bytes, BytesMut};
 use mqtt_proto::MqttError;
 use mqtt_proto::ack::SimpleAck;
 use mqtt_proto::connect::{ConnectPacket, Will};
-use mqtt_proto::packet::{DisconnectPacket, Packet};
+use mqtt_proto::packet::{DisconnectPacket, MAX_PACKET_SIZE, Packet};
 use mqtt_proto::properties::Properties;
 use mqtt_proto::publish::PublishPacket;
 use mqtt_proto::subscribe::{SubscribeFilter, SubscribePacket, UnsubscribePacket};
@@ -124,6 +132,22 @@ impl Options {
     }
 }
 
+/// Opt-in logical inbound limits for [`Client::connect_with_limits`].
+///
+/// `max_incoming_packet_size` counts the complete encoded first frame.
+/// `max_inbox_bytes` counts only topic UTF-8 bytes plus payload bytes in the
+/// queued inbox; `max_inbox_messages` counts queued messages. All three must
+/// be nonzero, and the frame cap cannot exceed the MQTT protocol maximum.
+/// Limits exclude the 1 KiB read chunk, parser allocations, packet/property
+/// copies, spare capacity, transport/TLS state and messages handed to callers.
+/// They are not a total-memory, time, or security bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientLimits {
+    pub max_incoming_packet_size: usize,
+    pub max_inbox_messages: usize,
+    pub max_inbox_bytes: usize,
+}
+
 /// A message received from the broker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -188,12 +212,39 @@ pub struct Client<T: Transport> {
     next_id: u16,
     stats: Stats,
     inbox: VecDeque<Message>,
+    limits: Option<ClientLimits>,
+    inbox_bytes: usize,
+    terminal_inbound: Option<&'static str>,
+    reject_incoming_qos2: bool,
     session_present: bool,
 }
 
 impl<T: Transport> Client<T> {
     /// Send CONNECT over `io` and wait for the broker's answer.
-    pub fn connect(mut io: T, opts: Options) -> Result<Self> {
+    pub fn connect(io: T, opts: Options) -> Result<Self> {
+        Self::connect_inner(io, opts, None)
+    }
+
+    /// Connect with explicit logical input bounds. After a limit failure, all
+    /// operations except draining already queued messages with `poll` fail;
+    /// the drain performs no transport I/O. Drop the client after draining.
+    /// This constructor requires CONNACK as the first inbound packet and
+    /// preserves bytes following it for the returned client. The original
+    /// `connect` retains its existing behavior.
+    pub fn connect_with_limits(io: T, opts: Options, limits: ClientLimits) -> Result<Self> {
+        if limits.max_incoming_packet_size == 0
+            || limits.max_incoming_packet_size > MAX_PACKET_SIZE
+            || limits.max_inbox_messages == 0
+            || limits.max_inbox_bytes == 0
+        {
+            return Err(Error::Protocol(MqttError::Protocol(
+                "invalid inbound client limits".into(),
+            )));
+        }
+        Self::connect_inner(io, opts, Some(limits))
+    }
+
+    fn connect_inner(mut io: T, opts: Options, limits: Option<ClientLimits>) -> Result<Self> {
         let keep_alive_secs = u16::try_from(opts.keep_alive.as_secs()).unwrap_or(u16::MAX);
         let keep_alive = Duration::from_secs(u64::from(keep_alive_secs));
         let ping_every = opts.ping_interval.unwrap_or(keep_alive / 2);
@@ -231,10 +282,41 @@ impl<T: Transport> Client<T> {
             next_id: 0,
             stats: Stats::default(),
             inbox: VecDeque::new(),
+            limits,
+            inbox_bytes: 0,
+            terminal_inbound: None,
+            reject_incoming_qos2: false,
             session_present: false,
         };
         client.send(&Packet::Connect(connect))?;
         let deadline = Instant::now() + client.ack_timeout;
+        if let Some(limits) = limits {
+            // Return immediately at CONNACK, leaving any later frames in the
+            // read buffer for the returned client. No message can be ACKed
+            // and then lost inside a failed constructor.
+            loop {
+                match Packet::decode_with_limit(
+                    &mut client.buf,
+                    client.version,
+                    limits.max_incoming_packet_size,
+                )? {
+                    Some(Packet::ConnAck(ack)) => {
+                        client.stats.packets_rx += 1;
+                        if !ack.reason_code.is_success() {
+                            return Err(Error::Refused(ack.reason_code.0));
+                        }
+                        client.session_present = ack.session_present;
+                        return Ok(client);
+                    }
+                    Some(_) => return Err(Error::Unexpected("packet before CONNACK")),
+                    None => {}
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::Timeout("CONNACK"));
+                }
+                client.read_into_buffer(Duration::from_millis(50))?;
+            }
+        }
         loop {
             for packet in client.pump(Duration::from_millis(50))? {
                 if let Packet::ConnAck(ack) = packet {
@@ -260,8 +342,47 @@ impl<T: Transport> Client<T> {
         self.stats
     }
 
+    /// Number of received messages waiting for `poll`. These can be drained
+    /// after a terminal inbound failure without performing further transport I/O.
+    pub fn pending_messages(&self) -> usize {
+        self.inbox.len()
+    }
+
+    /// Prevent future incoming QoS 2 PUBLISH/PUBREL processing. The first
+    /// such packet makes the client terminal, without sending PUBREC/PUBCOMP;
+    /// messages already queued can still be drained. Enable this immediately
+    /// after a limited CONNECT to avoid untracked QoS 2 retransmissions.
+    pub fn reject_incoming_qos2(&mut self) {
+        self.reject_incoming_qos2 = true;
+    }
+
     /// Publish a message. QoS 1 waits for the broker's PUBACK; QoS 2 is not supported.
+    /// For compatibility this method does not inspect MQTT 5 PUBACK reason codes.
     pub fn publish(&mut self, topic: &str, payload: &[u8], qos: QoS, retain: bool) -> Result<()> {
+        self.publish_impl(topic, payload, qos, retain, false)
+    }
+
+    /// Publish and check MQTT 5 PUBACK reason codes; success and no matching
+    /// subscribers are accepted, all other codes return an error.
+    pub fn publish_checked(
+        &mut self,
+        topic: &str,
+        payload: &[u8],
+        qos: QoS,
+        retain: bool,
+    ) -> Result<()> {
+        self.publish_impl(topic, payload, qos, retain, true)
+    }
+
+    fn publish_impl(
+        &mut self,
+        topic: &str,
+        payload: &[u8],
+        qos: QoS,
+        retain: bool,
+        checked: bool,
+    ) -> Result<()> {
+        self.check_limit_state()?;
         let packet_id = match qos {
             QoS::AtMostOnce => None,
             QoS::AtLeastOnce => Some(self.next_packet_id()),
@@ -278,64 +399,137 @@ impl<T: Transport> Client<T> {
         }))?;
         self.stats.messages_tx += 1;
         if let Some(id) = packet_id {
-            self.wait_for("PUBACK", |p| {
-                matches!(p, Packet::PubAck(a) if a.packet_id == id).then_some(())
+            let code = self.wait_for("PUBACK", |p| match p {
+                Packet::PubAck(a) if a.packet_id == id => Some(a.reason_code),
+                _ => None,
             })?;
+            if checked && self.version.is_v5() && !matches!(code, 0x00 | 0x10) {
+                return Err(Error::Protocol(MqttError::Protocol(format!(
+                    "PUBACK rejected or invalid reason code {code:#04x}"
+                ))));
+            }
         }
         Ok(())
     }
 
     /// Subscribe to a topic filter (`+` and `#` allowed) and wait for the SUBACK.
     pub fn subscribe(&mut self, filter: &str, qos: QoS) -> Result<()> {
+        self.subscribe_impl(filter, qos, false)
+    }
+
+    /// Subscribe with exact single-filter SUBACK cardinality and granted QoS checks.
+    pub fn subscribe_checked(&mut self, filter: &str, qos: QoS) -> Result<()> {
+        self.subscribe_impl(filter, qos, true)
+    }
+
+    fn subscribe_impl(&mut self, filter: &str, qos: QoS, checked: bool) -> Result<()> {
+        self.check_limit_state()?;
         let id = self.next_packet_id();
         self.send(&Packet::Subscribe(SubscribePacket {
             packet_id: id,
             filters: vec![SubscribeFilter::new(filter, qos)],
             properties: Properties::default(),
         }))?;
-        let code = self.wait_for("SUBACK", |p| match p {
-            Packet::SubAck(a) if a.packet_id == id => Some(a.reason_codes.first().copied()),
+        let (count, code) = self.wait_for("SUBACK", |p| match p {
+            Packet::SubAck(a) if a.packet_id == id => {
+                Some((a.reason_codes.len(), a.reason_codes.first().copied()))
+            }
             _ => None,
         })?;
+        if checked && count != 1 {
+            return Err(Error::Unexpected(
+                "SUBACK reason count does not match the single filter",
+            ));
+        }
         match code {
-            Some(c) if c.is_success() => Ok(()),
-            Some(c) => Err(Error::SubscribeRefused(c.0)),
+            Some(c) if c.is_success() && (!checked || c.0 <= qos.as_u8()) => Ok(()),
+            Some(c) if !c.is_success() => Err(Error::SubscribeRefused(c.0)),
+            Some(_) => Err(Error::Unexpected("SUBACK granted invalid or higher QoS")),
             None => Err(Error::Unexpected("SUBACK without a reason code")),
         }
     }
 
-    /// Unsubscribe from a topic filter and wait for the UNSUBACK.
+    /// Unsubscribe and wait for UNSUBACK. For compatibility this method does
+    /// not inspect MQTT 5 UNSUBACK reason codes.
     pub fn unsubscribe(&mut self, filter: &str) -> Result<()> {
+        self.unsubscribe_impl(filter, false)
+    }
+
+    /// Unsubscribe and check the single MQTT 5 UNSUBACK reason code.
+    pub fn unsubscribe_checked(&mut self, filter: &str) -> Result<()> {
+        self.unsubscribe_impl(filter, true)
+    }
+
+    fn unsubscribe_impl(&mut self, filter: &str, checked: bool) -> Result<()> {
+        self.check_limit_state()?;
         let id = self.next_packet_id();
         self.send(&Packet::Unsubscribe(UnsubscribePacket {
             packet_id: id,
             topic_filters: vec![filter.to_string()],
             properties: Properties::default(),
         }))?;
-        self.wait_for("UNSUBACK", |p| {
-            matches!(p, Packet::UnsubAck(a) if a.packet_id == id).then_some(())
-        })
+        let (count, code) = self.wait_for("UNSUBACK", |p| match p {
+            Packet::UnsubAck(a) if a.packet_id == id => {
+                Some((a.reason_codes.len(), a.reason_codes.first().copied()))
+            }
+            _ => None,
+        })?;
+        if checked && self.version.is_v5() {
+            if count != 1 {
+                return Err(Error::Unexpected(
+                    "UNSUBACK reason count does not match the single filter",
+                ));
+            }
+            let code = code.expect("count checked");
+            if !matches!(code, 0x00 | 0x11) {
+                return Err(Error::Protocol(MqttError::Protocol(format!(
+                    "UNSUBACK rejected or invalid reason code {code:#04x}"
+                ))));
+            }
+        }
+        Ok(())
     }
 
     /// Wait up to `wait` for a message. Also answers the broker's acknowledgements and sends a
     /// PINGREQ when the connection has been idle, so call it at least every few seconds.
+    /// After an opt-in inbound limit or QoS 2 rejection, this returns already
+    /// queued messages without I/O, then returns the terminal error.
     pub fn poll(&mut self, wait: Duration) -> Result<Option<Message>> {
-        if let Some(m) = self.inbox.pop_front() {
+        // Already queued messages may have been acknowledged on the wire.
+        // Even a terminal limit failure must not make those messages vanish.
+        if let Some(m) = self.pop_inbox() {
             return Ok(Some(m));
         }
+        self.check_limit_state()?;
         self.keep_alive_tick()?;
         self.pump(wait)?;
         self.keep_alive_tick()?;
-        Ok(self.inbox.pop_front())
+        Ok(self.pop_inbox())
     }
 
     /// Say goodbye (no will message is sent) and give the transport back.
     pub fn disconnect(mut self) -> Result<T> {
+        self.check_limit_state()?;
         self.send(&Packet::Disconnect(DisconnectPacket::normal()))?;
         Ok(self.io)
     }
 
     // ── internals ───────────────────────────────────────────────────────────
+
+    fn check_limit_state(&self) -> Result<()> {
+        if let Some(reason) = self.terminal_inbound {
+            return Err(Error::Protocol(MqttError::Protocol(reason.into())));
+        }
+        Ok(())
+    }
+
+    fn pop_inbox(&mut self) -> Option<Message> {
+        let message = self.inbox.pop_front()?;
+        if self.limits.is_some() {
+            self.inbox_bytes -= message.topic.len() + message.payload.len();
+        }
+        Some(message)
+    }
 
     fn next_packet_id(&mut self) -> u16 {
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
@@ -371,6 +565,20 @@ impl<T: Transport> Client<T> {
     /// Read what arrives within `wait`, handle protocol packets, queue messages, and return the
     /// acknowledgement packets for the caller that is waiting for one.
     fn pump(&mut self, wait: Duration) -> Result<Vec<Packet>> {
+        // Limited CONNECT may leave complete frames behind after CONNACK.
+        // Parse them before another read, including when the peer has closed.
+        // The legacy path retains its existing read-first behavior.
+        if self.limits.is_some() && !self.buf.is_empty() {
+            let (acks, progressed) = self.decode_buffer()?;
+            if progressed {
+                return Ok(acks);
+            }
+        }
+        self.read_into_buffer(wait)?;
+        self.decode_buffer().map(|(acks, _)| acks)
+    }
+
+    fn read_into_buffer(&mut self, wait: Duration) -> Result<()> {
         self.io
             .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
         let mut chunk = [0u8; 1024];
@@ -392,11 +600,41 @@ impl<T: Transport> Client<T> {
                 ) => {}
             Err(e) => return Err(e.into()),
         }
+        Ok(())
+    }
+
+    fn decode_buffer(&mut self) -> Result<(Vec<Packet>, bool)> {
         let mut acks = Vec::new();
-        while let Some(packet) = Packet::decode(&mut self.buf, self.version)? {
+        let mut progressed = false;
+        loop {
+            let decoded = if let Some(limits) = self.limits {
+                Packet::decode_with_limit(
+                    &mut self.buf,
+                    self.version,
+                    limits.max_incoming_packet_size,
+                )
+            } else {
+                Packet::decode(&mut self.buf, self.version)
+            };
+            let packet = match decoded {
+                Ok(Some(packet)) => packet,
+                Ok(None) => break,
+                Err(error) => {
+                    if self.limits.is_some() && matches!(error, MqttError::PacketTooLarge(_)) {
+                        self.terminal_inbound = Some("inbound limit exceeded; client is terminal");
+                    }
+                    return Err(error.into());
+                }
+            };
+            progressed = true;
             self.stats.packets_rx += 1;
             match packet {
                 Packet::Publish(p) => {
+                    if self.reject_incoming_qos2 && p.qos == QoS::ExactlyOnce {
+                        self.terminal_inbound =
+                            Some("incoming QoS 2 is unsupported; client is terminal");
+                        return Err(Error::Unsupported("incoming QoS 2"));
+                    }
                     self.stats.messages_rx += 1;
                     let ack = match (p.qos, p.packet_id) {
                         (QoS::AtLeastOnce, Some(id)) => {
@@ -407,6 +645,23 @@ impl<T: Transport> Client<T> {
                         }
                         _ => None,
                     };
+                    if let Some(limits) = self.limits {
+                        let next_bytes = p
+                            .topic
+                            .len()
+                            .checked_add(p.payload.len())
+                            .and_then(|len| self.inbox_bytes.checked_add(len));
+                        if self.inbox.len() >= limits.max_inbox_messages
+                            || next_bytes.is_none_or(|len| len > limits.max_inbox_bytes)
+                        {
+                            self.terminal_inbound =
+                                Some("inbound limit exceeded; client is terminal");
+                            return Err(Error::Protocol(MqttError::Protocol(
+                                "incoming message inbox limit exceeded".into(),
+                            )));
+                        }
+                        self.inbox_bytes = next_bytes.expect("checked above");
+                    }
                     self.inbox.push_back(Message {
                         topic: p.topic,
                         payload: p.payload.to_vec(),
@@ -418,6 +673,11 @@ impl<T: Transport> Client<T> {
                     }
                 }
                 Packet::PubRel(a) => {
+                    if self.reject_incoming_qos2 {
+                        self.terminal_inbound =
+                            Some("incoming QoS 2 is unsupported; client is terminal");
+                        return Err(Error::Unsupported("incoming QoS 2 PUBREL"));
+                    }
                     self.send(&Packet::PubComp(SimpleAck::success(a.packet_id)))?
                 }
                 Packet::PingResp => self.ping_sent = None,
@@ -431,7 +691,7 @@ impl<T: Transport> Client<T> {
                 _ => {}
             }
         }
-        Ok(acks)
+        Ok((acks, progressed))
     }
 
     /// Wait for the first packet `matcher` accepts (messages that arrive meanwhile are queued).
@@ -549,6 +809,133 @@ mod tests {
             out.push(p);
         }
         out
+    }
+
+    fn connected_v5() -> Client<Script> {
+        let mut io = Script::default();
+        io.incoming.push_back(vec![0x20, 3, 0, 0, 0]);
+        let mut opts = Options::new("test-v5");
+        opts.version = MqttVersion::V5;
+        Client::connect(io, opts).unwrap()
+    }
+
+    #[test]
+    fn checked_puback_reason_codes_and_legacy_compatibility() {
+        for (code, success) in [
+            (0x00, true),
+            (0x10, true),
+            (0x11, false),
+            (0x80, false),
+            (0x87, false),
+        ] {
+            let mut c = connected_v5();
+            c.io.incoming.push_back(vec![0x40, 4, 0, 1, code, 0]);
+            assert_eq!(
+                c.publish_checked("a", b"x", QoS::AtLeastOnce, false)
+                    .is_ok(),
+                success,
+                "code {code:#x}"
+            );
+        }
+        let mut c = connected_v5();
+        c.io.incoming.push_back(vec![0x40, 4, 0, 1, 0x87, 0]);
+        assert!(
+            c.publish("a", b"x", QoS::AtLeastOnce, false).is_ok(),
+            "legacy method remains unchanged"
+        );
+    }
+
+    #[test]
+    fn checked_unsuback_reason_codes_cardinality_and_legacy_compatibility() {
+        for (codes, success) in [
+            (vec![0x00], true),
+            (vec![0x11], true),
+            (vec![0x12], false),
+            (vec![0x87], false),
+            (vec![], false),
+            (vec![0, 0], false),
+        ] {
+            let mut c = connected_v5();
+            let mut ack = vec![0xb0, (3 + codes.len()) as u8, 0, 1, 0];
+            ack.extend_from_slice(&codes);
+            c.io.incoming.push_back(ack);
+            assert_eq!(
+                c.unsubscribe_checked("a").is_ok(),
+                success,
+                "codes {codes:?}"
+            );
+        }
+        let mut c = connected_v5();
+        c.io.incoming.push_back(vec![0xb0, 4, 0, 1, 0, 0x87]);
+        assert!(
+            c.unsubscribe("a").is_ok(),
+            "legacy method remains unchanged"
+        );
+        let mut c = connected(vec![vec![0xb0, 2, 0, 1]]);
+        assert!(
+            c.unsubscribe_checked("a").is_ok(),
+            "MQTT 3.1.1 UNSUBACK has no reasons"
+        );
+    }
+
+    #[test]
+    fn checked_suback_rejects_overgrant_and_wrong_cardinality() {
+        for (codes, success) in [
+            (vec![0], true),
+            (vec![1], true),
+            (vec![2], false),
+            (vec![0x80], false),
+            (vec![], false),
+            (vec![0, 1], false),
+        ] {
+            let mut c = connected_v5();
+            let mut ack = vec![0x90, (3 + codes.len()) as u8, 0, 1, 0];
+            ack.extend_from_slice(&codes);
+            c.io.incoming.push_back(ack);
+            assert_eq!(
+                c.subscribe_checked("a", QoS::AtLeastOnce).is_ok(),
+                success,
+                "codes {codes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_qos2_retransmission_remains_duplicated_for_compatibility() {
+        let mut c = connected(vec![]);
+        let first = publish_in("a", b"x", QoS::ExactlyOnce, Some(9));
+        let mut duplicate = first.clone();
+        duplicate[0] |= 0x08; // DUP=1, same packet id
+        c.io.incoming.push_back(first);
+        c.io.incoming.push_back(duplicate);
+        assert_eq!(
+            c.poll(Duration::from_millis(5)).unwrap().unwrap().payload,
+            b"x"
+        );
+        assert_eq!(
+            c.poll(Duration::from_millis(5)).unwrap().unwrap().payload,
+            b"x"
+        );
+    }
+
+    #[test]
+    fn qos2_rejection_fences_publish_and_pubrel_without_acknowledgement() {
+        for frame in [
+            publish_in("a", b"x", QoS::ExactlyOnce, Some(9)),
+            vec![0x62, 2, 0, 9],
+        ] {
+            let mut c = limited_client(small_limits());
+            c.reject_incoming_qos2();
+            let before = c.io.written.clone();
+            c.io.incoming.push_back(frame);
+            assert!(matches!(
+                c.poll(Duration::from_millis(5)),
+                Err(Error::Unsupported(_))
+            ));
+            assert_eq!(c.pending_messages(), 0);
+            assert_eq!(c.io.written, before);
+            assert!(c.poll(Duration::from_millis(5)).is_err());
+        }
     }
 
     #[test]
@@ -831,6 +1218,292 @@ mod tests {
             c.poll(Duration::from_millis(5)),
             Err(Error::Protocol(_))
         ));
+    }
+
+    // Baseline characterization, not a desired security guarantee. A bridge
+    // must not claim bounded client memory until configurable limits exist.
+    #[test]
+    fn baseline_announced_maximum_packet_is_not_rejected_early() {
+        let header = vec![0x30, 0xff, 0xff, 0xff, 0x7f];
+        let mut c = connected(vec![header.clone()]);
+        assert!(c.poll(Duration::from_millis(5)).unwrap().is_none());
+        assert_eq!(&c.buf[..], header);
+    }
+
+    #[test]
+    fn baseline_messages_accumulate_in_inbox_while_waiting_for_ack() {
+        const COUNT: usize = 2048;
+        let mut c = connected(vec![]);
+        for _ in 0..COUNT {
+            c.io.incoming
+                .push_back(bytes(&Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    topic: "queued".into(),
+                    packet_id: None,
+                    payload: Bytes::from_static(&[7; 64]),
+                    properties: Properties::new(),
+                })));
+        }
+        c.io.incoming
+            .push_back(bytes(&Packet::PubAck(SimpleAck::success(1))));
+        c.publish("out", b"message", QoS::AtLeastOnce, false)
+            .unwrap();
+        assert_eq!(c.inbox.len(), COUNT);
+    }
+
+    fn limited_client(limits: ClientLimits) -> Client<Script> {
+        let mut io = Script::default();
+        io.incoming.push_back(connack(0));
+        Client::connect_with_limits(io, Options::new("limited"), limits).unwrap()
+    }
+
+    fn small_limits() -> ClientLimits {
+        ClientLimits {
+            max_incoming_packet_size: 128,
+            max_inbox_messages: 2,
+            max_inbox_bytes: 16,
+        }
+    }
+
+    #[test]
+    fn opt_in_frame_limit_fails_on_announced_header_and_stays_terminal() {
+        let mut c = limited_client(small_limits());
+        c.io.incoming.push_back(vec![0x30, 0x80, 0x01]); // 128-byte body + header
+        assert!(matches!(
+            c.poll(Duration::from_millis(5)),
+            Err(Error::Protocol(MqttError::PacketTooLarge(_)))
+        ));
+        assert!(c.publish("out", b"x", QoS::AtMostOnce, false).is_err());
+        assert!(c.poll(Duration::from_millis(5)).is_err());
+    }
+
+    #[test]
+    fn opt_in_inbox_count_and_byte_overflow_are_terminal() {
+        for (count, bytes, payload, iterations) in [(2, 100, 1, 3), (10, 7, 2, 3)] {
+            let mut limits = small_limits();
+            limits.max_inbox_messages = count;
+            limits.max_inbox_bytes = bytes;
+            let mut c = limited_client(limits);
+            for _ in 0..iterations {
+                c.io.incoming
+                    .push_back(publish_in("ab", &vec![7; payload], QoS::AtMostOnce, None));
+            }
+            c.io.incoming.push_back(bytes_for_ack(1));
+            assert!(c.publish("out", b"x", QoS::AtLeastOnce, false).is_err());
+            let expected = count.min(bytes / (2 + payload));
+            assert_eq!(c.pending_messages(), expected);
+            assert!(c.inbox_bytes <= bytes);
+            assert!(c.subscribe("x", QoS::AtMostOnce).is_err());
+            for _ in 0..expected {
+                let m = c.poll(Duration::from_millis(5)).unwrap().unwrap();
+                assert_eq!(m.topic, "ab");
+                assert_eq!(m.payload, vec![7; payload]);
+            }
+            assert_eq!(c.pending_messages(), 0);
+            assert!(c.poll(Duration::from_millis(5)).is_err());
+        }
+    }
+
+    fn bytes_for_ack(id: u16) -> Vec<u8> {
+        bytes(&Packet::PubAck(SimpleAck::success(id)))
+    }
+
+    #[test]
+    fn opt_in_poll_releases_logical_inbox_reservation() {
+        let mut c = limited_client(small_limits());
+        c.io.incoming
+            .push_back(publish_in("ab", b"12", QoS::AtMostOnce, None));
+        c.io.incoming
+            .push_back(publish_in("cd", b"34", QoS::AtMostOnce, None));
+        c.io.incoming.push_back(bytes_for_ack(1));
+        c.publish("out", b"x", QoS::AtLeastOnce, false).unwrap();
+        assert_eq!(c.inbox_bytes, 8);
+        assert!(c.poll(Duration::from_millis(5)).unwrap().is_some());
+        assert_eq!(c.inbox_bytes, 4);
+        assert!(c.poll(Duration::from_millis(5)).unwrap().is_some());
+        assert_eq!(c.inbox_bytes, 0);
+    }
+
+    #[test]
+    fn limited_overflow_keeps_previously_acked_messages_drainable() {
+        let mut limits = small_limits();
+        limits.max_inbox_messages = 1;
+        let mut c = limited_client(limits);
+        c.io.incoming
+            .push_back(publish_in("a", b"first", QoS::AtLeastOnce, Some(41)));
+        c.io.incoming
+            .push_back(publish_in("b", b"second", QoS::AtLeastOnce, Some(42)));
+        c.io.incoming.push_back(bytes_for_ack(1));
+        assert!(c.publish("out", b"x", QoS::AtLeastOnce, false).is_err());
+        let sent = decode_all(&c.io.written);
+        assert!(
+            sent.iter()
+                .any(|p| matches!(p, Packet::PubAck(a) if a.packet_id == 41))
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|p| matches!(p, Packet::PubAck(a) if a.packet_id == 42))
+        );
+        let before_writes = c.io.written.clone();
+        let before_reads = c.io.incoming.clone();
+        let drained = c.poll(Duration::from_secs(30)).unwrap().unwrap();
+        assert_eq!(drained.payload, b"first");
+        assert!(c.poll(Duration::from_secs(30)).is_err());
+        assert!(c.publish("out", b"x", QoS::AtMostOnce, false).is_err());
+        assert_eq!(c.io.written, before_writes);
+        assert_eq!(c.io.incoming, before_reads);
+    }
+
+    #[test]
+    fn limited_connack_and_messages_in_one_read_are_not_dropped() {
+        let mut limits = small_limits();
+        limits.max_inbox_messages = 1;
+        let mut io = Script::default();
+        let mut same_read = connack(0);
+        same_read.extend_from_slice(&publish_in("a", b"first", QoS::AtLeastOnce, Some(41)));
+        same_read.extend_from_slice(&publish_in("b", b"second", QoS::AtLeastOnce, Some(42)));
+        io.incoming.push_back(same_read);
+        io.closed_after_script = true;
+        let mut c = Client::connect_with_limits(io, Options::new("combined"), limits).unwrap();
+        assert_eq!(c.pending_messages(), 0);
+        assert!(
+            !decode_all(&c.io.written)
+                .iter()
+                .any(|p| matches!(p, Packet::PubAck(_)))
+        );
+        assert!(c.poll(Duration::from_millis(5)).is_err());
+        let drained = c.poll(Duration::from_millis(5)).unwrap().unwrap();
+        assert_eq!(drained.payload, b"first");
+        let sent = decode_all(&c.io.written);
+        assert!(
+            sent.iter()
+                .any(|p| matches!(p, Packet::PubAck(a) if a.packet_id == 41))
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|p| matches!(p, Packet::PubAck(a) if a.packet_id == 42))
+        );
+        assert!(c.poll(Duration::from_millis(5)).is_err());
+    }
+
+    #[test]
+    fn limited_connack_and_one_message_before_eof_are_processed() {
+        let mut io = Script::default();
+        let mut same_read = connack(0);
+        same_read.extend_from_slice(&publish_in("a", b"payload", QoS::AtMostOnce, None));
+        io.incoming.push_back(same_read);
+        io.closed_after_script = true;
+        let mut c =
+            Client::connect_with_limits(io, Options::new("combined"), small_limits()).unwrap();
+        assert_eq!(
+            c.poll(Duration::from_millis(5)).unwrap().unwrap().payload,
+            b"payload"
+        );
+        assert!(matches!(
+            c.poll(Duration::from_millis(5)),
+            Err(Error::Closed)
+        ));
+    }
+
+    #[test]
+    fn limited_connect_rejects_publish_before_connack_without_acknowledging() {
+        use std::sync::{Arc, Mutex};
+        struct RecordIo {
+            script: Script,
+            writes: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Read for RecordIo {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.script.read(out)
+            }
+        }
+        impl Write for RecordIo {
+            fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+                self.writes.lock().unwrap().extend_from_slice(input);
+                Ok(input.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Transport for RecordIo {
+            fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut script = Script::default();
+        let mut same_read = publish_in("a", b"first", QoS::AtLeastOnce, Some(41));
+        same_read.extend_from_slice(&connack(0));
+        script.incoming.push_back(same_read);
+        let io = RecordIo {
+            script,
+            writes: writes.clone(),
+        };
+        assert!(
+            Client::connect_with_limits(io, Options::new("bad-order"), small_limits()).is_err()
+        );
+        assert!(
+            !decode_all(&writes.lock().unwrap())
+                .iter()
+                .any(|p| matches!(p, Packet::PubAck(_)))
+        );
+    }
+
+    #[test]
+    fn opt_in_exact_frame_and_utf8_inbox_byte_limits_succeed() {
+        let incoming = publish_in("é", b"ab", QoS::AtMostOnce, None);
+        let limits = ClientLimits {
+            max_incoming_packet_size: incoming.len(),
+            max_inbox_messages: 1,
+            max_inbox_bytes: 4, // two UTF-8 bytes + two payload bytes
+        };
+        let mut c = limited_client(limits);
+        c.io.incoming.push_back(incoming);
+        let msg = c.poll(Duration::from_millis(5)).unwrap().unwrap();
+        assert_eq!(msg.topic, "é");
+        assert_eq!(msg.payload, b"ab");
+        assert_eq!(c.inbox_bytes, 0);
+    }
+
+    #[test]
+    fn opt_in_inbox_overflow_does_not_ack_rejected_qos1() {
+        let mut limits = small_limits();
+        limits.max_inbox_messages = 1;
+        let mut c = limited_client(limits);
+        c.io.incoming
+            .push_back(publish_in("a", b"one", QoS::AtLeastOnce, Some(41)));
+        c.io.incoming
+            .push_back(publish_in("b", b"two", QoS::AtLeastOnce, Some(42)));
+        c.io.incoming.push_back(bytes_for_ack(1));
+        assert!(c.publish("out", b"x", QoS::AtLeastOnce, false).is_err());
+        let sent = decode_all(&c.io.written);
+        assert!(
+            sent.iter()
+                .any(|p| matches!(p, Packet::PubAck(a) if a.packet_id == 41))
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|p| matches!(p, Packet::PubAck(a) if a.packet_id == 42))
+        );
+    }
+
+    #[test]
+    fn opt_in_invalid_limits_fail_before_connect() {
+        let mut limits = small_limits();
+        limits.max_incoming_packet_size = 0;
+        assert!(Client::connect_with_limits(Script::default(), Options::new("x"), limits).is_err());
+        let mut limits = small_limits();
+        limits.max_inbox_messages = 0;
+        assert!(Client::connect_with_limits(Script::default(), Options::new("x"), limits).is_err());
+        let mut limits = small_limits();
+        limits.max_inbox_bytes = 0;
+        assert!(Client::connect_with_limits(Script::default(), Options::new("x"), limits).is_err());
     }
 
     #[test]

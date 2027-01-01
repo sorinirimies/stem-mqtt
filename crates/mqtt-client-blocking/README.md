@@ -26,10 +26,54 @@ You own the loop: call `poll` regularly. It receives messages, acknowledges them
 PINGREQ when the connection is idle (a silent broker becomes `Error::Timeout`). Reconnecting is
 yours too: after an error, drop the client and connect again (with a growing pause).
 
+**Resource limits:** the original `Client::connect` remains unchanged: it has
+no configurable inbound frame or queued-message limits and accepts an
+announcement up to the MQTT protocol maximum. For an opt-in alternative,
+`Client::connect_with_limits(io, options, ClientLimits { ... })` accepts a
+nonzero maximum encoded incoming frame size, inbox message count, and inbox
+logical-byte total. The latter counts each queued message's UTF-8 topic bytes
+plus payload bytes. These limits also apply while waiting for other
+acknowledgements. The limited constructor requires CONNACK as the first inbound
+packet, returns immediately after it, and preserves any following frames already
+read for the returned client. This deliberately differs from legacy `connect`:
+a PUBLISH before CONNACK is rejected without sending a PUBACK.
+
+A frame or inbox limit violation returns an error and prevents further transport
+I/O and mutating operations, including `disconnect`. **Call `poll` to drain
+already queued messages first:** each call returns one immediately without I/O,
+then returns the terminal error when the queue is empty. Such messages may have
+already been acknowledged; dropping the client or consuming `disconnect`
+without draining discards queued messages. The overflowed QoS 1/2 message is not
+acknowledged by this client. Drop and reconnect after draining if appropriate;
+this recovery does not guarantee delivery after a process crash or eliminate
+duplicates following ambiguous transport errors.
+
+**Protocol compatibility:** the legacy `publish` and `unsubscribe` methods
+retain their historical behavior of accepting a matching MQTT 5 acknowledgement
+without checking its reason code. Applications that need rejection reporting
+can opt into `publish_checked` and `unsubscribe_checked`; `subscribe_checked`
+also checks the single-filter SUBACK count and granted QoS. These methods are
+not complete MQTT validators. The legacy receive path does not deduplicate QoS 2
+PUBLISH retransmissions and must not be relied on for exactly-once delivery.
+To fail closed instead, call `reject_incoming_qos2` immediately after a limited
+CONNECT, before processing incoming packets. A QoS 2 PUBLISH or PUBREL then
+makes the client terminal without sending PUBREC or PUBCOMP; already queued
+messages remain drainable. This does not undo QoS 2 effects from an earlier
+session or earlier use of the client.
+
+These are **not total-memory or security bounds**. The client can read up to
+1 KiB before checking the frame, and the limits exclude allocation overhead and
+capacity, parsing and property allocations, transient copies, ACK vectors,
+transport/TLS state, outbound data, and messages already returned to callers.
+They do not bound an application's other clients, transport operations, worker
+threads or total time. The opt-in limits are not yet independently reviewed.
+For the experimental Blood custom-transport bridge and its prerequisites, see
+the [design note](../../docs/blood-blocking-transport-design.md).
+
 | | |
 |---|---|
 | Publish | QoS 0 and 1 (QoS 1 waits for the PUBACK); retained messages; QoS 2 is refused with `Error::Unsupported` |
-| Receive | QoS 0, 1 and 2 (a QoS 2 message is delivered once and completed with PUBREC/PUBCOMP) |
+| Receive | QoS 0 and 1; legacy QoS 2 processing sends PUBREC/PUBCOMP but does **not** track packet IDs and may deliver retransmissions more than once |
 | Session | credentials, will message, clean session, keep-alive, MQTT 3.1.1 or 5.0 |
 | Transport | anything implementing `Transport` (`Read + Write + set_read_timeout`); `TcpStream` out of the box; TLS via the `rustls` feature (PCs) or your SDK's TLS stream (firmware), see [Securing a client](#securing-a-client) |
 | Stats | `Client::stats()`: packets, bytes and messages each way, for a status screen |

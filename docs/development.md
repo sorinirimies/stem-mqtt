@@ -42,8 +42,20 @@ package. A weekly scheduled run catches upstream generator drift.
 GitHub's blocking `test-darling` job cross-compiles Rust tests for
 `x86_64-apple-darwin` with cargo-zigbuild and runs them single-threaded under
 [Darling](https://github.com/darlinghq/darling) in a pinned Docker image on
-`ubuntu-24.04`. It stands in for native macOS on all GitHub CI events,
+`ubuntu-24.04`. It provides broad macOS-target coverage on all GitHub CI events,
 including manual dispatch. Gitea CI remains Linux-only.
+
+Darling cannot reliably unwind the intentional verifier and authentication
+factory callback panics in `robustness_panic`; the hosted Darling run
+`53084616282` reproduced both failures. Of these new regressions, only the two
+named panic cases are filtered from Darling. The combined factory regression
+remains intact, and a separate nonpanic refusal/static-conflict regression
+still runs under Darling. Every pull request and push to main, master or develop also runs the unfiltered panic binary as a blocking job on the
+standard GitHub-hosted `macos-latest` runner; the job checks both test names
+are present before running it. This targeted native job does not cover the
+other Darling exceptions. Public-repository hosted runners are free under
+GitHub's standard runner policy; repository visibility and billing settings
+are not changed by this workflow.
 
 The smoke step creates and checks the workspace symlink **inside Darling** before
 running tests. Cargo embeds absolute workspace paths in `CARGO_BIN_EXE_*`, which
@@ -53,8 +65,8 @@ from Linux after startup can leave the symlink invisible to the guest. Build,
 smoke, and test diagnostics are uploaded as `darling-trial-results`.
 
 Known gaps live in [`scripts/ci/darling_skip.toml`](../scripts/ci/darling_skip.toml).
-CI does not cover Apple Silicon or native macOS filesystem and kernel behaviour;
-test on native macOS separately when needed. See [Darling toolchain updates](darling-updates.md)
+The targeted native job does not establish broad Apple Silicon or native macOS
+filesystem and kernel coverage; test those separately when needed. See [Darling toolchain updates](darling-updates.md)
 for image upkeep.
 
 ## Nushell scripts

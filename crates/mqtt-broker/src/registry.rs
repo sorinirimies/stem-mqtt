@@ -171,6 +171,14 @@ impl SessionRegistry {
             return Err(AttachError::QuotaExceeded);
         }
 
+        // IDs fence late connection work. Never wrap and reuse one; on
+        // exhaustion refuse before evicting an existing connection.
+        // `sessions` is write-locked for the whole attach, so no other attach
+        // can race this checked load/store.
+        let conn_id = self.next_conn_id.load(Ordering::Relaxed);
+        let next = conn_id.checked_add(1).ok_or(AttachError::Stopped)?;
+        self.next_conn_id.store(next, Ordering::Relaxed);
+
         // Evict the previous connection, if any.
         if let Some(session) = &existing
             && let Some(mut old) = session.lock_safe().conn.take()
@@ -199,7 +207,6 @@ impl SessionRegistry {
             }
         };
 
-        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         {
             let mut guard = session.lock_safe();
             guard.version = req.version;
@@ -272,6 +279,17 @@ impl SessionRegistry {
         }
     }
 
+    /// Whether this exact connection still owns the session. Callers that
+    /// subsequently mutate session state must also hold the broker commit
+    /// gate, so attachment cannot interleave between check and mutation.
+    pub(crate) fn is_current(&self, client_id: &str, conn_id: u64) -> bool {
+        self.with_session(client_id, |s| {
+            s.conn.as_ref().map(|c| c.id) == Some(conn_id)
+        })
+        .unwrap_or(false)
+    }
+
+    #[cfg(any(test, feature = "bench-internals"))]
     pub fn send_to(&self, client_id: &str, packet: &Packet) -> bool {
         self.with_session(client_id, |s| s.send_packet(packet))
             .unwrap_or(false)
@@ -279,12 +297,28 @@ impl SessionRegistry {
 
     /// Flush messages queued while the client was offline (they were
     /// already QoS-adjusted when queued).
+    #[cfg(feature = "bench-internals")]
     pub fn flush_offline_queue(&self, client_id: &str) {
         self.with_session(client_id, |s| {
             for msg in std::mem::take(&mut s.queued) {
                 s.deliver(msg);
             }
         });
+    }
+
+    /// Flush only while the same connection remains attached. A late
+    /// handshake must not flush a replacement connection's session.
+    pub(crate) fn flush_offline_queue_for(&self, client_id: &str, conn_id: u64) -> bool {
+        self.with_session(client_id, |s| {
+            if s.conn.as_ref().map(|conn| conn.id) != Some(conn_id) {
+                return false;
+            }
+            for msg in std::mem::take(&mut s.queued) {
+                s.deliver(msg);
+            }
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// Hold an inbound QoS 2 PUBLISH until its PUBREL. Returns `false` when
@@ -628,6 +662,45 @@ mod tests {
 
         registry.detach("c", second.conn_id, true);
         assert_eq!(registry.client_count(), 0);
+    }
+
+    #[test]
+    fn late_outbound_and_flush_never_target_replacement_connection() {
+        let registry = SessionRegistry::new();
+        let (req, mut old_peer) = request("c", false, 0);
+        let old_outbound = crate::session::ConnectionOutbound::new(
+            "c".into(),
+            req.sender.clone(),
+            req.budget.clone(),
+            req.version,
+        );
+        let old = registry.attach(req).unwrap();
+        let (req, mut new_peer) = request("c", false, 0);
+        let new = registry.attach(req).unwrap();
+
+        assert!(old_outbound.send_packet(&Packet::PingResp));
+        assert_eq!(old_peer.received(), 1);
+        assert_eq!(new_peer.received(), 0);
+        assert!(!registry.flush_offline_queue_for("c", old.conn_id));
+        assert!(registry.flush_offline_queue_for("c", new.conn_id));
+        assert_eq!(new_peer.received(), 0);
+    }
+
+    #[test]
+    fn exhausted_connection_ids_refuse_takeover_without_evicting() {
+        let registry = SessionRegistry::new();
+        registry.next_conn_id.store(u64::MAX - 1, Ordering::Relaxed);
+        let (req, mut peer) = request("c", true, 0);
+        let first = registry.attach(req).unwrap();
+        assert_eq!(first.conn_id, u64::MAX - 1);
+        let (req, _replacement_peer) = request("c", true, 0);
+        assert_eq!(registry.attach(req).unwrap_err(), AttachError::Stopped);
+        assert_eq!(
+            peer.shutdown_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        assert!(registry.send_to("c", &Packet::PingResp));
+        assert_eq!(registry.client_count(), 1);
     }
 
     #[test]

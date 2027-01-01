@@ -1,0 +1,78 @@
+// Pure tests run in a separate native cohort, without the FFI test's loader environment.
+test "pure consumer code runs alongside the native provider" {
+    assert("sensors/lab/temp" != "sensors/+/temp")
+}
+
+priv fn close_client_quiet(move client: stem_mqtt.Object_Client) needs { stem_mqtt.UniffiFfi } {
+    let _ignored = try stem_mqtt.close_Client(move client)
+}
+priv fn close_broker_quiet(move broker: stem_mqtt.Object_Broker) needs { stem_mqtt.UniffiFfi } {
+    let _ignored = try stem_mqtt.close_Broker(move broker)
+}
+
+test "separate package can use the generated MQTT client and broker" {
+    provide { stem_mqtt.UniffiFfi, stem_mqtt.UniffiBloodCopy, stem_mqtt.UniffiBloodAsync } {
+        assert(stem_mqtt.f_codec_topic_matches("pkg/+", "pkg/example")?)
+        let properties = Vec.new<u8>(); properties.push(0u8)
+        let payload = Vec.new<u8>(); payload.push(255u8)
+        let encoded = stem_mqtt.f_codec_encode_publish(stem_mqtt.Record_WirePublish {
+            f_dup: false, f_qos: 0u8, f_retain: false, f_topic: "pkg/example",
+            f_packet_id: .None, f_payload: payload, f_properties: properties,
+        }, true)?
+        let .Some(decoded) = stem_mqtt.f_codec_decode_packet(encoded, true, 4096u32)? else { assert(false); return }
+        let .Some(publish) = decoded.f_publish else { assert(false); return }
+        assert(publish.f_topic == "pkg/example" && publish.f_payload.view_of()[0] == 255)
+        let broker = stem_mqtt.f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        stem_mqtt.f_Broker_start(broker)?
+        let .Some(port) = stem_mqtt.f_Broker_bound_port(broker)? else { assert(false); return }
+        let client = stem_mqtt.f_Client_new("127.0.0.1", port, "blood-consumer", true, 2u32)?
+        defer close_client_quiet(move client)
+        let result = stem_mqtt.f_Client_connect(client)?
+        assert(result.f_reason_code == 0)
+        assert(stem_mqtt.f_Client_subscribe(client, "pkg/example", 1u8)? == 1)
+        let payload = Vec.new<u8>(); payload.push(42u8)
+        stem_mqtt.f_Client_publish(client, "pkg/example", payload, 1u8, false)?
+        let .Some(message) = stem_mqtt.f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(message.f_payload.len() == 1 && message.f_payload.view_of()[0] == 42u8)
+        let unsubscribe = stem_mqtt.f_Client_start_unsubscribe(client, "pkg/example")?
+        defer close_operation_quiet(move unsubscribe)
+        let .Some(done) = stem_mqtt.f_ClientOperation_wait(unsubscribe, 2000u32)? else { assert(false); return }
+        assert(done is .V_Unsubscribed)
+        stem_mqtt.f_Client_disconnect(client)?
+        stem_mqtt.f_Broker_stop(broker)?
+    }
+}
+
+priv fn close_operation_quiet(move operation: stem_mqtt.Object_ClientOperation) needs { stem_mqtt.UniffiFfi } {
+    let _ignored = try stem_mqtt.close_ClientOperation(move operation)
+}
+
+test "separate package exposes experimental queued enhanced auth" {
+    provide { stem_mqtt.UniffiFfi, stem_mqtt.UniffiBloodCopy, stem_mqtt.UniffiBloodAsync } {
+        let broker = stem_mqtt.f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        stem_mqtt.f_Broker_configure_enhanced_auth_queue(broker, 1u32)?
+        stem_mqtt.f_Broker_start(broker)?
+        let .Some(port) = stem_mqtt.f_Broker_bound_port(broker)? else { assert(false); return }
+        let options = stem_mqtt.f_client_options("127.0.0.1", port, "consumer-auth", true, 1u32)?
+        let client = stem_mqtt.f_Client_with_queued_auth(options, "X")?
+        defer close_client_quiet(move client)
+        let operation = stem_mqtt.f_Client_start_connect(client)?
+        defer close_operation_quiet(move operation)
+        let .Some(initial) = stem_mqtt.f_Client_next_enhanced_auth_request(client, 2000u32)? else { assert(false); return }
+        assert(initial.f_phase is .V_Initial)
+        assert(stem_mqtt.f_Client_resolve_enhanced_auth_request(client, initial.f_id, true, .None)?)
+        let .Some(round) = stem_mqtt.f_Broker_next_enhanced_auth_request(broker, 2000u32)? else { assert(false); return }
+        assert(stem_mqtt.f_Broker_resolve_enhanced_auth_request(broker, round.f_id, .V_Success, .Some(Vec.new<u8>()))?)
+        let .Some(verify) = stem_mqtt.f_Client_next_enhanced_auth_request(client, 2000u32)? else { assert(false); return }
+        assert(verify.f_phase is .V_Verify)
+        let .Some(data) = verify.f_data else { assert(false); return }
+        assert(data.len() == 0)
+        assert(stem_mqtt.f_Client_resolve_enhanced_auth_request(client, verify.f_id, true, .None)?)
+        let .Some(result) = stem_mqtt.f_ClientOperation_wait(operation, 2000u32)? else { assert(false); return }
+        assert(result is .V_Connected)
+        stem_mqtt.f_Client_disconnect(client)?
+        stem_mqtt.f_Broker_stop(broker)?
+    }
+}

@@ -13,22 +13,12 @@ use mqtt_client::{
     ConnectOptions, MqttClient, MqttError, MqttMessage, MqttMessageListener, MqttVersion, QoS,
     TlsOptions,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, Instant, timeout};
 
-async fn read_packet(stream: &mut TcpStream, buf: &mut BytesMut) -> Packet {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(p) = Packet::decode(buf, MqttVersion::V5).unwrap() {
-                return p;
-            }
-            assert!(stream.read_buf(buf).await.unwrap() > 0, "peer closed");
-        }
-    })
-    .await
-    .expect("timed out waiting for a packet")
-}
+pub mod robustness_support;
+use robustness_support::read_packet;
 
 /// Accepts one connection, completes the CONNECT/CONNACK handshake, then
 /// hands the raw stream to `then`.
@@ -212,8 +202,15 @@ fn debug_output_never_contains_credentials() {
 /// client in an unbounded loop.
 #[tokio::test]
 async fn endless_auth_challenges_are_cut_off() {
-    use mqtt_client::MqttAuthHandler;
     use mqtt_client::protocol::packet::AuthPacket;
+    use mqtt_client::{MqttAuthHandler, MqttAuthVerifier};
+
+    struct Verify;
+    impl MqttAuthVerifier for Verify {
+        fn verify(&self, _: String, _: Option<Vec<u8>>) -> bool {
+            true
+        }
+    }
 
     struct Echo;
     impl MqttAuthHandler for Echo {
@@ -251,6 +248,7 @@ async fn endless_auth_challenges_are_cut_off() {
     options.auth_method = Some("X".into());
     let client = MqttClient::new(options);
     client.set_auth_handler(Arc::new(Echo));
+    client.set_auth_verifier(Arc::new(Verify));
     let err = timeout(Duration::from_secs(10), client.connect())
         .await
         .expect("must give up instead of looping")

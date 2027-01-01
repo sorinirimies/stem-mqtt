@@ -3,10 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches:
-      - main
-      - master
-      - develop
+    branches: [main, master, develop]
   workflow_dispatch:
   # Weekly: the third-party generators are community projects pinned in
   # scripts/bindings/spec.nu — a scheduled run surfaces upstream drift without
@@ -24,6 +21,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Generated Blood sources and linked consumers are part of the CI gate.
+  blood:
+    uses: ./.github/workflows/blood-gate.yml
+
   # ── 1. Formatting ────────────────────────────────────────────────────────────
   fmt:
     name: fmt
@@ -96,6 +97,28 @@ jobs:
 
       - name: cargo test --workspace
         run: cargo test --workspace --exclude stem_mqtt_nif --all-features --all-targets
+
+  # Darling cannot unwind intentional callback panics reliably. Keep these
+  # exact cases mandatory on a standard native macOS runner as well.
+  test-macos-panic:
+    name: test (native macOS callback panics)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify and run callback panic regressions
+        run: |
+          cargo test --locked -p stem-mqtt-client --test robustness_panic -- --list > panic-tests.txt
+          grep -Fx 'panicking_verifier_is_refused: test' panic-tests.txt
+          grep -Fx 'exchange_factory_refusal_panic_and_static_conflict_fail_closed: test' panic-tests.txt
+          cargo test --locked -p stem-mqtt-client --test robustness_panic -- --test-threads=1
 
   # macOS stand-in for routine runs: x86_64 macOS test binaries under Darling.
   test-darling:

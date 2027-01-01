@@ -137,7 +137,7 @@ A refused client makes the `connect()` future complete exceptionally with an `Ex
 wrapping `uniffi.mqtt_client.MqttException.ConnectionRefused`. Enhanced authentication: implement
 `MqttEnhancedAuthProvider.step(clientId, method, data, round)` returning
 `new EnhancedAuthStep(EnhancedAuthOutcome.CONTINUE, bytes)` (broker) and
-`MqttAuthHandler.respond(method, challenge)` (client, with `authMethod`/`authData` set).
+`MqttAuthHandler.respond(method, challenge)` (client, with `authMethod`/`authData` set). Register an `MqttAuthVerifier` to validate server-final data before the client connects.
 
 ## TLS
 

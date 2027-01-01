@@ -182,7 +182,21 @@ are contained and never kill a connection, and an auth provider that panics mean
   Kerberos, OAuth, …) during CONNECT. The provider's `step(client_id, method, data, round)` returns an
   `EnhancedAuthStep { outcome: Continue | Success | Failure, data }`; the broker relays challenges as AUTH
   packets and returns `data` on success in the CONNACK. A CONNECT naming a method with no provider
-  registered is refused (`0x8C`). The matching client side is `MqttAuthHandler`.
+  registered is refused (`0x8C`). Legacy `Continue` always sends Authentication Data, including an
+  empty property; legacy `Success` omits empty data. For explicit property presence and concurrent
+  transcript isolation, prefer `set_enhanced_auth_provider_v2` with `MqttEnhancedAuthProviderV2`:
+  its step returns `EnhancedAuthStepV2` with `data: None` (absent) or `Some(empty)` (present-empty).
+  Its `attempt_id` is non-reused across broker instances sharing a loaded library instance; it is not
+  stable across processes or independently loaded copies. Key transcript state by this ID, not client
+  ID. No completion callback is guaranteed after cancellation, timeout or disconnect: provider-owned
+  state must have explicit capacity and expiry. The legacy interface does not identify attempts and
+  must not assume client ID uniquely identifies a concurrent handshake.
+  Methods and duplicate authentication properties are checked at
+  CONNECT and continuation AUTH; replacing either provider fences uncommitted results from the old one.
+  Provider callbacks run on blocking workers, with at most 1,024 outstanding steps including timed-out
+  calls until their closures return; saturation denies. The matching client side preferably uses
+  `MqttAuthExchangeFactory`, or the legacy handler and mandatory verifier. Implement and independently review the chosen authentication
+  method; the hooks are not a security certification.
 
 ## Pull-style events
 

@@ -1,0 +1,460 @@
+# Experimental callback-free facade
+
+This **unpublished, incomplete** UniFFI facade wraps the existing Rust MQTT
+client and broker. It is not a native Blood implementation or a stable public
+API. It currently exposes client connect, subscribe, publish, message
+polling, unsubscribe and disconnect, plus an embedded broker and its existing
+pull-authentication queue. The original simple constructors remain;
+`client_options` and `broker_options` provide Rust defaults for the additional
+`with_options` constructors. Options include client TLS, credentials, last
+will, reconnect and limits, and broker TLS/mTLS, WebSocket listeners and
+limits. Client WebSocket transport is not provided by the underlying client. The client queue drops its oldest
+message on overflow; capacity zero disables it. The pull-auth queue counts
+all outstanding requests (including pulled and resolved-but-not-reaped) against
+its configured count, clamped to 4096, and a fixed 64 MiB logical byte budget.
+Over-capacity or oversized new requests deny; requests wait at most 10 seconds.
+The budget includes conservative CONNECT wire-packet, decoded-vector,
+read-buffer, transport and credential reservations; it is not a total-memory
+bound. Cancellation, disabling, stop/restart and auth-mode changes invalidate
+pending decisions, and attachment rechecks the auth-mode generation. A zero
+capacity disables the queue and restores the broker's `allow_anonymous` policy.
+A focused independent re-review found no new concrete defects, but did not
+run tests or prove concurrency/FFI safety; this is not production certification.
+
+The facade also provides a **static exact-match topic ACL** and separate
+bounded pull queues for broker events and message observations, plus queued
+dynamic topic decisions. A partial protocol codec exposes frame decoding,
+typed encoding/decoding for all 15 control-packet families through separate
+APIs, bounded incremental frame buffering, typed MQTT 5 property blocks and
+topic helpers (details below). An experimental
+pull-style enhanced-auth path is present but has not received independent
+security/concurrency review. It does **not** provide direct foreign callbacks,
+a full protocol codec, or proven transport/FFI safety. An experimental
+callback-free bridge to the blocking client is included, but it does not expose
+the Rust generic `Transport` trait directly and is not reviewed or production
+ready; see the [design note](../../docs/blood-blocking-transport-design.md).
+It is not feature or API parity. Errors are mapped
+to facade-owned variants with the original display text; Rust error variants are
+not preserved. Do not expose an anonymous or unencrypted broker to untrusted
+networks as a production service. **`tls_only` disables plain MQTT/TCP, not
+the separate cleartext WebSocket listener**: leave `ws_port` unset when no
+cleartext listener is acceptable. Skipping TLS certificate verification is
+unsafe outside isolated testing.
+
+### Partial protocol codec
+
+`codec_decode_packet(input, mqtt5, max_packet_size)` parses one packet from a
+byte vector and returns `None` for an incomplete frame. A successful result
+reports its control-packet type, consumed length, and the original frame;
+trailing bytes are left for the caller to handle. All 15 control-packet types
+are recognized, but this function returns structured fields only for PUBLISH.
+`codec_encode_publish`
+encodes a `WirePublish` for MQTT 3.1.1 or 5.0. QoS 0 requires an absent packet
+ID; QoS 1/2 require a nonzero ID. For MQTT 5, properties are supplied as one
+complete length-prefixed MQTT property block (`[0]` for none); MQTT 3.1.1
+requires an empty vector. Decoded property blocks are canonicalized, while
+`DecodedPacket.frame` retains the exact original bytes.
+
+The separate `codec_encode_control` / `codec_decode_control` functions expose
+`WireControl` variants for PUBACK, PUBREC, PUBREL, PUBCOMP, PINGREQ, PINGRESP,
+DISCONNECT and MQTT 5 AUTH. Their ACK/reason fields use ordered `WireProperty`
+lists. Decoding returns the exact first frame and consumed length, `None` for
+an incomplete frame, and an error for a complete unsupported packet family.
+It uses the same maximum-first-frame-size and permissive Rust parser as
+`codec_decode_packet`, and parses the frame twice, creating extra copies.
+Encoding rejects zero ACK packet IDs, AUTH under MQTT 3.1.1 and MQTT 3.1.1
+ACK/DISCONNECT fields that would otherwise be silently discarded. It does not
+validate reason codes or property placement. The underlying decoder can accept
+zero ACK IDs and extraneous body bytes, including bytes in PING frames; never
+use successful decoding alone as protocol or security validation. Re-encoding
+may canonicalize or drop such bytes; retain the original frame when exact
+preservation matters. No foreign-callback or threading behavior is added.
+
+`codec_encode_session` / `codec_decode_session` cover CONNECT, CONNACK,
+SUBSCRIBE, SUBACK, UNSUBSCRIBE and UNSUBACK. CONNECT carries its own version;
+on decode its `WireConnect.mqtt5` comes from the packet, regardless of the
+function argument. On encode they must match. `WireConnectWill.properties`
+carries the Will Delay Interval; a missing password is distinct from an empty
+one. MQTT 3.1.1 CONNACK uses the Rust codec's MQTT 5-equivalent reason values:
+0, 0x84, 0x85, 0x88, 0x86 and 0x87. Other values are rejected on 3.1.1
+encoding to avoid lossy mapping. Likewise, the encoder rejects zero packet
+IDs, empty subscribe/unsubscribe filter lists, non-default MQTT 3.1.1
+subscription options, nonempty MQTT 3.1.1 properties or UNSUBACK reason
+codes, and SUBACK codes not representable in 3.1.1.
+
+The session decoder uses the same permissive parser, parses the frame twice,
+and returns exact frame bytes separately. It may accept malformed input, such
+as CONNECT reserved flags or extraneous body bytes; unknown MQTT 3.1.1
+CONNACK return codes are mapped to a generic reason and may not re-encode.
+Retain the original frame for exact bytes. Typed fields alone are not a
+validation result; reason codes, property placement, topic validity, packet
+state, and many other protocol rules are not comprehensively checked.
+
+`CodecStream.new(max_packet_size, max_buffered)` is an incremental,
+callback-free first-frame buffer, not a transport: both limits must be nonzero,
+`max_packet_size <= max_buffered`, and `max_buffered` cannot exceed 16 MiB.
+`feed` appends an entire chunk or rejects it without changing the buffer;
+callers can split and retry a rejected chunk after consuming frames. `next`
+returns and consumes one complete `DecodedPacket`, returns `None` for an
+incomplete frame, and leaves buffered bytes unchanged on parse error. `clear`
+discards buffered bytes explicitly but does **not** securely erase memory.
+Supply the negotiated version on every `next` call; CONNECT carries its own
+version. To get other typed families, pass the returned frame to the control
+or session decoder.
+
+The stream limit counts only unconsumed wire bytes. It does not bound vector
+capacity, FFI input copies made before `feed`, parser allocations, frame or
+payload copies, decoded values, or the number of streams. Methods serialize
+with a synchronous mutex and do no I/O; no arbitrary-thread Blood FFI safety is
+claimed. A consumed cursor avoids shifting the tail for every frame; occasional
+compaction on a later feed can move buffered trailing bytes. Complete decoding
+creates copies. The stream inherits the underlying parser's
+permissive behavior and is not an authentication, protocol-conformance,
+backpressure or resource-safety proof. No foreign transport callback is added.
+
+`codec_encode_properties` and `codec_decode_properties` convert a complete
+MQTT 5 length-prefixed property block to and from an ordered list of
+`WireProperty` variants covering all 27 identifiers supported by `mqtt-proto`.
+Order and duplicates are retained; an empty `AuthenticationData` value is
+present-empty, while omitting that variant omits the property. These helpers
+can prepare or inspect the property block on `WirePublish`. Decoding rejects
+trailing bytes, truncated data and unknown identifiers. Encoding enforces
+wire-length limits and rejects NUL in strings and oversized variable integers.
+Re-encoding can canonicalize length encodings; retain the original bytes if
+byte-for-byte preservation matters. The helpers do not enforce which properties
+or values are legal on a given packet, duplicate rules, or authentication
+semantics. The caller must enforce those rules. Property lists and FFI copies
+have no facade-level byte/count budget; do not treat these helpers as bounded
+parsers for untrusted input.
+
+The frame limit applies to the **first frame**, not the supplied vector, FFI
+copies, decoded properties, temporary allocations or caller-held results; it
+is not a total-memory limit. The functions follow the existing Rust parser,
+which is **not a complete MQTT semantic or security validator**: it does not
+establish negotiated state, authenticate peers, validate every packet's
+property placement, or replace a conforming broker/client. Topic-name,
+filter-syntax and filter-match helpers mirror the Rust helpers: matching does
+not validate inputs, and filter syntax does not independently validate shared
+subscription groups. Typed packet coverage does not provide strict validation,
+complete Rust codec feature/API parity or complete MQTT validation.
+
+### Experimental callback-free blocking transport bridge
+
+`BridgeClient` adapts the Rust blocking client to bytes supplied by the Blood
+application. `bridge_options(client_id, mqtt5)` creates settings; construct a
+bridge, start one operation, then repeatedly service `take_write` and inbound
+bytes while polling `poll_result`. `input_remaining` is a capacity snapshot:
+do not read more from the external transport than can be fed unless the
+application can retain and retry the excess. `feed_input` appends all bytes or
+rejects the chunk unchanged; `finish_input` marks EOF *after* accepted bytes.
+
+Each `take_write` is delivered once and remains in flight until the caller
+reports actual transport acceptance using `complete_write(id, count, false)`.
+Partial writes are supported and produce subsequent requests. The caller must
+preserve byte order, handle its transport's flush semantics, and report only
+bytes actually accepted. A failed, zero-length or oversized completion makes
+the bridge transport terminal (the bridge may then require message draining).
+A timed-out or failed write can already have changed the external
+transport: **never retry unknown-effect bytes on a new session**. Close the
+external transport and discard stale completions. Request IDs are predictable,
+scoped to one bridge, non-reused and not authentication tokens. `take_write`
+returns `None` after closure; check `poll_result` for the terminal result.
+
+A bridge owns one dedicated Rust OS thread, not a Tokio worker or foreign
+callback. Up to 16 workers are admitted per loaded copy of the library, with
+no shared cap across copies. Commands are single-flight and a result must be
+consumed before starting the next. A command failure without queued messages returns `Failed` and closes the
+bridge. If messages are queued, it returns `DrainRequired` instead: close the
+external transport, consume the result, and repeatedly start and consume `poll`
+operations. Each `Polled(Some(message))` returns a queued message without I/O;
+continue until `Drained`, which closes the bridge. Only `poll` is accepted in
+this state. Draining or explicit close is necessary to release the worker; no
+time limit is imposed on the application. An acknowledged message can still be
+lost if the application explicitly closes, drops the handle, fails to consume
+or persist a returned message, crashes, or encounters an FFI failure.
+
+A requested graceful disconnect returns `PendingMessages(count)` instead of
+sending DISCONNECT if messages are queued; poll those messages and retry the
+disconnect. Invalid submissions are rejected without starting work.
+`close` or dropping the last handle discards any queued messages, wakes the worker and prevents new work,
+but does not close the application's socket, join the worker, preempt foreign
+I/O, or undo already accepted bytes. Cancelling one operation without closing
+the bridge is not supported. The application must keep polling the blocking
+client (including for keepalive), and must supply a reliable ordered duplex
+transport. The bridge supports QoS 0/1 publishing and subscriptions only;
+it rejects a QoS 2 subscription locally. Because the blocking client does not
+track inbound QoS 2 packet IDs, the bridge also fails terminally on an incoming
+QoS 2 PUBLISH or PUBREL without sending PUBREC/PUBCOMP, including on resumed
+sessions; already queued messages remain drainable. The bridge checks MQTT 5
+PUBACK and UNSUBACK reason codes and rejects SUBACK over-grants or wrong
+single-filter reason counts. MQTT 5 PUBACK `0x10` (no matching subscribers)
+and UNSUBACK `0x11` (no subscription existed) are successful outcomes; these
+are not claims of subscriber delivery. MQTT 3.1.1 UNSUBACK has no reason codes.
+These checks do not make the underlying permissive parser a complete MQTT
+validator.
+
+Per bridge, the inbound FIFO is at most 65,536 logical bytes, a pulled write
+is at most 16,384 bytes and one is in flight, an incoming encoded packet is at
+most 262,144 bytes, and the opt-in inbox is at most 256 messages / 262,144
+logical topic-plus-payload bytes. A command's payload is at most 65,536 bytes
+and text fields at most 4,096 bytes; CONNECT password and Will payload are at
+most 65,535 bytes by MQTT wire encoding. Configured ACK and per-write timeouts are
+1–30,000 ms; polling waits at most 30,000 ms. A partial write starts another
+per-write deadline, so these do **not** bound overall operation time. The
+worker cap, queue and inbox limits exclude allocator overhead, read-ahead,
+parser and FFI copies, caller-owned buffers, transport/TLS state, messages held
+by callers, OS thread stacks and other library instances. They are not a
+total-memory or wall-clock bound.
+
+The application owns the socket and **must authenticate and verify TLS peers**
+when appropriate; the bridge does not provide TLS. The Blood real-socket test
+currently covers cleartext MQTT on Linux x86-64, not custom TLS, arbitrary
+foreign threading or all lifecycles. The bridge and new blocking-client limits
+require independent security, concurrency, resource-accounting and FFI review;
+tests are not proofs. Do not mark the FFI services shareable on this basis.
+
+### Experimental queued enhanced authentication
+
+`Client.with_queued_auth(options, method)` selects MQTT 5 pull decisions; the
+broker uses `configure_enhanced_auth_queue(capacity)`. Start the connection
+with `Client.start_connect` and service both endpoints' `next_enhanced_auth_request`
+queues on the same Blood thread, then poll the operation handle. Client phases
+are Initial, Challenge and Verify. For Initial/Challenge, `allow = true` sends
+optional response data; for Verify it accepts the server only with `data = None`.
+Broker decisions are Continue, Success or Failure. `None` data omits the MQTT
+property; `Some(empty)` sends a present-empty property. Request IDs are
+non-reused within their queue instance; client attempt IDs are scoped to one
+client, broker attempt IDs to one loaded broker library. Attempt IDs are
+predictable and are not authentication tokens.
+
+These are hooks, **not an implementation or certification of SCRAM or any
+other method**. The application must generate fresh per-attempt initial data,
+isolate concurrent transcripts, validate the entire method and server-final
+transcript, and bound and expire any state it retains. Wrong or missing
+verification must deny. The queue path has not yet received independent
+security/concurrency review and is not ready for production use.
+
+The broker caps queued attempts and decisions at 1,024 and uses a shared
+64 MiB logical budget. Each client has its own one-attempt/one-decision queue
+and a separate 64 MiB budget; there is no process-wide client budget. A lease
+stays charged across rounds, peer reads, and broker Will admission until
+attachment; decisions stay charged until reaped. The conservative reservation
+includes retained CONNECT/options, request/response data, a 132 KiB AUTH frame
+limit and amplified property-vector slots, plus transport/read-ahead reserves.
+Queued client AUTH **and CONNACK** frames and queued broker AUTH frames over
+132 KiB are rejected even when the general packet limit is larger. The broker
+monitors peer EOF with bounded read-ahead; the client applies backpressure but
+may not detect EOF while waiting for a decision. A request times out after ten
+seconds; the enhanced exchange is limited to 30 seconds, excluding subsequent
+broker Will policy admission. Queue/mode changes and disconnect/stop cancel
+pending enhanced-auth decisions and fence activation/attachment. A separate
+Will decision already pending may continue until it resolves or times out;
+its old enhanced-auth reservation remains charged until the connection is
+reaped. A rejection write/shutdown has a separate 20-second timeout. Overflow,
+late, duplicate, missing and cancelled decisions fail closed. These limits are **not a total
+memory bound**: allocator overhead, read-buffer spare-capacity growth,
+pre-admission parsing, some transport state, transient/FFI copies and
+consumer-held values are excluded. Runtime scheduling and cleanup are not
+wall-clock bounded. Dropping an operation handle does not cancel its task.
+
+### Topic ACL and notification queues
+
+Use `Broker.with_acl` to construct a broker with its policy already installed;
+without an installed policy the underlying broker allows topics. A rule grants
+publish and/or subscribe for one exact client ID and one exact topic name or
+filter. Unmatched operations are denied, and an empty policy denies all topics.
+The subscription rule `sensors/+` grants that *exact filter*, not other
+filters or publish names. For shared subscriptions, enter the inner filter,
+not the `$share/<group>/` prefix. There is a 4096-rule maximum. Invalid
+replacement leaves the prior policy unchanged. A replacement does not revoke
+checks already in flight; a Last Will is authorized at CONNECT, not again at
+will delivery. MQTT QoS 0 has no acknowledgement, and MQTT 3.1.1 cannot report
+all publish authorization failures; a successful publish call is not proof
+that an unauthorized publication was delivered.
+
+### Queued dynamic topic authorization
+
+Before starting a broker with no synchronous ACL installed, call
+`configure_topic_queue(capacity, max_bytes, timeout_ms)`. A consumer polls
+`next_topic_request` and answers `resolve_topic_request(id, allow)`. Requests
+cover PUBLISH and SUBSCRIBE filters and Will admission at CONNECT; shared
+subscriptions supply the inner filter. Will admission is reported as Publish,
+with no separate flag to distinguish it from an ordinary publication. A Will is
+not reauthorized at delivery.
+Decisions are bounded by **all outstanding** requests, including those
+already pulled or resolved but not yet reaped: capacity is 1–4096 and
+`max_bytes` is 1–64 MiB. Each reservation charges twice the complete encoded MQTT
+packet size (including PUBLISH payload, CONNECT/Will and properties, or all
+SUBSCRIBE filters), to allow for retained backing and decoded copies; it also
+charges the existing read-buffer capacity, 4097 bytes reserved
+for pipelined read-ahead, decoded property/filter vector slots, transport
+read-ahead reservations for TLS/WebSocket, and request client-ID/topic bytes.
+WebSocket reserves the configured maximum MQTT packet size plus 1024 bytes;
+TLS reserves at least 64 KiB and at least that packet size plus 1024 bytes.
+A smaller budget denies such requests even for a short topic.
+This conservative logical accounting is **not a total-memory bound**: it
+excludes allocator overhead, some decoded metadata, read-buffer spare-capacity
+growth, pre-admission parsing, transient copies and copies retained by foreign
+consumers. Timeout must be 1–30,000 milliseconds; configurations outside
+that range are rejected without replacing the prior queue configuration. Overflow, oversize, timeout, cancellation and broker shutdown fail
+closed; unknown, unread, duplicate and late IDs cannot be resolved. Stop denies
+pending requests; restart keeps configuration but never reuses IDs. Reconfiguration is
+only accepted while stopped and while no synchronous ACL is installed.
+`set_topic_acl` switches from queued mode to synchronous policy and invalidates
+pending decisions; switching back requires a new broker.
+
+Queued SUBSCRIBE authorizes filters in order, then commits the batch. A packet
+has one overall decision timeout, not one full timeout per filter. To bound
+commit work, queued mode rejects a SUBSCRIBE with more than 256 filters or
+more than 64 KiB of combined filter text with quota-exceeded for every filter
+(MQTT 3.1.1 maps this to its generic failure). Existing synchronous ACL mode
+is not subject to these new limits. Connection takeover, broker stop or an
+observed peer EOF cancels pending decisions, including Will admission. While
+waiting, the broker preserves up to 4097 additional pipelined bytes in order,
+then applies backpressure until the decision; it does not disconnect a client
+merely for sending more data. Once that allowance is full, an EOF behind unread
+pipelined data cannot be observed until the decision or timeout lets the broker
+resume reading. For fairness, readable input is prioritized for at most 16
+consecutive reads before a decision-first poll. A ready decision may therefore
+win even when an EOF is ready or hidden behind unread data; peer close is not
+an unconditional cancellation guarantee. The configured deadline bounds the
+decision wait to at most 30 seconds, although task scheduling and cleanup can
+occur later. The core uses a short synchronous commit gate and existing internal
+locks; it does not wait on a foreign decision under these locks, but is not
+lock-free.
+
+### Single-threaded decision orchestration
+
+The generated async wrappers block the calling thread. They do not mark their
+foreign services `shareable`; a worker `fork` using them was rejected by Blood
+0.0.25, and no `shareable` assertion was added. As an alternative for one
+Blood thread, `Client.start_connect`, `start_subscribe`, `start_publish`, and
+`start_unsubscribe` start an operation on the Rust Tokio runtime and return an owned
+`ClientOperation`. The caller can service broker queues, then use `poll` or
+`wait(timeout_ms)` to retrieve its result. The start wrapper still blocks until
+it has submitted the operation, and `wait` blocks its caller for up to the
+requested duration; neither should be mistaken for a Blood async scheduler.
+
+Only one started operation may run per client; a second start fails while the
+slot is occupied. `poll` returns None while pending; `wait` returns None on a
+wait timeout without cancelling the operation. Only one result consumer at a
+time may poll or wait. Completion or failure is consumed once, and subsequent
+reads fail. Dropping the operation handle **does not cancel** the underlying
+operation or release the slot early: the task retains the client and runs to
+completion on its Tokio runtime, and its result is discarded if unobserved.
+MQTT effects may happen even after the caller drops the handle. For MQTT 5,
+`Unsubscribed` requires exactly one success reason (0x00 or 0x11). Rejection
+or malformed reasons preserve the subscription for reconnect. MQTT 3.1.1
+UNSUBACK has no reason codes. Aborting the
+runtime can terminate the task without a result. The existing direct methods
+are not serialized by this slot; do not mix direct client operations with a
+started operation on the same client without separate coordination. The slot
+is per client, not a process-wide task or byte limit. Normal client packet,
+timeout and connection constraints still apply.
+
+On Blood 0.0.25 and 0.0.26, the single-thread smoke test exercises queued
+authentication with credentials, Will admission, SUBSCRIBE and QoS 1/2
+PUBLISH allow/deny without invoking a Blood callback from a broker worker. This
+is not evidence that concurrent Blood FFI calls are safe; it also does not
+constitute a security proof of the authentication queue.
+
+A packet or Will committed before stop can finish callbacks and delivery after
+stop or restart. Stop fences new commits, not already admitted continuations;
+applications needing quiescence must coordinate callback completion separately.
+
+Event and observation queues are independent. Each requires capacity 1–4096
+and an explicit positive maximum for combined string/payload bytes per event.
+A full or oversized queue drops the **new** event; the corresponding saturating
+drop counter makes this observable. Replacing a queue drops pending events and
+resets its counter; no separate disable operation is exposed yet. The queue's
+stored payload bytes are bounded by capacity × maximum event bytes, plus
+metadata; that bound does not include transient copies or foreign decoding.
+The bridge uses `try_send` and does not wait for a consumer or call Blood from
+broker workers. The existing broker still takes short internal mutexes and
+copies message payloads before invoking the bridge, so the complete broker path
+is not lock-free or zero-copy.
+
+Authentication decisions must be serviced while a connection is in progress.
+The started-operation path permits this on one Blood thread, but the existing
+authentication queue has the accounting and review limitations noted above.
+The facade never invokes a foreign Blood callback from a broker worker.
+
+## Verification
+
+The strict release gate passed on Linux x86-64 with Blood **0.0.29**
+(`#60aab0c7`, store vintage `#0a10e4f8`) and `uniffi-bindgen-blood` 0.1.1
+at commit `4f6922aa6f6d74845334666ec45d5e20a2afb544`: 28 compiled and linked
+Blood facade tests and both local `.Path` and pinned `.Git` consumer tests
+(two each) passed, as did `blood check` and `blood lint`. Lint emitted advice
+for generated code. This does not verify public Git fetching or Blood Bank
+indexing; the matching native library remains a separate build.
+
+Earlier runs on Linux x86-64 with Blood 0.0.25, 0.0.26 and 0.0.28 and `uniffi-bindgen-blood` 0.1.1
+built from commit `4f6922aa6f6d74845334666ec45d5e20a2afb544`, the following
+passed two Rust unit tests, six codec tests, sixteen Rust socket tests and
+fifteen compiled and linked Blood tests:
+
+```sh
+nu scripts/test_blood_facade.nu /absolute/path/to/uniffi-bindgen-blood
+```
+
+The Blood tests cover MQTT 5 QoS 0/1/2 publish/receive, MQTT 3.1.1 anonymous
+connection denial, trusted TLS publish/receive, rejection of an untrusted
+server, TLS-only plus a configured WebSocket listener, exact ACL allow/deny,
+notification delivery and overflow, dynamic QoS 0 policy allow/deny/timeout,
+started operations with pull authentication allow/deny, Will admission,
+SUBSCRIBE and QoS 1/2 authorization, unsubscribe, and invalid settings.
+Additional Blood tests exercise mTLS with a trusted client certificate and
+missing-certificate denial, reconnect with subscription replay after a broker
+restart, and MQTT packet exchange through the broker's WebSocket listener
+using a narrow raw-socket fixture. The underlying client still has no WebSocket
+transport. The Rust tests additionally exercise dropping an in-flight operation
+handle and queue saturation on a single-thread runtime. The runner needs
+OpenSSL to create disposable loopback certificates and keys in its
+temporary directory; it also runs `blood check` and `blood lint` (lint reports
+advice for generated code). Other targets remain unverified.
+
+A local, **unpublished and incomplete** provider can be generated into a new
+output directory:
+
+```sh
+nu scripts/stage_blood_facade.nu /absolute/path/to/uniffi-bindgen-blood /new/output/directory
+nu scripts/test_blood_consumer.nu /absolute/path/to/uniffi-bindgen-blood
+```
+
+The second command stages a temporary namespaced library and tests it as a
+separate `.Path` dependency with an explicit `allow_ffi` grant (verified with
+Blood 0.0.25, 0.0.28 and 0.0.29 on Linux x86-64). On Linux it
+sets both `LIBRARY_PATH` and `LD_LIBRARY_PATH` to the staged `vendor` directory;
+consumers must likewise arrange linker and loader paths. The script also tests
+a pinned `.Git` dependency from a disposable local repository with the same
+package subdirectory and no bundled shared library. This does not prove public
+network fetching, portable installation, Blood Bank indexing, or a release. The source library manifest and generated code are at
+`packages/blood/stem_mqtt`; the Rust shared library must be built separately.
+Release remains subject to platform, packaging and security verification. See
+`docs/blood-bindings-status.md` for the boundary probe and remaining gates.
+
+## Loopback benchmark (not a comparison)
+
+```sh
+CARGO_NET_OFFLINE=true nu scripts/bench_blood_facade.nu /absolute/path/to/uniffi-bindgen-blood
+```
+
+This builds the Rust facade with Cargo's release profile and runs a Blood
+release program. One local broker and client exchange 32-byte messages through
+the generated wrappers: 20 warm-ups, then 200 sequential publish-and-receive
+round trips for each QoS. It includes FFI, Tokio scheduling, the broker and
+loopback TCP; it is not a generator-only microbenchmark, a concurrency/load
+test, or a comparison with another binding. Four illustrative runs on Linux
+x86-64, AMD Ryzen 7 5800X, Rust 1.101.0, Blood 0.0.28 and generator 0.1.1 at
+`4f6922aa6f6d74845334666ec45d5e20a2afb544` reported:
+
+| QoS | mean ns/round trip per run (200 per run) |
+| --- | --- |
+| 0 | 21,929; 21,295; 21,540; 21,782 |
+| 1 | 35,801; 35,433; 34,424; 35,136 |
+| 2 | 65,621; 61,742; 67,430; 78,218 |
+
+These are single-machine observations with no statistical comparison, TLS,
+remote network, large-payload, allocation or memory measurement. They do not
+establish a performance improvement or production capacity.

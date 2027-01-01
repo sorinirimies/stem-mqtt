@@ -118,10 +118,18 @@ C#, Dart and Go (zero values); Java, Node and Haskell take every field explicitl
 3. **Provider callback** — `MqttAuthProvider.authenticate(client_id, username, password) -> bool`,
    evaluated once per CONNECT; it always makes the final decision when set.
 4. **Enhanced authentication (MQTT 5)** — a multi-round challenge/response (SCRAM, Kerberos, OAuth,
-   …). The client sets `auth_method` / `auth_data` and an `MqttAuthHandler.respond(method, challenge)`;
-   the broker registers an `MqttEnhancedAuthProvider.step(client_id, method, data, round)` that
-   returns an `EnhancedAuthStep { outcome: Continue | Success | Failure, data }`. A CONNECT naming an
-   authentication method is refused unless a provider is registered.
+   …). The client sets `auth_method` and an `MqttAuthExchange` that supplies per-attempt initial data,
+   receives presence-aware challenges and validates server-final data before connect succeeds. The legacy
+   handler/verifier pair remains available for manual connections but collapses absent/empty challenges;
+   static initial data is single-use per client, and auto-reconnect requires an exchange. The
+   preferred client registration uses `MqttAuthExchangeFactory`, which must return a fresh, independent
+   exchange on each attempt. Do not share a stateful direct exchange between clients. The broker's
+   presence-aware `MqttEnhancedAuthProviderV2` receives a non-reused attempt ID and returns
+   `EnhancedAuthStepV2` with optional data; use the ID to isolate concurrent transcripts and bound
+   and expire provider-owned state. The original provider remains available with its legacy empty-data
+   semantics. A CONNECT naming an authentication method is refused unless a provider is registered.
+   Hooks do not implement or certify the method; the verifier must enforce its full transcript and
+   missing-data rules.
 
 ## TLS
 

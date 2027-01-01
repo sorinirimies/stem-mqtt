@@ -136,7 +136,7 @@ broker.setAuthProvider(provider: Auth())
 A refused client makes `try await client.connect()` throw (`MqttError.ConnectionRefused`). Enhanced
 authentication: conform to `MqttEnhancedAuthProvider` (`step(clientId:method:data:round:) -> EnhancedAuthStep`)
 on the broker and `MqttAuthHandler` (`respond(method:challenge:) -> Data`) on the client, with `authMethod` /
-`authData` set.
+`authData` set. Register an `MqttAuthVerifier` as well; it must verify the server-final data before the client connects.
 
 ## TLS
 

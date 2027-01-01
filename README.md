@@ -1,12 +1,8 @@
 # stem-mqtt
 
-An **MQTT 3.1.1 / 5.0 client and broker written in Rust** — async (`tokio`), TLS, WebSocket,
-QoS 0/1/2, shared subscriptions, enhanced authentication — usable as a Rust library, as a
-standalone broker binary, from **Kotlin, Swift, Python, Ruby, Go, C#, Java, Dart, Node.js,
-Haskell, C, C++, Zig and Lua** through generated [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings, and from
-**Elixir and Erlang** through a [Rustler](https://github.com/rusterlium/rustler) NIF. Client *and*
-broker ship in every language, one generator per language, each runtime-tested against a real
-broker in CI.
+**MQTT 3.1.1 and 5.0 client, broker and wire codec in Rust.** Embed the broker or run it as a standalone binary. Use the async client with Tokio or the blocking client with a custom transport.
+
+[Quick start](#quick-start-rust) · [Installation](#installation) · [Run a broker](#running-the-broker) · [Language bindings](#generating-foreign-language-bindings) · [Blood quick start](packages/blood/stem_mqtt/README.md)
 
 [![CI](https://github.com/sorinirimies/stem-mqtt/actions/workflows/ci.yml/badge.svg)](https://github.com/sorinirimies/stem-mqtt/actions/workflows/ci.yml)
 [![Audit](https://github.com/sorinirimies/stem-mqtt/actions/workflows/security.yml/badge.svg)](https://github.com/sorinirimies/stem-mqtt/actions/workflows/security.yml)
@@ -33,9 +29,6 @@ broker in CI.
 | `stem-mqtt-java` (Maven) | [![v](https://img.shields.io/maven-central/v/io.github.sorinirimies.stemmqtt/stem-mqtt-java.svg)](https://central.sonatype.com/artifact/io.github.sorinirimies.stemmqtt/stem-mqtt-java) | — | [guide](docs/languages/java.md) |
 
 Downloads are cached daily, so a registry outage shows the last known count. The badge at the top sums every package. Counts are all-time totals, except PyPI and pub.dev (last month), npm (last year) and Maven Central (no counts published).
-
-- [Quick start](#quick-start-rust) · [Installation](#installation) · [Features](#features) ·
-  [Running the broker](#running-the-broker) · [Other languages](#generating-foreign-language-bindings)
 
 ## Quick start (Rust)
 
@@ -201,7 +194,21 @@ Callbacks are available everywhere except Dart and Haskell, which use the
 | **WebSocket** | `--ws-port` serves MQTT-over-WebSocket next to raw TCP, so browsers connect directly (see [`demo/`](demo)). |
 | **Topic authorisation** | `MqttAuthorizer`: a quick yes/no per PUBLISH, per SUBSCRIBE filter and per Last Will, so a client reaches only its own topics (refused with reason 0x87). |
 | **Certificate-bound client id** | With mutual TLS, `BrokerTlsConfig::bind_client_id` ties the MQTT client id to the verified certificate's common name or DNS name: no client can take another's id. |
-| **Authentication** | Pluggable username/password (`MqttAuthProvider`) and MQTT 5 enhanced auth: multi-round SCRAM, Kerberos, OAuth… (`MqttEnhancedAuthProvider` on the broker, `MqttAuthHandler` on the client). |
+| **Authentication** | Pluggable username/password (`MqttAuthProvider`) and MQTT 5 enhanced-auth callback hooks (`MqttEnhancedAuthProvider`, `MqttAuthExchange`, or the legacy handler/verifier pair); see the security note below. |
+
+**Enhanced-auth security:** the client now requires an explicit verifier for
+server-final data, including after reconnect, and both endpoints check
+method consistency. Enhanced-auth auto-reconnect requires an `MqttAuthExchange`
+(directly or through `MqttAuthExchangeFactory`), which obtains initial data on
+every attempt; static initial data is single-use
+per client instance. Existing enhanced-auth clients must register a verifier or
+exchange. The application must generate any required fresh nonces and validate
+its full method-specific transcript, including missing server-final data; these
+hooks are not a security certification. A stateful exchange must not be shared
+between clients; a factory must return an independent exchange for each attempt.
+The presence-aware broker provider exposes attempt IDs for transcript isolation;
+provider-owned state still needs capacity limits and expiry. See the client and
+broker READMEs for limitations.
 
 **Client and broker**
 
@@ -303,6 +310,8 @@ just bindings-all                                 # or: just bindings-third-part
 ¹ Dart and Haskell can't implement foreign callbacks; they use the [pull-style API](docs/languages/README.md#receiving-messages-and-events).
 ² Haskell uses our patched generator, proposed upstream. ³ Lua needs uniffi-bindgen-lua 0.1.2 or later.
 Details: [docs/binding-generators.md](docs/binding-generators.md).
+
+**[Blood](packages/blood/stem_mqtt/README.md) (experimental)** — client, broker and codec via a separate Rust library. Tested on Linux x86-64 with Blood 0.0.29. The async client supports QoS 0–2; the custom transport bridge supports QoS 0–1. [Coverage and limitations](docs/blood-bindings-status.md).
 
 C, C++, Zig and Lua ship as sources (`bindings-<language>.zip` on each release) to compile into your program and link against the `mqtt-client-` / `mqtt-broker-<version>-<target>` archives.
 

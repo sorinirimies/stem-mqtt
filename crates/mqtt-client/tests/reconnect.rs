@@ -242,3 +242,277 @@ async fn replay_continues_past_a_wrongly_acked_subscription() {
 async fn replay_is_abandoned_when_the_connection_drops_again() {
     replay_scenario(ReplayReply::Hangup).await;
 }
+
+#[tokio::test]
+async fn enhanced_auth_revalidates_server_final_on_reconnect() {
+    use bytes::Bytes;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Exchange {
+        initial_calls: Arc<AtomicUsize>,
+        verify_calls: Arc<AtomicUsize>,
+    }
+    impl mqtt_client::MqttAuthExchange for Exchange {
+        fn initial(&self, _: String) -> Option<mqtt_client::MqttAuthData> {
+            let nonce = self.initial_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(mqtt_client::MqttAuthData {
+                data: Some(vec![nonce as u8]),
+            })
+        }
+        fn respond(&self, _: String, _: Option<Vec<u8>>) -> Option<mqtt_client::MqttAuthData> {
+            None
+        }
+        fn verify(&self, method: String, data: Option<Vec<u8>>) -> bool {
+            self.verify_calls.fetch_add(1, Ordering::SeqCst);
+            method == "X" && data.as_deref() == Some(b"good")
+        }
+    }
+    struct Factory {
+        initial_calls: Arc<AtomicUsize>,
+        verify_calls: Arc<AtomicUsize>,
+        creates: Arc<AtomicUsize>,
+    }
+    impl mqtt_client::MqttAuthExchangeFactory for Factory {
+        fn create(&self, _: String) -> Option<Arc<dyn mqtt_client::MqttAuthExchange>> {
+            self.creates.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(Exchange {
+                initial_calls: self.initial_calls.clone(),
+                verify_calls: self.verify_calls.clone(),
+            }))
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
+    let (drop_second_tx, mut drop_second_rx) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        for (i, data) in [b"good".as_slice(), b"good".as_slice(), b"bad".as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            let Packet::Connect(connect) = read_packet(&mut stream, &mut buf).await else {
+                panic!("expected CONNECT")
+            };
+            assert_eq!(
+                connect.properties.auth_data().map(|d| d.as_ref()),
+                Some(&[(i + 1) as u8][..])
+            );
+            send_packet(
+                &mut stream,
+                Packet::ConnAck(ConnAckPacket {
+                    session_present: false,
+                    reason_code: mqtt_client::protocol::connect::ConnectReasonCode::SUCCESS,
+                    properties: Properties::with_auth("X", Some(Bytes::copy_from_slice(data))),
+                }),
+            )
+            .await;
+            match i {
+                0 => {
+                    let _ = (&mut drop_rx).await;
+                }
+                1 => {
+                    let _ = (&mut drop_second_rx).await;
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut options = ConnectOptions::new("127.0.0.1", port, "reauth", MqttVersion::V5);
+    options.auto_reconnect = true;
+    options.reconnect_backoff_secs = 1;
+    options.reconnect_max_backoff_secs = 1;
+    options.auth_method = Some("X".into());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let initials = Arc::new(AtomicUsize::new(0));
+    let creates = Arc::new(AtomicUsize::new(0));
+    let client = MqttClient::new(options);
+    client.set_auth_exchange_factory(Arc::new(Factory {
+        initial_calls: initials.clone(),
+        verify_calls: calls.clone(),
+        creates: creates.clone(),
+    }));
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    drop_tx.send(()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while calls.load(Ordering::SeqCst) < 2 || !client.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reconnect should verify again and connect");
+    drop_second_tx.send(()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        while calls.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("third attempt must be verified");
+    // Rejected server-final must never produce an accessible third session.
+    assert!(!client.is_connected());
+    assert_eq!(initials.load(Ordering::SeqCst), 3);
+    assert_eq!(creates.load(Ordering::SeqCst), 3);
+    client.disconnect().await.unwrap();
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn enhanced_auth_auto_reconnect_rejects_static_initial_data() {
+    use std::sync::Arc;
+    struct Verify;
+    impl mqtt_client::MqttAuthVerifier for Verify {
+        fn verify(&self, _: String, _: Option<Vec<u8>>) -> bool {
+            true
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = BytesMut::new();
+        let _ = read_packet(&mut stream, &mut buf).await;
+        send_packet(
+            &mut stream,
+            Packet::ConnAck(ConnAckPacket {
+                session_present: false,
+                reason_code: mqtt_client::protocol::connect::ConnectReasonCode::SUCCESS,
+                properties: Properties::with_auth("X", None),
+            }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let mut opts = ConnectOptions::new("127.0.0.1", port, "static-auto", MqttVersion::V5);
+    opts.auth_method = Some("X".into());
+    opts.auth_data = Some(b"static-nonce".to_vec());
+    opts.auto_reconnect = true;
+    let mut without_initial = opts.clone();
+    without_initial.auth_data = None;
+    let client = MqttClient::new(opts);
+    client.set_auth_verifier(Arc::new(Verify));
+    assert!(
+        matches!(client.connect().await, Err(mqtt_client::MqttError::Protocol(message)) if message.contains("MqttAuthExchange"))
+    );
+    assert!(!client.is_connected());
+    let no_initial_client = MqttClient::new(without_initial);
+    no_initial_client.set_auth_verifier(Arc::new(Verify));
+    assert!(
+        matches!(no_initial_client.connect().await, Err(mqtt_client::MqttError::Protocol(message)) if message.contains("MqttAuthExchange"))
+    );
+}
+
+#[tokio::test]
+async fn queued_enhanced_auth_reconnect_gets_fresh_attempt_and_reverifies() {
+    use bytes::Bytes;
+    use mqtt_client::queued_auth::{Phase, Response};
+    use std::sync::Arc;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (drop_tx, mut drop_rx) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        for (i, expected) in [b"one".as_slice(), b"two".as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            let Packet::Connect(connect) = read_packet(&mut stream, &mut buf).await else {
+                panic!("expected CONNECT")
+            };
+            assert_eq!(
+                connect.properties.auth_data().map(|d| d.as_ref()),
+                Some(expected)
+            );
+            send_packet(
+                &mut stream,
+                Packet::ConnAck(ConnAckPacket {
+                    session_present: false,
+                    reason_code: mqtt_client::protocol::connect::ConnectReasonCode::SUCCESS,
+                    properties: Properties::with_auth("X", Some(Bytes::from_static(b"final"))),
+                }),
+            )
+            .await;
+            if i == 0 {
+                let _ = (&mut drop_rx).await;
+            } else {
+                let _ = read_packet(&mut stream, &mut buf).await;
+            }
+        }
+    });
+    let mut options = ConnectOptions::new("127.0.0.1", port, "queued-reconnect", MqttVersion::V5);
+    options.auth_method = Some("X".into());
+    options.auto_reconnect = true;
+    options.reconnect_backoff_secs = 1;
+    options.reconnect_max_backoff_secs = 1;
+    let client = Arc::new(MqttClient::new(options));
+    client.configure_queued_enhanced_auth(true);
+    let c = client.clone();
+    let first = tokio::spawn(async move { c.connect().await });
+    let (id, req) = client
+        .next_queued_enhanced_auth(5000)
+        .await
+        .expect("initial request");
+    assert_eq!(req.phase, Phase::Initial);
+    let previous = req.attempt_id;
+    assert!(client.resolve_queued_enhanced_auth(
+        id,
+        Response {
+            accept: true,
+            data: Some(b"one".to_vec())
+        }
+    ));
+    let (id, req) = client
+        .next_queued_enhanced_auth(5000)
+        .await
+        .expect("verification request");
+    assert_eq!(req.phase, Phase::Verify);
+    assert_eq!(req.attempt_id, previous);
+    assert_eq!(req.data.as_deref(), Some(&b"final"[..]));
+    assert!(client.resolve_queued_enhanced_auth(
+        id,
+        Response {
+            accept: true,
+            data: None
+        }
+    ));
+    first.await.unwrap().unwrap();
+    drop_tx.send(()).unwrap();
+    let (id, req) = client
+        .next_queued_enhanced_auth(5000)
+        .await
+        .expect("reconnect initial");
+    assert_eq!(req.phase, Phase::Initial);
+    assert!(req.attempt_id > previous);
+    assert!(client.resolve_queued_enhanced_auth(
+        id,
+        Response {
+            accept: true,
+            data: Some(b"two".to_vec())
+        }
+    ));
+    let (id, req) = client
+        .next_queued_enhanced_auth(5000)
+        .await
+        .expect("reconnect verify");
+    assert_eq!(req.phase, Phase::Verify);
+    assert_eq!(req.data.as_deref(), Some(&b"final"[..]));
+    assert!(client.resolve_queued_enhanced_auth(
+        id,
+        Response {
+            accept: true,
+            data: None
+        }
+    ));
+    timeout(Duration::from_secs(3), async {
+        while !client.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.disconnect().await.unwrap();
+    peer.await.unwrap();
+}
