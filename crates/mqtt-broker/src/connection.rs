@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::{BrokerState, HandshakePermit};
 use crate::config::{EnhancedAuthOutcome, EnhancedAuthStepV2, SharedEnhancedAuth};
-use crate::registry::{AttachError, AttachRequest, SubscribeOutcome};
+use crate::registry::{AttachError, AttachRequest, ReplayStep, SubscribeOutcome};
 use crate::session::{
     ConnectionOutbound, OutboundBudget, QueuedMessage, ShutdownReason, Subscription,
 };
@@ -93,6 +93,40 @@ pub(crate) async fn handle_connection<S>(
     };
 
     let version = connect.version;
+    let mut receive_maximum = None;
+    let mut requested_expiry = None;
+    if version.is_v5() {
+        for property in &connect.properties.0 {
+            let invalid = match property {
+                Property::ReceiveMaximum(value) => {
+                    *value == 0 || receive_maximum.replace(*value).is_some()
+                }
+                Property::SessionExpiryInterval(value) => {
+                    requested_expiry.replace(*value).is_some()
+                }
+                _ => false,
+            };
+            if invalid {
+                reject(&mut writer, version, ConnectReasonCode(0x82)).await;
+                return;
+            }
+        }
+    }
+    let receive_maximum = receive_maximum.unwrap_or(u16::MAX);
+    let requested_expiry = requested_expiry.unwrap_or(0);
+    let cap = state.config.session_expiry_secs;
+    let effective_expiry = if cap != 0 {
+        requested_expiry.min(cap)
+    } else {
+        requested_expiry
+    };
+    let session_expiry = if version.is_v5() {
+        (effective_expiry != u32::MAX).then(|| Duration::from_secs(u64::from(effective_expiry)))
+    } else if connect.clean_start {
+        Some(Duration::ZERO)
+    } else {
+        state.config.session_expiry()
+    };
 
     // MQTT-3.1.3-2: the will topic is a Topic Name — never a wildcard
     // filter. Unchecked, it would be published (and retained) verbatim.
@@ -317,6 +351,8 @@ pub(crate) async fn handle_connection<S>(
                 client_id: client_id.clone(),
                 version,
                 clean_start: connect.clean_start,
+                receive_maximum,
+                session_expiry,
                 will: connect.will.clone(),
                 max_queued: state.config.max_queued_per_client as usize,
                 max_clients: state.config.max_clients,
@@ -354,6 +390,9 @@ pub(crate) async fn handle_connection<S>(
         let _ = writer.shutdown().await;
     });
 
+    if version.is_v5() && effective_expiry != requested_expiry {
+        connack_properties.push(Property::SessionExpiryInterval(effective_expiry));
+    }
     let connack = Packet::ConnAck(ConnAckPacket {
         session_present: attached.session_present,
         reason_code: ConnectReasonCode::SUCCESS,
@@ -365,11 +404,19 @@ pub(crate) async fn handle_connection<S>(
         return;
     }
 
-    if !state.sessions.flush_offline_queue_for(&client_id, conn_id) {
+    let Some(wake) = state.sessions.replay_wake_for(&client_id, conn_id) else {
         writer_task.abort();
-        state.detach_session(&client_id, conn_id, epoch, true);
+        state.detach_session(&client_id, conn_id, epoch, false);
         return;
-    }
+    };
+    let replay_task = AbortOnDrop(tokio::spawn(pump_replay(
+        state.clone(),
+        client_id.clone(),
+        conn_id,
+        epoch,
+        outbound.clone(),
+        wake,
+    )));
     state.events.notify_connected(&client_id);
     tracing::info!(%client_id, %peer, ?version, "client connected");
 
@@ -383,6 +430,7 @@ pub(crate) async fn handle_connection<S>(
     let keep_alive = connect.keep_alive;
     let disconnect_reason: String;
     let mut graceful = false;
+    let mut protocol_error = false;
 
     loop {
         let result = tokio::select! {
@@ -390,6 +438,9 @@ pub(crate) async fn handle_connection<S>(
                 match reason {
                     Ok(ShutdownReason::TakenOver) => {
                         disconnect_reason = "replaced by a new connection with the same client id".into();
+                    }
+                    Ok(ShutdownReason::DeliveryFailure) => {
+                        disconnect_reason = "outbound delivery capacity exceeded".into();
                     }
                     Ok(ShutdownReason::BrokerStopped) | Err(_) => {
                         graceful = true;
@@ -410,10 +461,17 @@ pub(crate) async fn handle_connection<S>(
         let metadata = packet_metadata(&packet);
         let retained_bytes =
             policy_retained_bytes(packet_bytes, &buf, transport_reservation, metadata);
-        if matches!(packet, Packet::Disconnect(_)) {
-            graceful = true;
-            disconnect_reason = "client disconnected".into();
-            handle_packet(&context, packet, retained_bytes).await;
+        if let Packet::Disconnect(ref disconnect) = packet {
+            let publish_will = version.is_v5() && disconnect.reason_code == 0x04;
+            let valid = handle_packet(&context, packet, retained_bytes).await;
+            graceful = valid && !publish_will;
+            protocol_error = !valid && version.is_v5();
+            disconnect_reason = if valid {
+                "client disconnected"
+            } else {
+                "invalid DISCONNECT"
+            }
+            .into();
             break;
         }
         // Only queued-policy operations can suspend awaiting a decision.
@@ -427,6 +485,9 @@ pub(crate) async fn handle_connection<S>(
                 match reason {
                     Ok(ShutdownReason::TakenOver) => {
                         disconnect_reason = "replaced by a new connection with the same client id".into();
+                    }
+                    Ok(ShutdownReason::DeliveryFailure) => {
+                        disconnect_reason = "outbound delivery capacity exceeded".into();
                     }
                     Ok(ShutdownReason::BrokerStopped) | Err(_) => {
                         graceful = true;
@@ -456,6 +517,22 @@ pub(crate) async fn handle_connection<S>(
         }
     }
 
+    replay_task.0.abort();
+    let may_report_error = protocol_error
+        && context
+            .commit(|| state.sessions.fail_delivery_for(&client_id, conn_id))
+            .is_some();
+    if may_report_error
+        && outbound.send_packet(&Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0x82,
+                properties: Properties::new(),
+            },
+        ))
+    {
+        // Best effort: never let a stalled peer hold shutdown indefinitely.
+        let _ = tokio::time::timeout(Duration::from_secs(1), outbound.wait_empty()).await;
+    }
     writer_task.abort();
     state.detach_session(&client_id, conn_id, epoch, graceful);
     state
@@ -923,6 +1000,68 @@ impl ConnectionContext<'_> {
     }
 }
 
+/// A connection cancellation must not leave its replay worker detached.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Incrementally replay and flush without holding registry locks across await.
+/// ACK processing runs independently in the reader, and wakes this task when
+/// a bounded in-flight window gains capacity. A stalled writer gets a bounded
+/// reservation wait; disconnect/takeover aborts this task and refunds claims.
+async fn pump_replay(
+    state: Arc<BrokerState>,
+    client_id: String,
+    conn_id: u64,
+    epoch: u64,
+    outbound: ConnectionOutbound,
+    wake: Arc<tokio::sync::Notify>,
+) {
+    let ctx = ConnectionContext {
+        state: &state,
+        client_id: &client_id,
+        conn_id,
+        epoch,
+        outbound: &outbound,
+    };
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let Some(step) = ctx
+            .commit(|| state.sessions.next_replay_for(&client_id, conn_id))
+            .flatten()
+        else {
+            return;
+        };
+        match step {
+            ReplayStep::Wait => notified.await,
+            ReplayStep::Send(frame) => {
+                let reserved =
+                    tokio::time::timeout(CONNECT_TIMEOUT, outbound.reserve_packet(&frame.packet))
+                        .await;
+                let Ok(Some(reserved)) = reserved else {
+                    ctx.commit(|| state.sessions.fail_delivery_for(&client_id, conn_id));
+                    return;
+                };
+                if ctx
+                    .commit(|| {
+                        state
+                            .sessions
+                            .commit_replay_for(&client_id, conn_id, &frame, reserved)
+                    })
+                    .is_none()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Process a packet for the exact connection that received it. A stale
 /// connection is closed rather than mutating its replacement's session.
 async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_bytes: usize) -> bool {
@@ -943,14 +1082,30 @@ async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_byt
                 .send_packet(&Packet::PubComp(SimpleAck::success(ack.packet_id)));
             true
         }
-        Packet::PubAck(ack) | Packet::PubComp(ack) => ctx
+        Packet::PubAck(ack) => ctx
             .commit(|| {
                 ctx.state
                     .sessions
-                    .clear_pending_redelivery(ctx.client_id, ack.packet_id);
+                    .clear_pending_redelivery(ctx.client_id, ack.packet_id)
+            })
+            .is_some(),
+        Packet::PubComp(ack) => ctx
+            .commit(|| {
+                ctx.state
+                    .sessions
+                    .complete_outgoing_pubrel(ctx.client_id, ack.packet_id)
             })
             .is_some(),
         Packet::PubRec(ack) => {
+            if ctx.outbound.is_v5() && ack.reason_code >= 0x80 {
+                return ctx
+                    .commit(|| {
+                        ctx.state
+                            .sessions
+                            .reject_outgoing_qos2(ctx.client_id, ack.packet_id)
+                    })
+                    .is_some();
+            }
             let Some(complete) = ctx.commit(|| {
                 ctx.state
                     .sessions
@@ -958,7 +1113,8 @@ async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_byt
             }) else {
                 return false;
             };
-            if complete {
+            if complete && !ctx.outbound.is_v5() {
+                // Preserve MQTT 3.1.1's existing timer on a full queue.
                 ctx.outbound
                     .send_packet(&Packet::PubRel(SimpleAck::success(ack.packet_id)));
             }
@@ -979,11 +1135,34 @@ async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_byt
             ctx.outbound.send_packet(&Packet::PingResp);
             true
         }
-        Packet::Disconnect(_) => ctx
-            .commit(|| {
-                ctx.state.sessions.discard_will(ctx.client_id);
+        Packet::Disconnect(disconnect) => {
+            let mut expiry = None;
+            if ctx.outbound.is_v5() {
+                let mut reason_seen = false;
+                for property in &disconnect.properties.0 {
+                    match property {
+                        Property::SessionExpiryInterval(value) => {
+                            if expiry.replace(*value).is_some() {
+                                return false;
+                            }
+                        }
+                        Property::ReasonString(_) if !reason_seen => reason_seen = true,
+                        Property::UserProperty(_) => (),
+                        _ => return false,
+                    }
+                }
+            }
+            ctx.commit(|| {
+                ctx.state.sessions.apply_disconnect(
+                    ctx.client_id,
+                    ctx.conn_id,
+                    expiry,
+                    ctx.state.config.session_expiry_secs,
+                    disconnect.reason_code != 0x04,
+                )
             })
-            .is_some(),
+            .unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -1348,6 +1527,227 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn mqtt311_full_pubrel_queue_uses_legacy_timer_without_disconnect() {
+        let state = Arc::new(BrokerState::new(crate::MqttBrokerConfig::new(
+            "127.0.0.1",
+            0,
+        )));
+        {
+            let mut commit = state.commit.lock_safe();
+            commit.running = true;
+            commit.epoch = 1;
+        }
+        let (sender, mut receiver) = mpsc::channel(1);
+        let budget = OutboundBudget::new(1024);
+        let outbound = ConnectionOutbound::new(
+            "v311-full".into(),
+            sender.clone(),
+            budget.clone(),
+            MqttVersion::V311,
+        );
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
+        let attached = state
+            .sessions
+            .attach(AttachRequest {
+                client_id: "v311-full".into(),
+                version: MqttVersion::V311,
+                clean_start: true,
+                receive_maximum: u16::MAX,
+                session_expiry: None,
+                will: None,
+                max_queued: 10,
+                max_clients: 0,
+                sender,
+                budget: budget.clone(),
+                shutdown,
+            })
+            .unwrap();
+        assert!(matches!(
+            state
+                .sessions
+                .next_replay_for("v311-full", attached.conn_id),
+            Some(ReplayStep::Wait)
+        ));
+        state.sessions.add_subscription(
+            "v311-full",
+            "t",
+            Subscription {
+                qos: QoS::ExactlyOnce,
+                no_local: false,
+                retain_as_published: false,
+            },
+        );
+        state.sessions.fan_out(
+            "p",
+            &QueuedMessage {
+                topic: "t".into(),
+                payload: Bytes::from_static(b"x"),
+                qos: QoS::ExactlyOnce,
+                retain: false,
+            },
+        );
+        let bytes = receiver.try_recv().unwrap();
+        budget.release(bytes.len());
+        let mut frame = BytesMut::from(&bytes[..]);
+        let Some(Packet::Publish(publish)) = Packet::decode(&mut frame, MqttVersion::V311).unwrap()
+        else {
+            panic!("expected PUBLISH")
+        };
+        let id = publish.packet_id.unwrap();
+        assert!(outbound.send_packet(&Packet::PingResp));
+        let wake = state
+            .sessions
+            .replay_wake_for("v311-full", attached.conn_id)
+            .unwrap();
+        let task = tokio::spawn(pump_replay(
+            state.clone(),
+            "v311-full".into(),
+            attached.conn_id,
+            1,
+            outbound.clone(),
+            wake,
+        ));
+        let ctx = ConnectionContext {
+            state: &state,
+            client_id: "v311-full",
+            conn_id: attached.conn_id,
+            epoch: 1,
+            outbound: &outbound,
+        };
+        assert!(handle_packet(&ctx, Packet::PubRec(SimpleAck::success(id)), 0).await);
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONNECT_TIMEOUT).await;
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                shutdown_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "legacy connection must not be closed for a full PUBREL queue"
+        );
+        let bytes = receiver.try_recv().unwrap();
+        budget.release(bytes.len());
+        tokio::task::yield_now().await;
+        assert!(
+            receiver.try_recv().is_err(),
+            "legacy PUBREL waits for retry sweep"
+        );
+        state.sessions.retry_pending(Duration::ZERO);
+        let bytes = receiver.try_recv().unwrap();
+        budget.release(bytes.len());
+        let mut frame = BytesMut::from(&bytes[..]);
+        assert!(
+            matches!(Packet::decode(&mut frame, MqttVersion::V311).unwrap(), Some(Packet::PubRel(a)) if a.packet_id == id)
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_replay_writer_times_out_without_losing_admitted_exchange() {
+        let state = Arc::new(BrokerState::new(crate::MqttBrokerConfig::new(
+            "127.0.0.1",
+            0,
+        )));
+        {
+            let mut commit = state.commit.lock_safe();
+            commit.running = true;
+            commit.epoch = 1;
+        }
+        let (sender, _receiver) = mpsc::channel(1);
+        let budget = OutboundBudget::new(1024);
+        let outbound = ConnectionOutbound::new(
+            "stalled".into(),
+            sender.clone(),
+            budget.clone(),
+            MqttVersion::V5,
+        );
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
+        let attached = state
+            .sessions
+            .attach(AttachRequest {
+                client_id: "stalled".into(),
+                version: MqttVersion::V5,
+                clean_start: false,
+                receive_maximum: u16::MAX,
+                session_expiry: None,
+                will: None,
+                max_queued: 10,
+                max_clients: 0,
+                sender,
+                budget,
+                shutdown,
+            })
+            .unwrap();
+        state.sessions.add_subscription(
+            "stalled",
+            "t",
+            Subscription {
+                qos: QoS::AtLeastOnce,
+                no_local: false,
+                retain_as_published: false,
+            },
+        );
+        state.sessions.fan_out(
+            "p",
+            &QueuedMessage {
+                topic: "t".into(),
+                payload: Bytes::from_static(b"x"),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+            },
+        );
+        assert!(outbound.send_packet(&Packet::PingResp));
+        let wake = state
+            .sessions
+            .replay_wake_for("stalled", attached.conn_id)
+            .unwrap();
+        let task = tokio::spawn(pump_replay(
+            state.clone(),
+            "stalled".into(),
+            attached.conn_id,
+            1,
+            outbound,
+            wake,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONNECT_TIMEOUT - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        task.await.unwrap();
+        assert_eq!(shutdown_rx.try_recv(), Ok(ShutdownReason::DeliveryFailure));
+        state.sessions.detach("stalled", attached.conn_id, false);
+        let (sender, _receiver) = mpsc::channel(1);
+        let (shutdown, _shutdown_rx) = oneshot::channel();
+        let resumed = state
+            .sessions
+            .attach(AttachRequest {
+                client_id: "stalled".into(),
+                version: MqttVersion::V5,
+                clean_start: false,
+                receive_maximum: u16::MAX,
+                session_expiry: None,
+                will: None,
+                max_queued: 10,
+                max_clients: 0,
+                sender,
+                budget: OutboundBudget::new(1024),
+                shutdown,
+            })
+            .unwrap();
+        assert!(resumed.session_present);
+        let Some(ReplayStep::Send(frame)) =
+            state.sessions.next_replay_for("stalled", resumed.conn_id)
+        else {
+            panic!("expected retained exchange")
+        };
+        assert!(matches!(frame.packet, Packet::Publish(p) if !p.dup && p.topic == "t"));
+    }
+
     #[test]
     fn auth_attempt_ids_never_wrap() {
         let counter = AtomicU64::new(u64::MAX - 1);
@@ -1623,6 +2023,8 @@ mod tests {
                     client_id: "same".into(),
                     version: MqttVersion::V5,
                     clean_start: false,
+                    receive_maximum: u16::MAX,
+                    session_expiry: None,
                     will,
                     max_queued: 0,
                     max_clients: 0,

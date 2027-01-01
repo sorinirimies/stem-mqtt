@@ -65,11 +65,10 @@ async fn main() -> anyhow::Result<()> {
         MqttVersion::V5,
     );
     options.keep_alive_secs = 3;
-    // A `clean_start = false` session would additionally survive a brief
-    // disconnect (messages published while we're offline get queued by
-    // the broker and flushed on reconnect) — left as the default `true`
-    // here since this example focuses on staying connected, not resuming
-    // a session. See `will_and_retain` for session-adjacent behavior.
+    // To resume an MQTT 5 session after a disconnect, set `clean_start = false`
+    // and request a nonzero interval with `set_session_expiry_interval` before
+    // connecting. This example leaves both at their defaults because it
+    // focuses on staying connected, not resuming a session.
 
     let client = Arc::new(MqttClient::new(options));
     client.set_message_listener(Arc::new(Counter(AtomicU64::new(0))));

@@ -193,9 +193,6 @@ extern void ffi_mqtt_blood_facade_rust_future_poll_void(uint64_t, uniffi_blood_c
 int8_t uniffi_blood_wait_stem_mqtt_51(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_void); }
 
 extern void ffi_mqtt_blood_facade_rust_future_poll_u64(uint64_t, uniffi_blood_continuation, uint64_t);
-int8_t uniffi_blood_wait_stem_mqtt_53(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_u64); }
-
-extern void ffi_mqtt_blood_facade_rust_future_poll_u64(uint64_t, uniffi_blood_continuation, uint64_t);
 int8_t uniffi_blood_wait_stem_mqtt_54(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_u64); }
 
 extern void ffi_mqtt_blood_facade_rust_future_poll_u64(uint64_t, uniffi_blood_continuation, uint64_t);
@@ -204,11 +201,14 @@ int8_t uniffi_blood_wait_stem_mqtt_55(uint64_t future) { return uniffi_blood_wai
 extern void ffi_mqtt_blood_facade_rust_future_poll_u64(uint64_t, uniffi_blood_continuation, uint64_t);
 int8_t uniffi_blood_wait_stem_mqtt_56(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_u64); }
 
+extern void ffi_mqtt_blood_facade_rust_future_poll_u64(uint64_t, uniffi_blood_continuation, uint64_t);
+int8_t uniffi_blood_wait_stem_mqtt_57(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_u64); }
+
 extern void ffi_mqtt_blood_facade_rust_future_poll_u8(uint64_t, uniffi_blood_continuation, uint64_t);
-int8_t uniffi_blood_wait_stem_mqtt_57(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_u8); }
+int8_t uniffi_blood_wait_stem_mqtt_58(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_u8); }
 
 extern void ffi_mqtt_blood_facade_rust_future_poll_void(uint64_t, uniffi_blood_continuation, uint64_t);
-int8_t uniffi_blood_wait_stem_mqtt_58(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_void); }
+int8_t uniffi_blood_wait_stem_mqtt_59(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_void); }
 
 extern void ffi_mqtt_blood_facade_rust_future_poll_rust_buffer(uint64_t, uniffi_blood_continuation, uint64_t);
-int8_t uniffi_blood_wait_stem_mqtt_90(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_rust_buffer); }
+int8_t uniffi_blood_wait_stem_mqtt_92(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_rust_buffer); }

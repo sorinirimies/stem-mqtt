@@ -40,6 +40,8 @@ fn fixture(n: usize, filter: &str, sub_qos: QoS) -> Fixture {
                 client_id: id.clone(),
                 version: MqttVersion::V5,
                 clean_start: true,
+                receive_maximum: u16::MAX,
+                session_expiry: None,
                 will: None,
                 max_queued: 0,
                 max_clients: 0,
@@ -48,6 +50,7 @@ fn fixture(n: usize, filter: &str, sub_qos: QoS) -> Fixture {
                 shutdown,
             })
             .unwrap();
+        registry.flush_offline_queue(&id);
         registry.add_subscription(
             &id,
             filter,

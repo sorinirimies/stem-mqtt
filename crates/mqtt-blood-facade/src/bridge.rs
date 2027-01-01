@@ -422,14 +422,12 @@ fn converted(options: BridgeOptions) -> Result<(Options, ClientLimits), FacadeEr
     ))
 }
 
-#[uniffi::export]
 impl BridgeClient {
-    /// Starts an idle dedicated OS worker; no connection or I/O is performed
-    /// until `start_connect`. At most 16 bridge workers exist per loaded copy of
-    /// this library (multiple loaded copies do not share this limit).
-    #[uniffi::constructor]
-    pub fn new(options: BridgeOptions) -> Result<Arc<Self>, FacadeError> {
+    fn create(options: BridgeOptions, expiry: Option<u32>) -> Result<Arc<Self>, FacadeError> {
         validate(&options)?;
+        if expiry.is_some() && !options.mqtt5 {
+            return Err(err("session expiry interval requires MQTT 5"));
+        }
         let capacity = options.input_capacity as usize;
         let timeout = Duration::from_millis(u64::from(options.write_timeout_ms));
         let (options, limits) = converted(options)?;
@@ -446,7 +444,7 @@ impl BridgeClient {
             .spawn(move || {
                 let _permit = permit;
                 let worker = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker_loop(&worker_shared, options, limits)
+                    worker_loop(&worker_shared, options, limits, expiry)
                 }));
                 if let Ok(mut state) = worker_shared.state.lock() {
                     if worker.is_err() && state.busy && state.result.is_none() {
@@ -463,6 +461,27 @@ impl BridgeClient {
             })
             .map_err(err)?;
         Ok(Arc::new(Self { shared }))
+    }
+}
+
+#[uniffi::export]
+impl BridgeClient {
+    /// Starts an idle dedicated OS worker; no connection or I/O is performed
+    /// until `start_connect`. At most 16 bridge workers exist per loaded copy.
+    #[uniffi::constructor]
+    pub fn new(options: BridgeOptions) -> Result<Arc<Self>, FacadeError> {
+        Self::create(options, None)
+    }
+
+    /// Construct a bridge with explicit MQTT 5 session expiry seconds.
+    /// Zero expires on disconnect; u32::MAX requests no expiry. Set clean_start
+    /// false to resume a prior session. MQTT 3.1.1 is rejected.
+    #[uniffi::constructor]
+    pub fn with_session_expiry(
+        options: BridgeOptions,
+        seconds: u32,
+    ) -> Result<Arc<Self>, FacadeError> {
+        Self::create(options, Some(seconds))
     }
     pub fn start_connect(&self) -> Result<(), FacadeError> {
         self.submit(Command::Connect)
@@ -634,7 +653,7 @@ impl BridgeClient {
     }
 }
 
-fn worker_loop(shared: &Arc<Shared>, options: Options, limits: ClientLimits) {
+fn worker_loop(shared: &Arc<Shared>, options: Options, limits: ClientLimits, expiry: Option<u32>) {
     let mut options = Some(options);
     let mut client: Option<Client<QueueTransport>> = None;
     let mut draining = false;
@@ -664,11 +683,14 @@ fn worker_loop(shared: &Arc<Shared>, options: Options, limits: ClientLimits) {
                         shared: shared.clone(),
                         read_timeout: None,
                     };
-                    match Client::connect_with_limits(
-                        transport,
-                        options.take().expect("options checked"),
-                        limits,
-                    ) {
+                    let options = options.take().expect("options checked");
+                    let connected = match expiry {
+                        Some(seconds) => Client::connect_with_limits_and_session_expiry(
+                            transport, options, limits, seconds,
+                        ),
+                        None => Client::connect_with_limits(transport, options, limits),
+                    };
+                    match connected {
                         Ok(mut c) => {
                             c.reject_incoming_qos2();
                             let present = c.session_present();

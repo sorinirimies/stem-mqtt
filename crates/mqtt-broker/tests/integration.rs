@@ -759,9 +759,9 @@ async fn last_will_is_published_on_ungraceful_disconnect() {
 async fn offline_session_resumes_and_flushes_queued_messages() {
     let (broker, port) = start_broker(|_| {}).await;
 
-    // First connection: clean_start = false, so the broker must keep this
-    // session (subscriptions + an offline queue) after we disconnect.
-    let mut opts = ConnectOptions::new("127.0.0.1", port, "persist-me", MqttVersion::V5);
+    // MQTT 3.1.1 clean_start=false retains the session and offline queue.
+    // MQTT 5 persistence is exercised separately with explicit expiry.
+    let mut opts = ConnectOptions::new("127.0.0.1", port, "persist-me", MqttVersion::V311);
     opts.clean_start = false;
     let first = MqttClient::new(opts.clone());
     let result = first.connect().await.unwrap();
@@ -891,39 +891,104 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct RawClient {
     stream: tokio::net::TcpStream,
     buf: bytes::BytesMut,
+    version: MqttVersion,
 }
 
 impl RawClient {
     async fn connect(port: u16, client_id: &str) -> Self {
+        Self::connect_version(port, client_id, MqttVersion::V5, true)
+            .await
+            .0
+    }
+
+    async fn connect_version(
+        port: u16,
+        client_id: &str,
+        version: MqttVersion,
+        clean_start: bool,
+    ) -> (Self, bool) {
+        Self::connect_version_with_receive_max(port, client_id, version, clean_start, None).await
+    }
+
+    async fn connect_version_with_receive_max(
+        port: u16,
+        client_id: &str,
+        version: MqttVersion,
+        clean_start: bool,
+        receive_maximum: Option<u16>,
+    ) -> (Self, bool) {
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .expect("TCP connect should succeed");
         let mut me = RawClient {
             stream,
             buf: bytes::BytesMut::with_capacity(1024),
+            version,
         };
+        let mut properties = Properties::new();
+        if version.is_v5() && !clean_start {
+            properties.push(mqtt_client::protocol::properties::Property::SessionExpiryInterval(60));
+        }
+        if let Some(maximum) = receive_maximum {
+            properties.push(mqtt_client::protocol::properties::Property::ReceiveMaximum(
+                maximum,
+            ));
+        }
         me.send(Packet::Connect(ConnectPacket {
-            version: MqttVersion::V5,
+            version,
             client_id: client_id.to_string(),
-            clean_start: true,
+            clean_start,
             keep_alive: 30,
             username: None,
             password: None,
             will: None,
-            properties: Properties::new(),
+            properties,
         }))
         .await;
-        match me.read_packet().await {
-            Packet::ConnAck(ack) => assert!(ack.reason_code.is_success()),
+        let present = match me.read_packet().await {
+            Packet::ConnAck(ack) => {
+                assert!(ack.reason_code.is_success());
+                ack.session_present
+            }
             other => panic!("expected CONNACK, got {other:?}"),
-        }
-        me
+        };
+        (me, present)
+    }
+
+    async fn connect_properties(
+        port: u16,
+        client_id: &str,
+        clean_start: bool,
+        properties: Properties,
+    ) -> (Self, mqtt_client::protocol::connect::ConnAckPacket) {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut me = RawClient {
+            stream,
+            buf: bytes::BytesMut::new(),
+            version: MqttVersion::V5,
+        };
+        me.send(Packet::Connect(ConnectPacket {
+            version: MqttVersion::V5,
+            client_id: client_id.to_string(),
+            clean_start,
+            keep_alive: 30,
+            username: None,
+            password: None,
+            will: None,
+            properties,
+        }))
+        .await;
+        let Packet::ConnAck(ack) = me.read_packet().await else {
+            panic!("expected CONNACK")
+        };
+        assert!(ack.reason_code.is_success());
+        (me, ack)
     }
 
     async fn send(&mut self, packet: Packet) {
-        let bytes = packet
-            .encode(MqttVersion::V5)
-            .expect("packet should encode");
+        let bytes = packet.encode(self.version).expect("packet should encode");
         self.stream
             .write_all(&bytes)
             .await
@@ -934,7 +999,7 @@ impl RawClient {
         timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(packet) =
-                    Packet::decode(&mut self.buf, MqttVersion::V5).expect("packet should decode")
+                    Packet::decode(&mut self.buf, self.version).expect("packet should decode")
                 {
                     return packet;
                 }
@@ -957,7 +1022,8 @@ async fn broker_retries_unacked_qos1_publish_with_dup_flag() {
     // the 5s production default.
     let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
 
-    let mut subscriber = RawClient::connect(port, "withholds-ack").await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "withholds-ack", MqttVersion::V311, true).await;
     subscriber
         .send(Packet::Subscribe(SubscribePacket {
             packet_id: 1,
@@ -1021,7 +1087,8 @@ async fn broker_retries_unacked_qos1_publish_with_dup_flag() {
 async fn broker_retries_unacked_pubrel_for_qos2() {
     let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
 
-    let mut subscriber = RawClient::connect(port, "withholds-pubcomp").await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "withholds-pubcomp", MqttVersion::V311, true).await;
     subscriber
         .send(Packet::Subscribe(SubscribePacket {
             packet_id: 1,
@@ -1092,6 +1159,1319 @@ async fn broker_retries_unacked_pubrel_for_qos2() {
     );
 
     let publisher = publish_task.await.unwrap();
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_unacked_qos1_waits_until_session_resume_to_retransmit() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
+    let (mut subscriber, present) =
+        RawClient::connect_version(port, "mqtt5-qos1", MqttVersion::V5, false).await;
+    assert!(!present);
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/v5-qos1", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "v5-pub-qos1");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "t/v5-qos1".into(),
+            b"payload".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    assert!(!first.dup);
+    assert!(
+        timeout(Duration::from_millis(2300), subscriber.read_packet())
+            .await
+            .is_err(),
+        "MQTT 5 must not retransmit on the active connection"
+    );
+    drop(subscriber);
+    let (mut resumed, present) =
+        RawClient::connect_version(port, "mqtt5-qos1", MqttVersion::V5, false).await;
+    assert!(present);
+    let Packet::Publish(replayed) = resumed.read_packet().await else {
+        panic!("expected resumed PUBLISH")
+    };
+    assert!(replayed.dup);
+    assert_eq!(replayed.packet_id, first.packet_id);
+    assert_eq!(replayed.payload, first.payload);
+    resumed
+        .send(Packet::PubAck(
+            mqtt_client::protocol::ack::SimpleAck::success(first.packet_id.unwrap()),
+        ))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(1200), resumed.read_packet())
+            .await
+            .is_err()
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_unacked_pubrel_waits_until_session_resume_to_retransmit() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
+    let (mut subscriber, present) =
+        RawClient::connect_version(port, "mqtt5-qos2", MqttVersion::V5, false).await;
+    assert!(!present);
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/v5-qos2", QoS::ExactlyOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "v5-pub-qos2");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "t/v5-qos2".into(),
+            b"payload".to_vec(),
+            QoS::ExactlyOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    let id = first.packet_id.unwrap();
+    subscriber
+        .send(Packet::PubRec(
+            mqtt_client::protocol::ack::SimpleAck::success(id),
+        ))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::PubRel(a) if a.packet_id == id));
+    assert!(
+        timeout(Duration::from_millis(2300), subscriber.read_packet())
+            .await
+            .is_err(),
+        "MQTT 5 must not retransmit PUBREL on the active connection"
+    );
+    drop(subscriber);
+    let (mut resumed, present) =
+        RawClient::connect_version(port, "mqtt5-qos2", MqttVersion::V5, false).await;
+    assert!(present);
+    assert!(matches!(resumed.read_packet().await, Packet::PubRel(a) if a.packet_id == id));
+    resumed
+        .send(Packet::PubComp(
+            mqtt_client::protocol::ack::SimpleAck::success(id),
+        ))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(1200), resumed.read_packet())
+            .await
+            .is_err()
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_late_puback_after_old_retry_lifetime_completes_without_replay() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "mqtt5-late-ack", MqttVersion::V5, false).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/v5-late", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "v5-pub-late");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "t/v5-late".into(),
+            b"payload".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    for _ in 0..2 {
+        assert!(
+            timeout(Duration::from_millis(3200), subscriber.read_packet())
+                .await
+                .is_err(),
+            "no timed retransmission or disconnect before a late ack"
+        );
+    }
+    subscriber
+        .send(Packet::PubAck(
+            mqtt_client::protocol::ack::SimpleAck::success(first.packet_id.unwrap()),
+        ))
+        .await;
+    subscriber.send(Packet::PingReq).await;
+    assert!(matches!(subscriber.read_packet().await, Packet::PingResp));
+    drop(subscriber);
+    let (mut resumed, present) =
+        RawClient::connect_version(port, "mqtt5-late-ack", MqttVersion::V5, false).await;
+    assert!(present);
+    assert!(
+        timeout(Duration::from_millis(1300), resumed.read_packet())
+            .await
+            .is_err(),
+        "late acknowledged entry must not reappear after reconnect"
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_qos2_publish_waits_for_resume_before_dup_replay() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "mqtt5-pubrec-wait", MqttVersion::V5, false).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/v5-pubrec", QoS::ExactlyOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "v5-pub-pubrec");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "t/v5-pubrec".into(),
+            b"payload".to_vec(),
+            QoS::ExactlyOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    assert!(!first.dup);
+    assert!(
+        timeout(Duration::from_millis(2300), subscriber.read_packet())
+            .await
+            .is_err()
+    );
+    drop(subscriber);
+    let (mut resumed, present) =
+        RawClient::connect_version(port, "mqtt5-pubrec-wait", MqttVersion::V5, false).await;
+    assert!(present);
+    let Packet::Publish(replayed) = resumed.read_packet().await else {
+        panic!("expected resumed PUBLISH")
+    };
+    assert!(replayed.dup);
+    assert_eq!(replayed.packet_id, first.packet_id);
+    assert_eq!(replayed.payload, first.payload);
+    let id = first.packet_id.unwrap();
+    resumed
+        .send(Packet::PubRec(
+            mqtt_client::protocol::ack::SimpleAck::success(id),
+        ))
+        .await;
+    assert!(matches!(resumed.read_packet().await, Packet::PubRel(a) if a.packet_id == id));
+    resumed
+        .send(Packet::PubComp(
+            mqtt_client::protocol::ack::SimpleAck::success(id),
+        ))
+        .await;
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+fn expiry_property(seconds: u32) -> Properties {
+    let mut properties = Properties::new();
+    properties.push(mqtt_client::protocol::properties::Property::SessionExpiryInterval(seconds));
+    properties
+}
+
+#[tokio::test]
+async fn mqtt5_absent_expiry_discards_session_even_when_clean_start_is_false() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut client, ack) =
+        RawClient::connect_properties(port, "expiry-absent", false, Properties::new()).await;
+    assert!(!ack.session_present);
+    client
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/absent", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(client.read_packet().await, Packet::SubAck(_)));
+    // Take over immediately even if old connection teardown has not yet run.
+    let (_next, ack) =
+        RawClient::connect_properties(port, "expiry-absent", false, expiry_property(60)).await;
+    assert!(
+        !ack.session_present,
+        "absent expiry means zero even on takeover"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_clean_start_with_nonzero_expiry_creates_a_resumable_session() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut first, ack) =
+        RawClient::connect_properties(port, "expiry-fresh", true, expiry_property(60)).await;
+    assert!(!ack.session_present);
+    first
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/fresh", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(first.read_packet().await, Packet::SubAck(_)));
+    drop(first);
+    let (_next, ack) =
+        RawClient::connect_properties(port, "expiry-fresh", false, expiry_property(60)).await;
+    assert!(
+        ack.session_present,
+        "clean start creates a fresh session that persists when expiry is nonzero"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_broker_announces_expiry_cap_and_refuses_expired_replay_before_sweep() {
+    use mqtt_client::protocol::properties::Property;
+    let (broker, port) = start_broker(|c| {
+        c.session_expiry_secs = 1;
+        c.redelivery_interval_secs = 10;
+    })
+    .await;
+    let (mut first, ack) =
+        RawClient::connect_properties(port, "expiry-capped", false, expiry_property(60)).await;
+    assert!(
+        ack.properties
+            .0
+            .iter()
+            .any(|property| matches!(property, Property::SessionExpiryInterval(1)))
+    );
+    first
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/capped", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(first.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "expiry-capped-pub");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "expiry/capped".into(),
+            b"pending".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(first.read_packet().await, Packet::Publish(_)));
+    first.send(Packet::Disconnect(Default::default())).await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), first.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    publisher
+        .publish(
+            "expiry/capped".into(),
+            b"offline".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (mut next, ack) =
+        RawClient::connect_properties(port, "expiry-capped", false, expiry_property(60)).await;
+    assert!(
+        !ack.session_present,
+        "expired session must not resume before the periodic sweep"
+    );
+    next.send(Packet::PingReq).await;
+    assert!(
+        matches!(next.read_packet().await, Packet::PingResp),
+        "expired pending and queued PUBLISH must not replay"
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_explicit_expiry_retains_offline_queued_publication() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut subscriber, _) =
+        RawClient::connect_properties(port, "expiry-queue", true, expiry_property(60)).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/queue", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    subscriber
+        .send(Packet::Disconnect(Default::default()))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), subscriber.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let publisher = client(port, "expiry-queue-pub");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "expiry/queue".into(),
+            b"queued".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let (mut resumed, ack) =
+        RawClient::connect_properties(port, "expiry-queue", false, expiry_property(0)).await;
+    assert!(
+        ack.session_present,
+        "new zero expiry still resumes a previously persistent session"
+    );
+    assert!(
+        matches!(resumed.read_packet().await, Packet::Publish(p) if p.payload.as_ref() == b"queued")
+    );
+    resumed.send(Packet::Disconnect(Default::default())).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), resumed.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let (_fresh, ack) =
+        RawClient::connect_properties(port, "expiry-queue", false, expiry_property(60)).await;
+    assert!(
+        !ack.session_present,
+        "new zero expiry applies after this connection ends"
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_can_set_expiry_zero_and_discard_session() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut client, _) =
+        RawClient::connect_properties(port, "expiry-disconnect-zero", false, expiry_property(60))
+            .await;
+    client
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/override", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(client.read_packet().await, Packet::SubAck(_)));
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties: expiry_property(0),
+            },
+        ))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let (_next, ack) =
+        RawClient::connect_properties(port, "expiry-disconnect-zero", false, expiry_property(60))
+            .await;
+    assert!(!ack.session_present);
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_expiry_override_is_checked_before_resume() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 10).await;
+    let (mut client, _) =
+        RawClient::connect_properties(port, "expiry-disconnect-short", false, expiry_property(60))
+            .await;
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties: expiry_property(1),
+            },
+        ))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (_next, ack) =
+        RawClient::connect_properties(port, "expiry-disconnect-short", false, expiry_property(60))
+            .await;
+    assert!(!ack.session_present);
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_expiry_increase_within_broker_cap_is_honored() {
+    let (broker, port) = start_broker(|c| {
+        c.session_expiry_secs = 4;
+        c.redelivery_interval_secs = 10;
+    })
+    .await;
+    let (mut client, _) =
+        RawClient::connect_properties(port, "expiry-increase", false, expiry_property(1)).await;
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties: expiry_property(4),
+            },
+        ))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "valid DISCONNECT gets no server DISCONNECT"
+    );
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (_resumed, ack) =
+        RawClient::connect_properties(port, "expiry-increase", false, expiry_property(4)).await;
+    assert!(
+        ack.session_present,
+        "a valid increase below the cap extends retention"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_expiry_above_cap_is_valid_but_expires_at_cap() {
+    let (broker, port) = start_broker(|c| {
+        c.session_expiry_secs = 1;
+        c.redelivery_interval_secs = 10;
+    })
+    .await;
+    let (mut client, _) =
+        RawClient::connect_properties(port, "expiry-override-capped", false, expiry_property(1))
+            .await;
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties: expiry_property(60),
+            },
+        ))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "larger override is valid and must not trigger a server DISCONNECT"
+    );
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (_resumed, ack) =
+        RawClient::connect_properties(port, "expiry-override-capped", false, expiry_property(60))
+            .await;
+    assert!(
+        !ack.session_present,
+        "broker resource cap applies to DISCONNECT override"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_rejects_duplicate_or_invalid_disconnect_expiry() {
+    use mqtt_client::protocol::properties::Property;
+    let (broker, port) = start_broker(|_| {}).await;
+    for (name, connect_expiry, values) in [
+        ("expiry-invalid-zero", 0, vec![1]),
+        ("expiry-invalid-duplicate", 60, vec![1, 2]),
+    ] {
+        let (mut client, _) =
+            RawClient::connect_properties(port, name, false, expiry_property(connect_expiry)).await;
+        let mut properties = Properties::new();
+        for value in values {
+            properties.push(Property::SessionExpiryInterval(value));
+        }
+        client
+            .send(Packet::Disconnect(
+                mqtt_client::protocol::packet::DisconnectPacket {
+                    reason_code: 0,
+                    properties,
+                },
+            ))
+            .await;
+        assert!(
+            matches!(client.read_packet().await, Packet::Disconnect(d) if d.reason_code == 0x82),
+            "invalid DISCONNECT should report Protocol Error"
+        );
+    }
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_rejects_duplicate_connect_expiry() {
+    use mqtt_client::protocol::properties::Property;
+    let (broker, port) = start_broker(|_| {}).await;
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut client = RawClient {
+        stream,
+        buf: bytes::BytesMut::new(),
+        version: MqttVersion::V5,
+    };
+    let mut properties = expiry_property(60);
+    properties.push(Property::SessionExpiryInterval(10));
+    client
+        .send(Packet::Connect(ConnectPacket {
+            version: MqttVersion::V5,
+            client_id: "expiry-duplicate".into(),
+            clean_start: false,
+            keep_alive: 30,
+            username: None,
+            password: None,
+            will: None,
+            properties,
+        }))
+        .await;
+    assert!(
+        matches!(client.read_packet().await, Packet::ConnAck(ack) if ack.reason_code.0 == 0x82)
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_resume_obeys_receive_maximum_one_for_qos1() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "quota-one", MqttVersion::V5, false).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/quota-one", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "quota-pub");
+    publisher.connect().await.unwrap();
+    for payload in [b"first".as_slice(), b"second".as_slice()] {
+        publisher
+            .publish(
+                "t/quota-one".into(),
+                payload.to_vec(),
+                QoS::AtLeastOnce,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    let Packet::Publish(second) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    drop(subscriber);
+    let (mut resumed, present) = RawClient::connect_version_with_receive_max(
+        port,
+        "quota-one",
+        MqttVersion::V5,
+        false,
+        Some(1),
+    )
+    .await;
+    assert!(present);
+    assert!(
+        matches!(resumed.read_packet().await, Packet::Publish(p) if p.packet_id == first.packet_id && p.dup)
+    );
+    assert!(
+        timeout(Duration::from_millis(1200), resumed.read_packet())
+            .await
+            .is_err(),
+        "receive maximum prohibits a second unacknowledged PUBLISH"
+    );
+    resumed
+        .send(Packet::PubAck(
+            mqtt_client::protocol::ack::SimpleAck::success(first.packet_id.unwrap()),
+        ))
+        .await;
+    assert!(
+        matches!(resumed.read_packet().await, Packet::Publish(p) if p.packet_id == second.packet_id && p.dup)
+    );
+    resumed
+        .send(Packet::PubAck(
+            mqtt_client::protocol::ack::SimpleAck::success(second.packet_id.unwrap()),
+        ))
+        .await;
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_rejects_zero_or_duplicate_receive_maximum() {
+    use mqtt_client::protocol::properties::Property;
+    let (broker, port) = start_broker(|_| {}).await;
+    for maxima in [vec![0], vec![1, 2]] {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut raw = RawClient {
+            stream,
+            buf: bytes::BytesMut::new(),
+            version: MqttVersion::V5,
+        };
+        let mut properties = Properties::new();
+        for maximum in maxima {
+            properties.push(Property::ReceiveMaximum(maximum));
+        }
+        raw.send(Packet::Connect(ConnectPacket {
+            version: MqttVersion::V5,
+            client_id: "invalid-receive-max".into(),
+            clean_start: true,
+            keep_alive: 30,
+            username: None,
+            password: None,
+            will: None,
+            properties,
+        }))
+        .await;
+        assert!(
+            matches!(raw.read_packet().await, Packet::ConnAck(ack) if ack.reason_code.0 == 0x82)
+        );
+    }
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_old_pubcomp_and_unmatched_negative_pubrec_do_not_free_new_quota() {
+    use mqtt_client::protocol::ack::SimpleAck;
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut sub, _) =
+        RawClient::connect_version(port, "quota-old-pubrel", MqttVersion::V5, false).await;
+    sub.send(Packet::Subscribe(SubscribePacket {
+        packet_id: 1,
+        filters: vec![SubscribeFilter::new("quota/old-pubrel", QoS::ExactlyOnce)],
+        properties: Properties::new(),
+    }))
+    .await;
+    assert!(matches!(sub.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "quota-old-pubrel-publisher");
+    publisher.connect().await.unwrap();
+    for payload in [b"a".as_slice(), b"b".as_slice()] {
+        publisher
+            .publish(
+                "quota/old-pubrel".into(),
+                payload.to_vec(),
+                QoS::ExactlyOnce,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let Packet::Publish(a) = sub.read_packet().await else {
+        panic!("expected A")
+    };
+    let Packet::Publish(b) = sub.read_packet().await else {
+        panic!("expected B")
+    };
+    let a_id = a.packet_id.unwrap();
+    let b_id = b.packet_id.unwrap();
+    sub.send(Packet::PubRec(SimpleAck::success(a_id))).await;
+    assert!(matches!(sub.read_packet().await, Packet::PubRel(a) if a.packet_id == a_id));
+    sub.send(Packet::Disconnect(Default::default())).await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), sub.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    publisher
+        .publish(
+            "quota/old-pubrel".into(),
+            b"c".to_vec(),
+            QoS::ExactlyOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let (mut resumed, present) = RawClient::connect_version_with_receive_max(
+        port,
+        "quota-old-pubrel",
+        MqttVersion::V5,
+        false,
+        Some(1),
+    )
+    .await;
+    assert!(present);
+    let mut saw_b = false;
+    let mut saw_rel_a = false;
+    for _ in 0..2 {
+        match resumed.read_packet().await {
+            Packet::Publish(p) if p.packet_id == Some(b_id) && p.dup => saw_b = true,
+            Packet::PubRel(a) if a.packet_id == a_id => saw_rel_a = true,
+            other => panic!("unexpected replay: {other:?}"),
+        }
+    }
+    assert!(saw_b && saw_rel_a);
+    resumed
+        .send(Packet::PubComp(SimpleAck::success(a_id)))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(300), resumed.read_packet())
+            .await
+            .is_err(),
+        "old PUBCOMP must not replenish the current connection's quota"
+    );
+    resumed
+        .send(Packet::PubRec(SimpleAck {
+            packet_id: 60000,
+            reason_code: 0x80,
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(300), resumed.read_packet())
+            .await
+            .is_err(),
+        "unmatched negative PUBREC must not replenish quota"
+    );
+    resumed.send(Packet::PubRec(SimpleAck::success(b_id))).await;
+    assert!(matches!(resumed.read_packet().await, Packet::PubRel(a) if a.packet_id == b_id));
+    resumed
+        .send(Packet::PubComp(SimpleAck::success(b_id)))
+        .await;
+    assert!(
+        matches!(resumed.read_packet().await, Packet::Publish(p) if p.payload.as_ref() == b"c")
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_invalid_disconnect_property_preserves_expiry_and_publishes_will() {
+    use mqtt_client::protocol::connect::Will;
+    use mqtt_client::protocol::properties::Property;
+    let (broker, port) = start_broker(|_| {}).await;
+    let mut observer = RawClient::connect(port, "invalid-disc-observer").await;
+    observer
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("will/invalid-disc", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(observer.read_packet().await, Packet::SubAck(_)));
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut client = RawClient {
+        stream,
+        buf: bytes::BytesMut::new(),
+        version: MqttVersion::V5,
+    };
+    client
+        .send(Packet::Connect(ConnectPacket {
+            version: MqttVersion::V5,
+            client_id: "invalid-disc-will".into(),
+            clean_start: false,
+            keep_alive: 30,
+            username: None,
+            password: None,
+            will: Some(Will {
+                topic: "will/invalid-disc".into(),
+                payload: bytes::Bytes::from_static(b"will"),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+                properties: Properties::new(),
+                delay_interval: 0,
+            }),
+            properties: expiry_property(60),
+        }))
+        .await;
+    assert!(matches!(client.read_packet().await, Packet::ConnAck(a) if a.reason_code.is_success()));
+    client
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("invalid/disc", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(client.read_packet().await, Packet::SubAck(_)));
+    let mut properties = expiry_property(0);
+    properties.push(Property::ReceiveMaximum(1));
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties,
+            },
+        ))
+        .await;
+    assert!(matches!(client.read_packet().await, Packet::Disconnect(d) if d.reason_code == 0x82));
+    assert!(
+        matches!(observer.read_packet().await, Packet::Publish(p) if p.payload.as_ref() == b"will")
+    );
+    let (_resumed, ack) =
+        RawClient::connect_properties(port, "invalid-disc-will", false, expiry_property(60)).await;
+    assert!(
+        ack.session_present,
+        "invalid DISCONNECT must not apply expiry zero"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_live_receive_maximum_one_defers_second_publish_until_puback() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut subscriber, _) = RawClient::connect_version_with_receive_max(
+        port,
+        "quota-live",
+        MqttVersion::V5,
+        true,
+        Some(1),
+    )
+    .await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/quota-live", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "quota-live-pub");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "t/quota-live".into(),
+            b"first".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    publisher
+        .publish(
+            "t/quota-live".into(),
+            b"second".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(1200), subscriber.read_packet())
+            .await
+            .is_err()
+    );
+    subscriber.send(Packet::PingReq).await;
+    assert!(matches!(subscriber.read_packet().await, Packet::PingResp));
+    subscriber
+        .send(Packet::PubAck(
+            mqtt_client::protocol::ack::SimpleAck::success(first.packet_id.unwrap()),
+        ))
+        .await;
+    assert!(
+        matches!(subscriber.read_packet().await, Packet::Publish(p) if p.payload.as_ref() == b"second" && !p.dup)
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_qos2_receive_quota_is_held_until_pubcomp() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "quota-qos2", MqttVersion::V5, false).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/quota-qos2", QoS::ExactlyOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "quota-qos2-pub");
+    publisher.connect().await.unwrap();
+    for payload in [b"first".as_slice(), b"second".as_slice()] {
+        publisher
+            .publish(
+                "t/quota-qos2".into(),
+                payload.to_vec(),
+                QoS::ExactlyOnce,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    let Packet::Publish(second) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    drop(subscriber);
+    let (mut resumed, present) = RawClient::connect_version_with_receive_max(
+        port,
+        "quota-qos2",
+        MqttVersion::V5,
+        false,
+        Some(1),
+    )
+    .await;
+    assert!(present);
+    assert!(
+        matches!(resumed.read_packet().await, Packet::Publish(p) if p.packet_id == first.packet_id && p.dup)
+    );
+    let first_id = first.packet_id.unwrap();
+    resumed
+        .send(Packet::PubRec(
+            mqtt_client::protocol::ack::SimpleAck::success(first_id),
+        ))
+        .await;
+    assert!(matches!(resumed.read_packet().await, Packet::PubRel(a) if a.packet_id == first_id));
+    assert!(
+        timeout(Duration::from_millis(1200), resumed.read_packet())
+            .await
+            .is_err(),
+        "successful PUBREC does not replenish quota"
+    );
+    resumed
+        .send(Packet::PubComp(
+            mqtt_client::protocol::ack::SimpleAck::success(first_id),
+        ))
+        .await;
+    assert!(
+        matches!(resumed.read_packet().await, Packet::Publish(p) if p.packet_id == second.packet_id && p.dup)
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_failed_pubrec_frees_quota_without_pubrel() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut subscriber, _) = RawClient::connect_version_with_receive_max(
+        port,
+        "quota-failed-pubrec",
+        MqttVersion::V5,
+        true,
+        Some(1),
+    )
+    .await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/quota-failed", QoS::ExactlyOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "quota-failed-pub");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "t/quota-failed".into(),
+            b"first".to_vec(),
+            QoS::ExactlyOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    publisher
+        .publish(
+            "t/quota-failed".into(),
+            b"second".to_vec(),
+            QoS::ExactlyOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let ack = mqtt_client::protocol::ack::SimpleAck {
+        packet_id: first.packet_id.unwrap(),
+        reason_code: 0x80,
+        properties: Properties::new(),
+    };
+    subscriber.send(Packet::PubRec(ack)).await;
+    assert!(
+        matches!(subscriber.read_packet().await, Packet::Publish(p) if p.payload.as_ref() == b"second" && !p.dup),
+        "failed PUBREC must end the first exchange without PUBREL and release quota"
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mqtt5_resume_drains_backlog_with_single_writer_slot() {
+    let (broker, port) = start_broker(|c| {
+        c.redelivery_interval_secs = 1;
+        c.max_outbound_queue = 1;
+    })
+    .await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "mqtt5-one-slot", MqttVersion::V5, false).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/v5-one-slot", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "v5-pub-one-slot");
+    publisher.connect().await.unwrap();
+    let mut ids = Vec::new();
+    for payload in [
+        b"first".as_slice(),
+        b"second".as_slice(),
+        b"third".as_slice(),
+    ] {
+        publisher
+            .publish(
+                "t/v5-one-slot".into(),
+                payload.to_vec(),
+                QoS::AtLeastOnce,
+                false,
+            )
+            .await
+            .unwrap();
+        let Packet::Publish(first) = subscriber.read_packet().await else {
+            panic!("expected PUBLISH")
+        };
+        ids.push(first.packet_id.unwrap());
+    }
+    drop(subscriber);
+    let (mut resumed, present) =
+        RawClient::connect_version(port, "mqtt5-one-slot", MqttVersion::V5, false).await;
+    assert!(present);
+    for id in ids {
+        let Packet::Publish(replayed) = resumed.read_packet().await else {
+            panic!("expected PUBLISH")
+        };
+        assert_eq!(replayed.packet_id, Some(id));
+        assert!(replayed.dup);
+        resumed
+            .send(Packet::PubAck(
+                mqtt_client::protocol::ack::SimpleAck::success(id),
+            ))
+            .await;
+    }
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_resume_preserves_publish_order_and_clean_start_discards_pending() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "mqtt5-publish-order", MqttVersion::V5, false).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/v5-publish-order", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "v5-pub-publish-order");
+    publisher.connect().await.unwrap();
+    for payload in [b"first".as_slice(), b"second".as_slice()] {
+        publisher
+            .publish(
+                "t/v5-publish-order".into(),
+                payload.to_vec(),
+                QoS::AtLeastOnce,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    let Packet::Publish(second) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    drop(subscriber);
+    let (mut resumed, present) =
+        RawClient::connect_version(port, "mqtt5-publish-order", MqttVersion::V5, false).await;
+    assert!(present);
+    for original in [&first, &second] {
+        let Packet::Publish(replay) = resumed.read_packet().await else {
+            panic!("expected replay")
+        };
+        assert!(replay.dup);
+        assert_eq!(replay.packet_id, original.packet_id);
+        assert_eq!(replay.payload, original.payload);
+    }
+    drop(resumed);
+    let (mut clean, present) =
+        RawClient::connect_version(port, "mqtt5-publish-order", MqttVersion::V5, true).await;
+    assert!(!present);
+    clean.send(Packet::PingReq).await;
+    assert!(
+        matches!(clean.read_packet().await, Packet::PingResp),
+        "clean start must not replay old exchanges"
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_resume_replays_pubrel_in_pubrec_order_over_tcp() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 1).await;
+    let (mut subscriber, _) =
+        RawClient::connect_version(port, "mqtt5-pubrel-order", MqttVersion::V5, false).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/v5-pubrel-order", QoS::ExactlyOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "v5-pub-order");
+    publisher.connect().await.unwrap();
+    for payload in [b"first".as_slice(), b"second".as_slice()] {
+        publisher
+            .publish(
+                "t/v5-pubrel-order".into(),
+                payload.to_vec(),
+                QoS::ExactlyOnce,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    let Packet::Publish(second) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    let ids = [second.packet_id.unwrap(), first.packet_id.unwrap()];
+    for id in ids {
+        subscriber
+            .send(Packet::PubRec(
+                mqtt_client::protocol::ack::SimpleAck::success(id),
+            ))
+            .await;
+        assert!(matches!(subscriber.read_packet().await, Packet::PubRel(a) if a.packet_id == id));
+    }
+    drop(subscriber);
+    let (mut resumed, present) =
+        RawClient::connect_version(port, "mqtt5-pubrel-order", MqttVersion::V5, false).await;
+    assert!(present);
+    for id in ids {
+        assert!(matches!(resumed.read_packet().await, Packet::PubRel(a) if a.packet_id == id));
+        resumed
+            .send(Packet::PubComp(
+                mqtt_client::protocol::ack::SimpleAck::success(id),
+            ))
+            .await;
+    }
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt311_persistent_session_replays_unacked_publish_on_resume() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 10).await;
+    let (mut subscriber, present) =
+        RawClient::connect_version(port, "v311-resume", MqttVersion::V311, false).await;
+    assert!(!present);
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("t/v311-resume", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "v311-resume-pub");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "t/v311-resume".into(),
+            b"payload".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let Packet::Publish(first) = subscriber.read_packet().await else {
+        panic!("expected PUBLISH")
+    };
+    drop(subscriber);
+    let (mut resumed, present) =
+        RawClient::connect_version(port, "v311-resume", MqttVersion::V311, false).await;
+    assert!(present);
+    let Packet::Publish(replayed) = resumed.read_packet().await else {
+        panic!("expected resumed PUBLISH")
+    };
+    assert!(replayed.dup);
+    assert_eq!(replayed.packet_id, first.packet_id);
+    assert_eq!(replayed.payload, first.payload);
+    resumed
+        .send(Packet::PubAck(
+            mqtt_client::protocol::ack::SimpleAck::success(first.packet_id.unwrap()),
+        ))
+        .await;
     publisher.disconnect().await.unwrap();
     broker.stop().await.unwrap();
 }
@@ -1390,7 +2770,7 @@ async fn offline_sessions_expire() {
     })
     .await;
 
-    let mut opts = ConnectOptions::new("127.0.0.1", port, "forgetful", MqttVersion::V5);
+    let mut opts = ConnectOptions::new("127.0.0.1", port, "forgetful", MqttVersion::V311);
     opts.clean_start = false;
     let first = MqttClient::new(opts.clone());
     first.connect().await.unwrap();
@@ -1648,6 +3028,7 @@ async fn wildcard_will_topic_is_refused() {
     let mut raw = RawClient {
         stream,
         buf: bytes::BytesMut::new(),
+        version: MqttVersion::V5,
     };
     raw.send(Packet::Connect(ConnectPacket {
         version: MqttVersion::V5,

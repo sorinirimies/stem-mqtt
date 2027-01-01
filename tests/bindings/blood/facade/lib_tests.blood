@@ -1776,3 +1776,92 @@ test "rejected reconnect preserves pending QoS2 and duplicate PUBREL is harmless
         assert(f_Client_next_message(client, 10u32)? is .None)
     }
 }
+
+test "MQTT 5 client expiry crosses Blood FFI onto CONNECT" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let options = f_client_options("127.0.0.1", port, "blood-expiry", true, 1u32)?
+        options.f_clean_start = false
+        let client = f_Client_with_options(options)?
+        defer close_client_quiet(move client)
+        f_Client_set_session_expiry_interval(client, .Some(60u32))?
+        let connecting = f_Client_start_connect(client)?
+        defer close_operation_quiet(move connecting)
+        let sock = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move sock)
+        let wire = reliability_frame(sock, true)?
+        let .Some(decoded) = f_codec_decode_session(wire, true, 4096u32)? else { assert(false); return }
+        let .V_Connect { f_0: connect } = decoded.f_packet else { assert(false); return }
+        assert(!connect.f_clean_start && connect.f_properties.len() == 1)
+        let .V_SessionExpiryInterval { f_0: seconds } = connect.f_properties.view_of()[0] else { assert(false); return }
+        assert(seconds == 60u32)
+        reliability_send(sock, [32u8, 3u8, 0u8, 0u8, 0u8])?
+        let .Some(result) = f_ClientOperation_wait(connecting, 2000u32)? else { assert(false); return }
+        assert(result is .V_Connected)
+        let frozen = try { f_Client_set_session_expiry_interval(client, .None)?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(frozen)
+    }
+}
+
+test "MQTT 5 bridge explicit expiry appears in its CONNECT write" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy } {
+        let options = f_bridge_options("blood-bridge-expiry", true)?
+        options.f_clean_start = false
+        let bridge = f_BridgeClient_with_session_expiry(options, 60u32)?
+        defer close_bridge_quiet(move bridge)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        f_BridgeClient_start_connect(bridge)?
+        let .Some(write) = await_bridge_write(bridge, mut poll)? else { assert(false); return }
+        let .Some(decoded) = f_codec_decode_session(write.f_bytes, true, 4096u32)? else { assert(false); return }
+        let .V_Connect { f_0: connect } = decoded.f_packet else { assert(false); return }
+        assert(!connect.f_clean_start && connect.f_properties.len() == 1)
+        let .V_SessionExpiryInterval { f_0: seconds } = connect.f_properties.view_of()[0] else { assert(false); return }
+        assert(seconds == 60u32)
+    }
+}
+
+test "MQTT 5 session expiry controls real broker resumption through Blood" {
+    provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let publisher = f_Client_new("127.0.0.1", port, "blood-expiry-publisher", true, 1u32)?
+        defer close_client_quiet(move publisher)
+        f_Client_connect(publisher)?
+        for variant in 0..3u64 {
+            let id = if variant == 0 { "blood-expiry-default" } else if variant == 1 { "blood-expiry-zero" } else { "blood-expiry-positive" }
+            let topic = if variant == 0 { "blood/expiry/default" } else if variant == 1 { "blood/expiry/zero" } else { "blood/expiry/positive" }
+            let options = f_client_options("127.0.0.1", port, id, true, 4u32)?
+            options.f_clean_start = false
+            let client = f_Client_with_options(options)?
+            defer close_client_quiet(move client)
+            if variant == 1 { f_Client_set_session_expiry_interval(client, .Some(0u32))? }
+            if variant == 2 { f_Client_set_session_expiry_interval(client, .Some(60u32))? }
+            let first = f_Client_connect(client)?
+            assert(!first.f_session_present)
+            assert(f_Client_subscribe(client, topic, 1u8)? == 1)
+            f_Client_disconnect(client)?
+            let second = f_Client_connect(client)?
+            assert(second.f_session_present == (variant == 2))
+            let payload = Vec.new<u8>(); payload.push(42u8)
+            f_Client_publish(publisher, topic, payload, 1u8, false)?
+            let received = f_Client_next_message(client, if variant == 2 { 2000u32 } else { 200u32 })?
+            if variant == 2 {
+                let .Some(message) = received else { assert(false); return }
+                assert(message.f_topic == topic && message.f_payload.len() == 1 && message.f_payload.view_of()[0] == 42u8)
+            } else {
+                assert(received is .None)
+            }
+            f_Client_disconnect(client)?
+        }
+        f_Client_disconnect(publisher)?
+        f_Broker_stop(broker)?
+    }
+}

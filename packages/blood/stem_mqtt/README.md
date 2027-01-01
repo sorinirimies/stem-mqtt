@@ -95,3 +95,18 @@ test "match a topic filter" {
 The async client keeps unfinished inbound QoS 2 messages in memory across a confirmed session resume. An explicit rejection preserves held messages. If CONNECT ends ambiguously with held messages, the client refuses to resume until the broker confirms a fresh session. A fresh session discards the previous session’s messages. Do not rely on this for durable application delivery.
 
 Queue and frame limits are not total-memory bounds. Do not assume arbitrary-thread FFI entry is safe.
+
+### MQTT 5 session persistence
+
+MQTT 5 defaults Session Expiry Interval to zero: `clean_start = false` alone
+requests an existing session but does not keep it after disconnect. Before the
+first CONNECT attempt, call `f_Client_set_session_expiry_interval(client,
+.Some(seconds))` to send an explicit interval. `.None` omits the property,
+`.Some(0u32)` expires on disconnect, and `.Some(4294967295u32)` requests no
+expiry. To resume, use a stable client ID and set `f_clean_start = false`.
+The setting is frozen at the first admitted attempt and reused on reconnect;
+explicit intervals are rejected for MQTT 3.1.1. The ordinary blocking client
+has additive expiry constructors, and Blood custom transports can use
+`f_BridgeClient_with_session_expiry(options, seconds)` with MQTT 5 options.
+Broker policy may shorten expiry; the client does not persist in-flight state
+across process restarts or support replay of uncertain outbound MQTT 5 work.

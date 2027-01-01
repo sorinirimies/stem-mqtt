@@ -524,7 +524,6 @@ impl MqttBroker {
 
         let state = self.state.clone();
         let interval = config.redelivery_interval();
-        let expiry = config.session_expiry();
         running.tasks.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             // The first tick fires immediately; skip it so we don't sweep
@@ -533,11 +532,9 @@ impl MqttBroker {
             loop {
                 ticker.tick().await;
                 state.sessions.retry_pending(interval);
-                if let Some(ttl) = expiry {
-                    let removed = state.sessions.sweep_expired(ttl);
-                    if removed > 0 {
-                        tracing::info!(removed, "expired offline sessions");
-                    }
+                let removed = state.sessions.sweep_expired();
+                if removed > 0 {
+                    tracing::info!(removed, "expired offline sessions");
                 }
             }
         }));
@@ -548,7 +545,7 @@ impl MqttBroker {
 
     /// Stop the broker: close the listening sockets and ask every
     /// connected client's connection to shut down. Sessions that persist
-    /// across disconnects (`clean_start = false`) are kept in memory, so a
+    /// across disconnects under their effective expiry are kept in memory, so a
     /// later [`start`](Self::start) resumes them. Calling `stop()` on a
     /// broker that isn't running is a no-op.
     ///
@@ -931,6 +928,8 @@ mod tests {
                     client_id: client_id.into(),
                     version: MqttVersion::V5,
                     clean_start: true,
+                    receive_maximum: u16::MAX,
+                    session_expiry: Some(Duration::ZERO),
                     will: Some(Will {
                         topic: "test/will".into(),
                         payload: Bytes::from_static(b"will"),

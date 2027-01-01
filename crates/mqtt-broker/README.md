@@ -58,6 +58,43 @@ supported language.
   all exported across the UniFFI boundary.
 - [`src/bin/mqtt-broker.rs`](src/bin/mqtt-broker.rs) — standalone CLI binary.
 
+## Outgoing QoS delivery and limits
+
+For MQTT 5, an unacknowledged outgoing QoS 1/2 PUBLISH or PUBREL is not
+retransmitted on the active connection. A persistent session replays outstanding
+exchanges on resume, after CONNACK; previously queued PUBLISHes carry DUP=1.
+A PUBLISH that never entered the old connection's queue is sent with DUP=0.
+MQTT 3.1.1 retains its existing timed retry behavior, capped at five retries,
+and also replays outstanding entries on session resume. MQTT 5 respects the
+client's connection-specific Receive Maximum for both new and replayed QoS 1/2
+PUBLISH packets, while continuing to process control packets when quota is
+exhausted; PUBACK, PUBCOMP and failed PUBREC replenish quota.
+
+MQTT 5 permits up to 1,024 outstanding outgoing exchanges per session and
+16 MiB of logical PUBLISH topic and payload bytes in those exchanges. PUBREL
+entries count towards the exchange limit. The limit excludes encoded buffers,
+vector/map overhead, offline messages, socket buffers, other sessions, and
+caller-held data; it is not a total-memory bound. A resumed 3.1.1 session that
+already exceeds these limits is refused when it attempts to resume as MQTT 5.
+There is no timer that discards an outstanding MQTT 5 exchange while connected:
+it remains until acknowledgement or session discard.
+
+On an outbound queue failure, MQTT 5 closes the connection and retains an
+already-admitted exchange for a persistent-session reconnect. If the in-flight
+count/byte limit is reached, the newly attempted delivery is not admitted and
+is dropped; its publisher may already have been acknowledged. Replay waits
+incrementally for the configured outbound queue and byte budget without blocking
+the reader; a capacity wait exceeding 20 seconds closes the connection and
+retains admitted exchanges for another resume. If the in-flight window is full,
+offline QoS 1/2 messages remain queued until acknowledgements free capacity.
+If the configured offline queue is full during this drain, new deliveries are
+dropped instead of evicting its already-admitted front. A single queued message larger than the logical byte limit remains queued and
+closes each resume attempt because no acknowledgement can make it fit. A clean
+session, offline-session
+expiry, explicit broker shutdown, or process crash may discard state; there is
+no crash durability or unconditional delivery guarantee. These bounds and
+behavior are not a full MQTT conformance or security proof.
+
 ## Running the CLI binary
 
 ```sh
@@ -158,8 +195,26 @@ All of these are fields on `MqttBrokerConfig` (and CLI flags on `mqtt-broker`):
 | `max_packet_size` / `--max-packet-size` | 1 MiB | A client announcing a bigger packet is disconnected as soon as the header is read — before the body is buffered. |
 | `max_outbound_queue` / `--max-outbound-queue` | 4096 | Packets queued per client socket; a slow consumer past this has further deliveries dropped (QoS 1/2 are retried) instead of growing memory without bound. |
 | `max_clients` / `--max-clients` | unlimited | Checked atomically; a client taking over its own session doesn't count against it. |
-| `redelivery_interval_secs` | 5 | Resend (DUP=1) interval for unacked QoS 1/2 deliveries. |
-| `session_expiry_secs` | 0 (never) | Discard persistent (`clean_start = false`) sessions — with their subscriptions and queued messages — that stay offline this long, so clients that never return can't leak memory. |
+| `redelivery_interval_secs` | 5 | MQTT 3.1.1 timed resend interval for unacked QoS 1/2 deliveries; also controls the offline-expiry sweep. MQTT 5 retries only on session resume. |
+| `session_expiry_secs` | 0 (no broker cap) | Administrative offline-session lifetime cap. MQTT 3.1.1 persistent sessions otherwise remain indefinitely; MQTT 5 uses its negotiated per-connection expiry, including the default zero when absent. |
+
+MQTT 5 Clean Start selects whether to resume an existing session, independently
+of how long the new session survives disconnect. The client's Session Expiry
+Interval defaults to zero when absent; a fresh session with Clean Start and a
+nonzero interval can persist. The broker announces a capped CONNECT interval
+in CONNACK and honors valid DISCONNECT expiry overrides subject to the broker
+cap. A valid DISCONNECT override above that cap is not a protocol error, but
+this broker enforces the cap and can therefore expire the session earlier than
+the client's requested override. MQTT 5 forbids communicating a replacement
+expiry in a server DISCONNECT, so the client receives no new cap notification
+for that override. This is an administrative resource policy and an MQTT 5
+session-lifetime conformance limitation, not a rejection of invalid input.
+Expiry is checked on reconnect as well as by the periodic sweep, so an
+expired session and its pending or queued messages cannot be replayed. The
+current async Rust client, Blood facade and ordinary blocking client do not
+expose a nonzero MQTT 5 expiry option; their MQTT 5 sessions therefore expire
+at disconnect unless they provide the property through another API. This is a
+compatibility change from the previous broker's implicit persistence.
 
 Behaviour worth knowing: `start()` is all-or-nothing and serialised; `stop()` closes live
 connections (without publishing Last Wills) and keeps persistent sessions; dropping a broker stops

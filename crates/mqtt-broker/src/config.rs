@@ -91,12 +91,12 @@ pub struct MqttBrokerConfig {
     /// Maximum number of retained messages kept in memory. `0` means
     /// unlimited.
     pub max_retained_messages: u32,
-    /// Maximum number of messages queued per offline session (for clients
-    /// that connected with `clean_start = false`). `0` means unlimited.
+    /// Maximum number of messages queued per offline session. `0` means unlimited.
     pub max_queued_per_client: u32,
-    /// How often the broker resends (with DUP=1) an outgoing QoS 1/2
-    /// packet that hasn't been acked yet. `0` selects the built-in default
-    /// (5 seconds).
+    /// MQTT 3.1.1 timed resend interval for unacknowledged outgoing QoS 1/2
+    /// packets, and the offline-session expiry sweep interval. MQTT 5 does
+    /// not retry on the active connection; it replays on session resume.
+    /// `0` selects the built-in default (5 seconds).
     pub redelivery_interval_secs: u32,
     /// If set, also accept TLS (`mqtts`) connections on
     /// [`BrokerTlsConfig::port`], alongside the plain-TCP `port` (and
@@ -113,14 +113,19 @@ pub struct MqttBrokerConfig {
     /// Maximum encoded packets queued for one client's socket. A client
     /// that reads slower than messages arrive would otherwise make the
     /// broker buffer without bound; once this many are waiting, further
-    /// deliveries to *that* client are dropped (QoS 1/2 ones are retried
-    /// by the redelivery sweep). `0` selects the built-in default
+    /// deliveries to *that* client cannot be queued. MQTT 3.1.1 QoS 1/2
+    /// packets are retried on the timer; MQTT 5 closes the connection and
+    /// retains an admitted in-flight exchange for persistent-session resume.
+    /// `0` selects the built-in default
     /// ([`DEFAULT_MAX_OUTBOUND_QUEUE`], 4096).
     #[uniffi(default = 0)]
     pub max_outbound_queue: u32,
-    /// Seconds a persistent (`clean_start = false`) session may stay offline
-    /// before the broker discards it, with its subscriptions and queued
-    /// messages. `0` (the default) keeps sessions forever, as before.
+    /// Administrative upper bound in seconds for offline session lifetime.
+    /// `0` (the default) imposes no broker cap: MQTT 3.1.1 persistent
+    /// sessions then never expire, while MQTT 5 uses the client's negotiated
+    /// Session Expiry Interval (absent means zero). A valid MQTT 5 DISCONNECT
+    /// override above the cap is accepted but capped without notification;
+    /// the session can expire earlier than requested by the client.
     #[uniffi(default = 0)]
     pub session_expiry_secs: u32,
 }
@@ -195,7 +200,7 @@ impl MqttBrokerConfig {
         )
     }
 
-    /// `None` = persistent sessions never expire.
+    /// Administrative cap for MQTT 3.1.1; `None` means no broker cap.
     pub(crate) fn session_expiry(&self) -> Option<Duration> {
         (self.session_expiry_secs > 0)
             .then(|| Duration::from_secs(u64::from(self.session_expiry_secs)))
