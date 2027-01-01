@@ -723,6 +723,57 @@ impl SessionClient {
         Ok(Admission { id, ticket })
     }
 
+    /// Return the next model-ordered outbound action without authorizing I/O.
+    /// Callers must still use `begin_write` and respect pending inbound ACKs.
+    pub(crate) fn next_outbound(&self, lease: Lease) -> Result<Option<ReplayItem>, SessionError> {
+        self.require_active(lease)?;
+        if self.active_write.is_some() {
+            return Err(SessionError::WriteInProgress);
+        }
+        if let Some(key) = self.replay_pending.front() {
+            return Ok(Some(match key.kind {
+                WriteKind::Publish => ReplayItem::Publish {
+                    id: key.id,
+                    ticket: key.ticket,
+                    dup: self
+                        .outbound
+                        .iter()
+                        .find(|entry| entry.id == key.id && entry.ticket == key.ticket)
+                        .is_some_and(|entry| entry.publish_order.is_some()),
+                },
+                WriteKind::PubRel => ReplayItem::PubRel {
+                    id: key.id,
+                    ticket: key.ticket,
+                },
+                WriteKind::PubRec | WriteKind::PubComp => {
+                    unreachable!("replay only contains outbound actions")
+                }
+            }));
+        }
+        if let Some(entry) = self
+            .outbound
+            .iter()
+            .filter(|entry| {
+                entry.stage == Stage::PubRelReady && entry.last_pubrel_lease != Some(lease)
+            })
+            .min_by_key(|entry| entry.pubrec_order.expect("PUBREL has PUBREC order"))
+        {
+            return Ok(Some(ReplayItem::PubRel {
+                id: entry.id,
+                ticket: entry.ticket,
+            }));
+        }
+        Ok(self
+            .outbound
+            .iter()
+            .find(|entry| entry.stage == Stage::PublishReady && entry.publish_order.is_none())
+            .map(|entry| ReplayItem::Publish {
+                id: entry.id,
+                ticket: entry.ticket,
+                dup: false,
+            }))
+    }
+
     /// Authorize exactly one foreign write. This is the uncertainty boundary:
     /// call immediately before handing the frame to external I/O. From this
     /// point, absent a completed write, the effect is treated as ambiguous.
@@ -1324,6 +1375,89 @@ mod tests {
                 .join();
         });
         assert_eq!(next_owner(&poisoned), Err(SessionError::OwnerUnavailable));
+    }
+
+    #[test]
+    fn next_outbound_follows_publish_and_pubrec_order_and_reconciles_replay() {
+        let (mut client, first) = connected(MqttVersion::V311);
+        let a = client.publish(first, "a".into(), vec![]).unwrap();
+        let b = client.publish(first, "b".into(), vec![]).unwrap();
+        assert_eq!(
+            client.next_outbound(first),
+            Ok(Some(ReplayItem::Publish {
+                id: a.id,
+                ticket: a.ticket,
+                dup: false
+            }))
+        );
+        client
+            .begin_write(first, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        assert_eq!(
+            client.next_outbound(first),
+            Err(SessionError::WriteInProgress)
+        );
+        client
+            .write_complete(first, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        assert_eq!(
+            client.next_outbound(first),
+            Ok(Some(ReplayItem::Publish {
+                id: b.id,
+                ticket: b.ticket,
+                dup: false
+            }))
+        );
+        client
+            .begin_write(first, b.id, b.ticket, WriteKind::Publish)
+            .unwrap();
+        client
+            .write_complete(first, b.id, b.ticket, WriteKind::Publish)
+            .unwrap();
+        client.begin_retirement(first).unwrap();
+        client.retirement_complete(first).unwrap();
+        let second = client.begin_transport(false).unwrap();
+        client.accept_connack(second, true).unwrap();
+        assert_eq!(
+            client.next_outbound(second),
+            Ok(Some(ReplayItem::Publish {
+                id: a.id,
+                ticket: a.ticket,
+                dup: true
+            }))
+        );
+        assert!(matches!(
+            client.pubrec(second, b.id, 0),
+            Ok(PubRecOutcome::PubRelReady { .. })
+        ));
+        assert_eq!(
+            client.next_outbound(second),
+            Ok(Some(ReplayItem::Publish {
+                id: a.id,
+                ticket: a.ticket,
+                dup: true
+            }))
+        );
+        client
+            .begin_write(second, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        client
+            .write_complete(second, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        assert_eq!(
+            client.next_outbound(second),
+            Ok(Some(ReplayItem::PubRel {
+                id: b.id,
+                ticket: b.ticket
+            }))
+        );
+        client
+            .begin_write(second, b.id, b.ticket, WriteKind::PubRel)
+            .unwrap();
+        client
+            .write_complete(second, b.id, b.ticket, WriteKind::PubRel)
+            .unwrap();
+        assert_eq!(client.next_outbound(second), Ok(None));
     }
 
     #[test]

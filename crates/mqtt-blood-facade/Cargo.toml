@@ -18,7 +18,7 @@ crate-type = ["lib"]
 bytes = { workspace = true }
 mqtt-client = { workspace = true }
 mqtt-broker = { workspace = true }
-mqtt-client-blocking = { package = "stem-mqtt-client-blocking", path = "../mqtt-client-blocking" }
+mqtt-client-blocking = { package = "stem-mqtt-client-blocking", path = "../mqtt-client-blocking", features = ["foreign-qos2"] }
 uniffi = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

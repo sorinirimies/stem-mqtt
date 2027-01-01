@@ -76,3 +76,22 @@ test "separate package exposes experimental queued enhanced auth" {
         stem_mqtt.f_Broker_stop(broker)?
     }
 }
+
+priv fn close_foreign_qos2_quiet(move client: stem_mqtt.Object_ExperimentalQos2Session) needs { stem_mqtt.UniffiFfi } {
+    let _ignored = try stem_mqtt.close_ExperimentalQos2Session(move client)
+}
+
+test "separate package exposes experimental foreign qos2 retirement" {
+    provide { stem_mqtt.UniffiFfi, stem_mqtt.UniffiBloodCopy } {
+        let session = stem_mqtt.f_ExperimentalQos2Session_new(false, 2u32, 1024u32)?
+        defer close_foreign_qos2_quiet(move session)
+        let generation = stem_mqtt.f_ExperimentalQos2Session_attach(session, false, .None)?
+        assert(stem_mqtt.f_ExperimentalQos2Session_input_remaining(session, generation)? == 262144)
+        let connect = stem_mqtt.f_ExperimentalQos2Session_start_connect(session, generation, "consumer-qos2", "local")?
+        assert(connect.f_bytes.len() > 2 && connect.f_bytes.view_of()[0] == 16u8)
+        assert(!stem_mqtt.f_ExperimentalQos2Session_complete_write(session, generation, connect.f_id, false)?)
+        // No socket was opened, so there is no foreign I/O to close or join.
+        stem_mqtt.f_ExperimentalQos2Session_acknowledge_retired(session, generation)?
+        assert(stem_mqtt.f_ExperimentalQos2Session_discard_uncertain(session)?.len() == 0)
+    }
+}

@@ -311,7 +311,7 @@ just bindings-all                                 # or: just bindings-third-part
 ² Haskell uses our patched generator, proposed upstream. ³ Lua needs uniffi-bindgen-lua 0.1.2 or later.
 Details: [docs/binding-generators.md](docs/binding-generators.md).
 
-**[Blood](packages/blood/stem_mqtt/README.md) (experimental)** — client, broker and codec via a separate Rust library. Tested on Linux x86-64 with Blood 0.0.29. The async client supports QoS 0–2; the custom transport bridge supports QoS 0–1. [Coverage and limitations](docs/blood-bindings-status.md).
+**[Blood](packages/blood/stem_mqtt/README.md) (experimental)** — client, broker and codec via a separate Rust library. Tested on Linux x86-64 with Blood 0.0.29. The async client supports QoS 0–2; the existing custom transport bridge supports QoS 0–1. A separate narrow experimental QoS 2 foreign-I/O session requires explicit transport retirement. [Coverage and limitations](docs/blood-bindings-status.md).
 
 C, C++, Zig and Lua ship as sources (`bindings-<language>.zip` on each release) to compile into your program and link against the `mqtt-client-` / `mqtt-broker-<version>-<target>` archives.
 

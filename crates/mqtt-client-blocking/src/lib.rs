@@ -31,6 +31,10 @@
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
+/// Experimental callback-free QoS 2 driver; the foreign caller owns I/O.
+#[cfg(feature = "foreign-qos2")]
+pub mod foreign_qos2;
+
 // Staged foreign I/O retirement barrier; not wired to the legacy client or FFI.
 #[allow(dead_code)]
 mod foreign_session_transport;

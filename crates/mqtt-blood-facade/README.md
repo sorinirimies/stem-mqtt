@@ -138,6 +138,51 @@ not validate inputs, and filter syntax does not independently validate shared
 subscription groups. Typed packet coverage does not provide strict validation,
 complete Rust codec feature/API parity or complete MQTT validation.
 
+### Experimental foreign-owned QoS 2 session
+
+`ExperimentalQos2Session` is a separate, narrow callback-free driver for a
+Blood-owned byte stream. It supports QoS 2 PUBLISH/PUBREC/PUBREL/PUBCOMP and
+persistent-session resumption with MQTT 3.1.1 or 5.0. It is experimental and
+is not a full client: there are no subscriptions, QoS 0/1 operations,
+keepalive, credentials, Will, retain, or MQTT 5 message properties. It sends a
+zero keepalive and rejects unsupported packets and properties. The `peer_label`
+is a caller-supplied identity assertion, not broker authentication; the caller
+must validate the actual endpoint, TLS certificate and transport itself.
+
+1. Construct the session with bounded in-flight and logical message-byte
+   limits, then `attach(clean_start, expiry)` and `start_connect`. Send the
+   entire returned frame in order and call `complete_write` with `true` only
+   after all bytes are accepted. Report any partial or failed write as `false`.
+2. Check the `input_remaining` capacity snapshot and read no more unless the
+   caller can retain excess. Before each foreign read, call `begin_read`;
+   after it ends, pass the exact bytes and token to `complete_read`. Call `poll` until it reports the
+   connection, then `publish`, repeatedly service `next_write`, and `poll` for
+   operation outcomes. Always pair the original generation and tokens with
+   their own I/O; no token is an authentication credential.
+3. On EOF, timeout, cancellation, failure or deliberate reconnect, call
+   `begin_retirement`, **close the old transport and join every foreign read and
+   write**, and report all outstanding completions. Only then call
+   `acknowledge_retired`. It is a caller assertion: Rust cannot verify socket
+   closure or prevent previously returned bytes being written later. A late
+   read or unprocessed/invalid bytes may require an explicit uncertain reset.
+4. Drain `poll_retired` before reattaching. If an event cannot be reconciled,
+   `recover_unprocessed` transfers it to the caller and requires an explicit
+   `discard_uncertain`. `recover_unsettled` exposes held inbound messages;
+   `discard_uncertain` reports outbound operations that may have been sent.
+   These reports do not undo remote effects or establish application delivery.
+   On reconnect, Session Present must confirm a retained broker session before
+   uncertain exchanges can resume.
+
+Up to 16 sessions are admitted per loaded facade library. The driver caps
+logical in-flight messages and message bytes, plus 256 KiB input and output
+frames. Oversized PUBLISH frames are rejected before admission. Allocator
+overhead, FFI copies, returned vectors, foreign buffers,
+TLS and kernel buffers are outside those limits. State is in memory only, not
+crash-durable. The Blood 0.0.29 Linux x86-64 test exercises a real broker and
+Blood-owned sockets across QoS 2 resume for both protocol versions; it does not
+establish full interoperability, arbitrary-thread FFI safety or production
+readiness. Independent integration review remains required.
+
 ### Experimental callback-free blocking transport bridge
 
 `BridgeClient` adapts the Rust blocking client to bytes supplied by the Blood

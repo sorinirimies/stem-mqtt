@@ -94,25 +94,28 @@ transferable across processes or loaded-library instances. A scripted loopback
 TCP peer exercises a foreign-owned socket's outbound reconnect, a PUBREC
 arriving before write notification, and the QoS 2 handshake for both MQTT versions.
 
-A narrow input stage now accepts read-ticket-fenced bytes, caps its byte
-buffer at 256 KiB, and frames a restricted QoS 2 subset in order. It rejects
-unsupported packet kinds and properties rather than claiming full MQTT
-coverage; fragmented, pipelined and malformed input are tested. Undecoded
-bytes at retirement force an explicit uncertain reset. The same stage can
-encode a bounded QoS 2 frame after obtaining its session write ticket; an
-encoding failure fences the generation. The foreign caller still owns the
-returned bytes and must report completion. This does not implement
-CONNECT/CONNACK processing, full validation, a write-byte queue, or a driver.
+A narrow input stage accepts read-ticket-fenced bytes, caps its byte buffer at
+256 KiB, and frames a restricted QoS 2 subset in order. Unsupported packet
+kinds and properties are rejected; fragmented, pipelined and malformed input
+are tested. Undecoded bytes at retirement force an explicit uncertain reset.
+The stage encodes bounded QoS 2 frames after obtaining session write tickets;
+encoding failure fences the generation. A feature-gated callback-free driver
+adds CONNECT/CONNACK, pinned caller-supplied identity labels, ordered output
+selection and operation correlation. `ExperimentalQos2Session` exposes this
+subset through UniFFI. It is not a full client and omits subscription, QoS 0/1,
+keepalive, credentials, Will, retain and MQTT 5 message properties.
 
-This prototype **does not own, close, or cancel the foreign socket** and cannot
-verify the caller's acknowledgement. It does not yet perform production
-framing, authenticate a peer, start a worker, or expose anything to Blood. The loopback peer is scripted and
-is not an actual Blood or broker integration test. Queue limits count logical
-content, not total allocation, wire framing, copies, or foreign-owned buffers.
+This driver **does not own, close, or cancel the foreign socket** and cannot
+verify the caller's acknowledgement. It does not provide complete protocol
+validation, authenticate a peer or start a worker. Rust and Blood 0.0.29 tests
+exercise QoS 2 resume against the real broker and Blood-owned sockets for both
+protocol versions. These are scoped interoperability tests, not proof of
+production readiness. Queue limits count logical content, not total allocation,
+copies, or foreign-owned buffers.
 A caller that acknowledges while an old foreign write can still execute
-can corrupt either stream; actual close-and-join semantics and a reviewed
-foreign API contract remain mandatory. The `BridgeClient` QoS 2 guard is
-unchanged.
+can corrupt either stream; close-and-join is an explicit caller assertion and
+independent review of the driver and foreign API contract remains mandatory.
+The legacy `BridgeClient` QoS 2 guard is unchanged.
 
 ## Official-source check and first stage
 

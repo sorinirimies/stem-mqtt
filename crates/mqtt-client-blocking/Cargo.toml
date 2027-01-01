@@ -15,6 +15,7 @@ keywords = ["mqtt", "mqtt5", "blocking", "iot", "embedded"]
 name = "mqtt_client_blocking"
 
 [features]
+foreign-qos2 = []
 # TLS over rustls for PCs, Linux gateways and tests: `Transport` for a rustls stream plus `tls::connect`.
 # Off by default: firmware uses the ESP-IDF TLS stack instead (see the README).
 rustls = ["dep:rustls", "dep:webpki-roots"]

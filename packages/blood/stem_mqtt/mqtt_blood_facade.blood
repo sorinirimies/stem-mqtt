@@ -235,6 +235,22 @@ pub struct Record_DecodedSession {
     pub f_packet: Enum_WireSession,
 }
 
+pub struct Record_ForeignQos2Discarded {
+    pub f_operation: u64,
+    pub f_may_have_been_sent: bool,
+}
+
+pub struct Record_ForeignQos2Unsettled {
+    pub f_topic: str,
+    pub f_payload: Vec<u8>,
+    pub f_may_have_been_acknowledged: bool,
+}
+
+pub struct Record_ForeignQos2Write {
+    pub f_id: u64,
+    pub f_bytes: Vec<u8>,
+}
+
 pub struct Record_Message {
     pub f_topic: str,
     pub f_payload: Vec<u8>,
@@ -397,6 +413,22 @@ pub enum Enum_FacadeError {
     V_Broker { message: str }
 }
 pub struct Error_FacadeError { pub value: Enum_FacadeError }
+
+pub enum Enum_ForeignQos2Event {
+    V_Connected { f_0: bool, }
+    V_Progress
+    V_Published { f_0: u64, }
+    V_Rejected { f_0: u64, f_1: u8, }
+    V_UnknownEffect { f_0: u64, f_1: u8, }
+    V_Message { f_0: str, f_1: Vec<u8>, }
+}
+
+pub enum Enum_ForeignQos2Unprocessed {
+    V_Publish { f_0: u16, f_1: str, f_2: Vec<u8>, }
+    V_PubRec { f_0: u16, f_1: u8, }
+    V_PubRel { f_0: u16, f_1: u8, }
+    V_PubComp { f_0: u16, f_1: u8, }
+}
 
 pub enum Enum_OperationResult {
     V_Connected { f_0: bool, f_1: u8, }
@@ -789,6 +821,136 @@ priv fn decode_enum_FacadeError(bytes: Vec<u8>) -> Enum_FacadeError fails { Unif
     let view = bytes.view_of()
     let offset = 0u64
     let value = read_enum_FacadeError(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
+priv fn write_enum_ForeignQos2Event(mut out: Vec<u8>, value: Enum_ForeignQos2Event) fails { UniffiError } {
+    match value {
+        .V_Connected { f_0: v_0, } => { write_wire_u32(mut out, 1u32)
+            write_bool(mut out, v_0)?
+        },
+        .V_Progress => { write_wire_u32(mut out, 2u32)
+        },
+        .V_Published { f_0: v_0, } => { write_wire_u32(mut out, 3u32)
+            write_u64(mut out, v_0)?
+        },
+        .V_Rejected { f_0: v_0, f_1: v_1, } => { write_wire_u32(mut out, 4u32)
+            write_u64(mut out, v_0)?
+            write_u8(mut out, v_1)?
+        },
+        .V_UnknownEffect { f_0: v_0, f_1: v_1, } => { write_wire_u32(mut out, 5u32)
+            write_u64(mut out, v_0)?
+            write_u8(mut out, v_1)?
+        },
+        .V_Message { f_0: v_0, f_1: v_1, } => { write_wire_u32(mut out, 6u32)
+            write_string(mut out, v_0)?
+            write_bytes(mut out, v_1)?
+        },
+    }
+}
+priv fn read_enum_ForeignQos2Event(bytes: [u8], mut offset: u64) -> Enum_ForeignQos2Event fails { UniffiError } {
+    let tag = read_wire_u32(bytes, mut offset)?
+    match tag {
+        1 => {
+            let v_0 = read_bool(bytes, mut offset)?
+            Enum_ForeignQos2Event.V_Connected { f_0: v_0, }
+        },
+        2 => {
+            Enum_ForeignQos2Event.V_Progress
+        },
+        3 => {
+            let v_0 = read_u64(bytes, mut offset)?
+            Enum_ForeignQos2Event.V_Published { f_0: v_0, }
+        },
+        4 => {
+            let v_0 = read_u64(bytes, mut offset)?
+            let v_1 = read_u8(bytes, mut offset)?
+            Enum_ForeignQos2Event.V_Rejected { f_0: v_0, f_1: v_1, }
+        },
+        5 => {
+            let v_0 = read_u64(bytes, mut offset)?
+            let v_1 = read_u8(bytes, mut offset)?
+            Enum_ForeignQos2Event.V_UnknownEffect { f_0: v_0, f_1: v_1, }
+        },
+        6 => {
+            let v_0 = read_string(bytes, mut offset)?
+            let v_1 = read_bytes(bytes, mut offset)?
+            Enum_ForeignQos2Event.V_Message { f_0: v_0, f_1: v_1, }
+        },
+        _ => fail UniffiError { code: -2 },
+    }
+}
+priv fn encode_enum_ForeignQos2Event(value: Enum_ForeignQos2Event) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_enum_ForeignQos2Event(mut out, value)?
+    out
+}
+priv fn decode_enum_ForeignQos2Event(bytes: Vec<u8>) -> Enum_ForeignQos2Event fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_enum_ForeignQos2Event(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
+priv fn write_enum_ForeignQos2Unprocessed(mut out: Vec<u8>, value: Enum_ForeignQos2Unprocessed) fails { UniffiError } {
+    match value {
+        .V_Publish { f_0: v_0, f_1: v_1, f_2: v_2, } => { write_wire_u32(mut out, 1u32)
+            write_u16(mut out, v_0)?
+            write_string(mut out, v_1)?
+            write_bytes(mut out, v_2)?
+        },
+        .V_PubRec { f_0: v_0, f_1: v_1, } => { write_wire_u32(mut out, 2u32)
+            write_u16(mut out, v_0)?
+            write_u8(mut out, v_1)?
+        },
+        .V_PubRel { f_0: v_0, f_1: v_1, } => { write_wire_u32(mut out, 3u32)
+            write_u16(mut out, v_0)?
+            write_u8(mut out, v_1)?
+        },
+        .V_PubComp { f_0: v_0, f_1: v_1, } => { write_wire_u32(mut out, 4u32)
+            write_u16(mut out, v_0)?
+            write_u8(mut out, v_1)?
+        },
+    }
+}
+priv fn read_enum_ForeignQos2Unprocessed(bytes: [u8], mut offset: u64) -> Enum_ForeignQos2Unprocessed fails { UniffiError } {
+    let tag = read_wire_u32(bytes, mut offset)?
+    match tag {
+        1 => {
+            let v_0 = read_u16(bytes, mut offset)?
+            let v_1 = read_string(bytes, mut offset)?
+            let v_2 = read_bytes(bytes, mut offset)?
+            Enum_ForeignQos2Unprocessed.V_Publish { f_0: v_0, f_1: v_1, f_2: v_2, }
+        },
+        2 => {
+            let v_0 = read_u16(bytes, mut offset)?
+            let v_1 = read_u8(bytes, mut offset)?
+            Enum_ForeignQos2Unprocessed.V_PubRec { f_0: v_0, f_1: v_1, }
+        },
+        3 => {
+            let v_0 = read_u16(bytes, mut offset)?
+            let v_1 = read_u8(bytes, mut offset)?
+            Enum_ForeignQos2Unprocessed.V_PubRel { f_0: v_0, f_1: v_1, }
+        },
+        4 => {
+            let v_0 = read_u16(bytes, mut offset)?
+            let v_1 = read_u8(bytes, mut offset)?
+            Enum_ForeignQos2Unprocessed.V_PubComp { f_0: v_0, f_1: v_1, }
+        },
+        _ => fail UniffiError { code: -2 },
+    }
+}
+priv fn encode_enum_ForeignQos2Unprocessed(value: Enum_ForeignQos2Unprocessed) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_enum_ForeignQos2Unprocessed(mut out, value)?
+    out
+}
+priv fn decode_enum_ForeignQos2Unprocessed(bytes: Vec<u8>) -> Enum_ForeignQos2Unprocessed fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_enum_ForeignQos2Unprocessed(view, mut offset)?
     if offset != view.len { fail UniffiError { code: -2 } }
     value
 }
@@ -1304,6 +1466,56 @@ priv fn decode_optional_enum_BrokerEvent(bytes: Vec<u8>) -> Option<Enum_BrokerEv
     value
 }
 
+priv fn write_optional_enum_ForeignQos2Event(mut out: Vec<u8>, value: Option<Enum_ForeignQos2Event>) fails { UniffiError } {
+    match value {
+        .None => out.push(0u8),
+        .Some(v) => { out.push(1u8); write_enum_ForeignQos2Event(mut out, v)? },
+    }
+}
+priv fn read_optional_enum_ForeignQos2Event(bytes: [u8], mut offset: u64) -> Option<Enum_ForeignQos2Event> fails { UniffiError } {
+    let tag = read_wire_byte(bytes, mut offset)?
+    if tag == 0 { return .None }
+    if tag != 1 { fail UniffiError { code: -2 } }
+    .Some(read_enum_ForeignQos2Event(bytes, mut offset)?)
+}
+priv fn encode_optional_enum_ForeignQos2Event(value: Option<Enum_ForeignQos2Event>) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_optional_enum_ForeignQos2Event(mut out, value)?
+    out
+}
+priv fn decode_optional_enum_ForeignQos2Event(bytes: Vec<u8>) -> Option<Enum_ForeignQos2Event> fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_optional_enum_ForeignQos2Event(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
+priv fn write_optional_enum_ForeignQos2Unprocessed(mut out: Vec<u8>, value: Option<Enum_ForeignQos2Unprocessed>) fails { UniffiError } {
+    match value {
+        .None => out.push(0u8),
+        .Some(v) => { out.push(1u8); write_enum_ForeignQos2Unprocessed(mut out, v)? },
+    }
+}
+priv fn read_optional_enum_ForeignQos2Unprocessed(bytes: [u8], mut offset: u64) -> Option<Enum_ForeignQos2Unprocessed> fails { UniffiError } {
+    let tag = read_wire_byte(bytes, mut offset)?
+    if tag == 0 { return .None }
+    if tag != 1 { fail UniffiError { code: -2 } }
+    .Some(read_enum_ForeignQos2Unprocessed(bytes, mut offset)?)
+}
+priv fn encode_optional_enum_ForeignQos2Unprocessed(value: Option<Enum_ForeignQos2Unprocessed>) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_optional_enum_ForeignQos2Unprocessed(mut out, value)?
+    out
+}
+priv fn decode_optional_enum_ForeignQos2Unprocessed(bytes: Vec<u8>) -> Option<Enum_ForeignQos2Unprocessed> fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_optional_enum_ForeignQos2Unprocessed(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
 priv fn write_optional_enum_OperationResult(mut out: Vec<u8>, value: Option<Enum_OperationResult>) fails { UniffiError } {
     match value {
         .None => out.push(0u8),
@@ -1554,6 +1766,56 @@ priv fn decode_optional_record_DecodedSession(bytes: Vec<u8>) -> Option<Record_D
     value
 }
 
+priv fn write_optional_record_ForeignQos2Unsettled(mut out: Vec<u8>, value: Option<Record_ForeignQos2Unsettled>) fails { UniffiError } {
+    match value {
+        .None => out.push(0u8),
+        .Some(v) => { out.push(1u8); write_record_ForeignQos2Unsettled(mut out, v)? },
+    }
+}
+priv fn read_optional_record_ForeignQos2Unsettled(bytes: [u8], mut offset: u64) -> Option<Record_ForeignQos2Unsettled> fails { UniffiError } {
+    let tag = read_wire_byte(bytes, mut offset)?
+    if tag == 0 { return .None }
+    if tag != 1 { fail UniffiError { code: -2 } }
+    .Some(read_record_ForeignQos2Unsettled(bytes, mut offset)?)
+}
+priv fn encode_optional_record_ForeignQos2Unsettled(value: Option<Record_ForeignQos2Unsettled>) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_optional_record_ForeignQos2Unsettled(mut out, value)?
+    out
+}
+priv fn decode_optional_record_ForeignQos2Unsettled(bytes: Vec<u8>) -> Option<Record_ForeignQos2Unsettled> fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_optional_record_ForeignQos2Unsettled(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
+priv fn write_optional_record_ForeignQos2Write(mut out: Vec<u8>, value: Option<Record_ForeignQos2Write>) fails { UniffiError } {
+    match value {
+        .None => out.push(0u8),
+        .Some(v) => { out.push(1u8); write_record_ForeignQos2Write(mut out, v)? },
+    }
+}
+priv fn read_optional_record_ForeignQos2Write(bytes: [u8], mut offset: u64) -> Option<Record_ForeignQos2Write> fails { UniffiError } {
+    let tag = read_wire_byte(bytes, mut offset)?
+    if tag == 0 { return .None }
+    if tag != 1 { fail UniffiError { code: -2 } }
+    .Some(read_record_ForeignQos2Write(bytes, mut offset)?)
+}
+priv fn encode_optional_record_ForeignQos2Write(value: Option<Record_ForeignQos2Write>) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_optional_record_ForeignQos2Write(mut out, value)?
+    out
+}
+priv fn decode_optional_record_ForeignQos2Write(bytes: Vec<u8>) -> Option<Record_ForeignQos2Write> fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_optional_record_ForeignQos2Write(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
 priv fn write_optional_record_Message(mut out: Vec<u8>, value: Option<Record_Message>) fails { UniffiError } {
     match value {
         .None => out.push(0u8),
@@ -1750,6 +2012,31 @@ priv fn decode_optional_u16(bytes: Vec<u8>) -> Option<u16> fails { UniffiError }
     let view = bytes.view_of()
     let offset = 0u64
     let value = read_optional_u16(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
+priv fn write_optional_u32(mut out: Vec<u8>, value: Option<u32>) fails { UniffiError } {
+    match value {
+        .None => out.push(0u8),
+        .Some(v) => { out.push(1u8); write_u32(mut out, v)? },
+    }
+}
+priv fn read_optional_u32(bytes: [u8], mut offset: u64) -> Option<u32> fails { UniffiError } {
+    let tag = read_wire_byte(bytes, mut offset)?
+    if tag == 0 { return .None }
+    if tag != 1 { fail UniffiError { code: -2 } }
+    .Some(read_u32(bytes, mut offset)?)
+}
+priv fn encode_optional_u32(value: Option<u32>) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_optional_u32(mut out, value)?
+    out
+}
+priv fn decode_optional_u32(bytes: Vec<u8>) -> Option<u32> fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_optional_u32(view, mut offset)?
     if offset != view.len { fail UniffiError { code: -2 } }
     value
 }
@@ -2243,6 +2530,84 @@ priv fn decode_record_DecodedSession(bytes: Vec<u8>) -> Record_DecodedSession fa
     let view = bytes.view_of()
     let offset = 0u64
     let value = read_record_DecodedSession(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
+priv fn write_record_ForeignQos2Discarded(mut out: Vec<u8>, value: Record_ForeignQos2Discarded) fails { UniffiError } {
+    write_u64(mut out, value.f_operation)?
+    write_bool(mut out, value.f_may_have_been_sent)?
+}
+priv fn read_record_ForeignQos2Discarded(bytes: [u8], mut offset: u64) -> Record_ForeignQos2Discarded fails { UniffiError } {
+    let field_0 = read_u64(bytes, mut offset)?
+    let field_1 = read_bool(bytes, mut offset)?
+    Record_ForeignQos2Discarded {
+        f_operation: field_0,
+        f_may_have_been_sent: field_1,
+    }
+}
+priv fn encode_record_ForeignQos2Discarded(value: Record_ForeignQos2Discarded) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_record_ForeignQos2Discarded(mut out, value)?
+    out
+}
+priv fn decode_record_ForeignQos2Discarded(bytes: Vec<u8>) -> Record_ForeignQos2Discarded fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_record_ForeignQos2Discarded(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
+priv fn write_record_ForeignQos2Unsettled(mut out: Vec<u8>, value: Record_ForeignQos2Unsettled) fails { UniffiError } {
+    write_string(mut out, value.f_topic)?
+    write_bytes(mut out, value.f_payload)?
+    write_bool(mut out, value.f_may_have_been_acknowledged)?
+}
+priv fn read_record_ForeignQos2Unsettled(bytes: [u8], mut offset: u64) -> Record_ForeignQos2Unsettled fails { UniffiError } {
+    let field_0 = read_string(bytes, mut offset)?
+    let field_1 = read_bytes(bytes, mut offset)?
+    let field_2 = read_bool(bytes, mut offset)?
+    Record_ForeignQos2Unsettled {
+        f_topic: field_0,
+        f_payload: field_1,
+        f_may_have_been_acknowledged: field_2,
+    }
+}
+priv fn encode_record_ForeignQos2Unsettled(value: Record_ForeignQos2Unsettled) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_record_ForeignQos2Unsettled(mut out, value)?
+    out
+}
+priv fn decode_record_ForeignQos2Unsettled(bytes: Vec<u8>) -> Record_ForeignQos2Unsettled fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_record_ForeignQos2Unsettled(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
+priv fn write_record_ForeignQos2Write(mut out: Vec<u8>, value: Record_ForeignQos2Write) fails { UniffiError } {
+    write_u64(mut out, value.f_id)?
+    write_bytes(mut out, value.f_bytes)?
+}
+priv fn read_record_ForeignQos2Write(bytes: [u8], mut offset: u64) -> Record_ForeignQos2Write fails { UniffiError } {
+    let field_0 = read_u64(bytes, mut offset)?
+    let field_1 = read_bytes(bytes, mut offset)?
+    Record_ForeignQos2Write {
+        f_id: field_0,
+        f_bytes: field_1,
+    }
+}
+priv fn encode_record_ForeignQos2Write(value: Record_ForeignQos2Write) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_record_ForeignQos2Write(mut out, value)?
+    out
+}
+priv fn decode_record_ForeignQos2Write(bytes: Vec<u8>) -> Record_ForeignQos2Write fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_record_ForeignQos2Write(view, mut offset)?
     if offset != view.len { fail UniffiError { code: -2 } }
     value
 }
@@ -2775,6 +3140,32 @@ priv fn decode_sequence_enum_WireProperty(bytes: Vec<u8>) -> Vec<Enum_WireProper
     value
 }
 
+priv fn write_sequence_record_ForeignQos2Discarded(mut out: Vec<u8>, value: Vec<Record_ForeignQos2Discarded>) fails { UniffiError } {
+    let view = value.view_of()
+    if view.len > 2147483647u64 { fail UniffiError { code: -2 } }
+    write_wire_u32(mut out, view.len.to_u32())
+    for i in 0..view.len { write_record_ForeignQos2Discarded(mut out, view[i])? }
+}
+priv fn read_sequence_record_ForeignQos2Discarded(bytes: [u8], mut offset: u64) -> Vec<Record_ForeignQos2Discarded> fails { UniffiError } {
+    let count = read_wire_u32(bytes, mut offset)?.to_u64()
+    if count > 2147483647u64 || count > (bytes.len - offset) / 1u64 { fail UniffiError { code: -2 } }
+    let out = Vec.new<Record_ForeignQos2Discarded>()
+    for _i in 0..count { out.push(read_record_ForeignQos2Discarded(bytes, mut offset)?) }
+    out
+}
+priv fn encode_sequence_record_ForeignQos2Discarded(value: Vec<Record_ForeignQos2Discarded>) -> Vec<u8> fails { UniffiError } {
+    let out = Vec.new<u8>()
+    write_sequence_record_ForeignQos2Discarded(mut out, value)?
+    out
+}
+priv fn decode_sequence_record_ForeignQos2Discarded(bytes: Vec<u8>) -> Vec<Record_ForeignQos2Discarded> fails { UniffiError } {
+    let view = bytes.view_of()
+    let offset = 0u64
+    let value = read_sequence_record_ForeignQos2Discarded(view, mut offset)?
+    if offset != view.len { fail UniffiError { code: -2 } }
+    value
+}
+
 priv fn write_sequence_record_TopicRule(mut out: Vec<u8>, value: Vec<Record_TopicRule>) fails { UniffiError } {
     let view = value.view_of()
     if view.len > 2147483647u64 { fail UniffiError { code: -2 } }
@@ -2901,6 +3292,8 @@ pub linear struct Object_Client { priv handle: u64 }
 
 pub linear struct Object_BridgeClient { priv handle: u64 }
 
+pub linear struct Object_ExperimentalQos2Session { priv handle: u64 }
+
 pub linear struct Object_ClientOperation { priv handle: u64 }
 
 pub linear struct Object_CodecStream { priv handle: u64 }
@@ -3015,21 +3408,39 @@ pub extern service UniffiFfi {
     fn call_70(receiver: u64, move a0: RustBuffer, a1: u8, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_subscribe"
     fn call_71(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_unsubscribe"
     fn call_72(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_take_write"
-    fn call_73(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_clientoperation_poll"
-    fn call_74(receiver: u64, a0: u32) -> u64 = "uniffi_mqtt_blood_facade_fn_method_clientoperation_wait"
-    fn future_complete_74(future: u64, mut status: RustCallStatus) -> RustBuffer = "ffi_mqtt_blood_facade_rust_future_complete_rust_buffer"
-    fn future_free_74(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_rust_buffer"
-    fn call_75(a0: u32, a1: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_codecstream_new"
-    fn call_76(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_buffered_len"
-    fn call_77(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_clear"
-    fn call_78(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_feed"
-    fn call_79(receiver: u64, a0: i8, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_codecstream_next"
+    fn call_73(a0: i8, a1: u32, a2: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_experimentalqos2session_new"
+    fn call_74(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_acknowledge_retired"
+    fn call_75(receiver: u64, a0: i8, move a1: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_attach"
+    fn call_76(receiver: u64, a0: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_begin_read"
+    fn call_77(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_begin_retirement"
+    fn call_78(receiver: u64, a0: u64, a1: u64, move a2: RustBuffer, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_complete_read"
+    fn call_79(receiver: u64, a0: u64, a1: u64, a2: i8, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_complete_write"
+    fn call_80(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_discard_uncertain"
+    fn call_81(receiver: u64, a0: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_input_remaining"
+    fn call_82(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_next_write"
+    fn call_83(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_poll"
+    fn call_84(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_poll_retired"
+    fn call_85(receiver: u64, a0: u64, move a1: RustBuffer, move a2: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_publish"
+    fn call_86(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_recover_unprocessed"
+    fn call_87(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_recover_unsettled"
+    fn call_88(receiver: u64, a0: u64, move a1: RustBuffer, move a2: RustBuffer, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_start_connect"
+    fn call_89(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_clientoperation_poll"
+    fn call_90(receiver: u64, a0: u32) -> u64 = "uniffi_mqtt_blood_facade_fn_method_clientoperation_wait"
+    fn future_complete_90(future: u64, mut status: RustCallStatus) -> RustBuffer = "ffi_mqtt_blood_facade_rust_future_complete_rust_buffer"
+    fn future_free_90(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_rust_buffer"
+    fn call_91(a0: u32, a1: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_codecstream_new"
+    fn call_92(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_buffered_len"
+    fn call_93(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_clear"
+    fn call_94(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_feed"
+    fn call_95(receiver: u64, a0: i8, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_codecstream_next"
     fn object_clone_Broker(handle: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_clone_broker"
     fn object_free_Broker(handle: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_free_broker"
     fn object_clone_Client(handle: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_clone_client"
     fn object_free_Client(handle: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_free_client"
     fn object_clone_BridgeClient(handle: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_clone_bridgeclient"
     fn object_free_BridgeClient(handle: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_free_bridgeclient"
+    fn object_clone_ExperimentalQos2Session(handle: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_clone_experimentalqos2session"
+    fn object_free_ExperimentalQos2Session(handle: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_free_experimentalqos2session"
     fn object_clone_ClientOperation(handle: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_clone_clientoperation"
     fn object_free_ClientOperation(handle: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_free_clientoperation"
     fn object_clone_CodecStream(handle: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_clone_codecstream"
@@ -3110,13 +3521,29 @@ pub extern service UniffiFfi {
     fn checksum_70() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_subscribe"
     fn checksum_71() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_unsubscribe"
     fn checksum_72() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_take_write"
-    fn checksum_73() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_clientoperation_poll"
-    fn checksum_74() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_clientoperation_wait"
-    fn checksum_75() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_codecstream_new"
-    fn checksum_76() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_buffered_len"
-    fn checksum_77() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_clear"
-    fn checksum_78() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_feed"
-    fn checksum_79() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_next"
+    fn checksum_73() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_experimentalqos2session_new"
+    fn checksum_74() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_acknowledge_retired"
+    fn checksum_75() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_attach"
+    fn checksum_76() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_begin_read"
+    fn checksum_77() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_begin_retirement"
+    fn checksum_78() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_complete_read"
+    fn checksum_79() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_complete_write"
+    fn checksum_80() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_discard_uncertain"
+    fn checksum_81() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_input_remaining"
+    fn checksum_82() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_next_write"
+    fn checksum_83() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_poll"
+    fn checksum_84() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_poll_retired"
+    fn checksum_85() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_publish"
+    fn checksum_86() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_recover_unprocessed"
+    fn checksum_87() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_recover_unsettled"
+    fn checksum_88() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_start_connect"
+    fn checksum_89() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_clientoperation_poll"
+    fn checksum_90() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_clientoperation_wait"
+    fn checksum_91() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_codecstream_new"
+    fn checksum_92() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_buffered_len"
+    fn checksum_93() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_clear"
+    fn checksum_94() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_feed"
+    fn checksum_95() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_next"
 }
 
 pub extern service UniffiBloodAsync {
@@ -3138,7 +3565,7 @@ pub extern service UniffiBloodAsync {
     fn wait_56(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_56"
     fn wait_57(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_57"
     fn wait_58(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_58"
-    fn wait_74(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_74"
+    fn wait_90(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_90"
 }
 
 priv fn discard_object_Broker(handle: u64) needs { UniffiFfi } {
@@ -3243,6 +3670,43 @@ pub fn close_BridgeClient(move value: Object_BridgeClient) needs { UniffiFfi } f
     let Object_BridgeClient { handle } = move value
     let status = empty_status()
     UniffiFfi.object_free_BridgeClient(handle, mut status)
+    if status.code != 0 {
+        let code = status.code
+        let ignored = empty_status()
+        UniffiFfi.free(move status.error_buf, mut ignored)
+        fail UniffiError { code }
+    }
+}
+
+
+priv fn discard_object_ExperimentalQos2Session(handle: u64) needs { UniffiFfi } {
+    let status = empty_status()
+    UniffiFfi.object_free_ExperimentalQos2Session(handle, mut status)
+    if status.code != 0 {
+        let ignored = empty_status()
+        UniffiFfi.free(move status.error_buf, mut ignored)
+    }
+}
+priv fn clone_handle_ExperimentalQos2Session(handle: u64) -> u64 needs { UniffiFfi } fails { UniffiError } {
+    let status = empty_status()
+    let cloned = UniffiFfi.object_clone_ExperimentalQos2Session(handle, mut status)
+    if status.code != 0 {
+        let code = status.code
+        let ignored = empty_status()
+        UniffiFfi.free(move status.error_buf, mut ignored)
+        fail UniffiError { code }
+    }
+    if cloned == 0 { fail UniffiError { code: -2 } }
+    cloned
+}
+pub fn clone_ExperimentalQos2Session(value: Object_ExperimentalQos2Session) -> Object_ExperimentalQos2Session needs { UniffiFfi } fails { UniffiError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 { fail UniffiError { code: -1 } }
+    Object_ExperimentalQos2Session { handle: clone_handle_ExperimentalQos2Session(value.handle)? }
+}
+pub fn close_ExperimentalQos2Session(move value: Object_ExperimentalQos2Session) needs { UniffiFfi } fails { UniffiError } {
+    let Object_ExperimentalQos2Session { handle } = move value
+    let status = empty_status()
+    UniffiFfi.object_free_ExperimentalQos2Session(handle, mut status)
     if status.code != 0 {
         let code = status.code
         let ignored = empty_status()
@@ -4851,13 +5315,361 @@ pub fn f_BridgeClient_take_write(receiver: Object_BridgeClient) -> Option<Record
     decode_optional_record_BridgeWrite(copy_owned(move value)?)?
 }
 
+pub fn f_ExperimentalQos2Session_new(a0: bool, a1: u32, a2: u32) -> Object_ExperimentalQos2Session needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_73() != 40481 { fail UniffiError { code: -1 } }
+    let status = empty_status()
+    let value = UniffiFfi.call_73(if a0 { 1 } else { 0 }, a1, a2, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    if value == 0 { fail UniffiError { code: -2 } }
+    Object_ExperimentalQos2Session { handle: value }
+}
+
+pub fn f_ExperimentalQos2Session_acknowledge_retired(receiver: Object_ExperimentalQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_74() != 1759 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    UniffiFfi.call_74(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+}
+
+pub fn f_ExperimentalQos2Session_attach(receiver: Object_ExperimentalQos2Session, a0: bool, a1: Option<u32>) -> u64 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_75() != 32814 { fail UniffiError { code: -1 } }
+    let encoded_1 = encode_optional_u32(a1)?
+    let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
+        fail error
+    } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        discard_buffer(move buf_1)
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_75(handle_receiver, if a0 { 1 } else { 0 }, move buf_1, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value
+}
+
+pub fn f_ExperimentalQos2Session_begin_read(receiver: Object_ExperimentalQos2Session, a0: u64) -> u64 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_76() != 50368 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_76(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value
+}
+
+pub fn f_ExperimentalQos2Session_begin_retirement(receiver: Object_ExperimentalQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_77() != 60746 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    UniffiFfi.call_77(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+}
+
+pub fn f_ExperimentalQos2Session_complete_read(receiver: Object_ExperimentalQos2Session, a0: u64, a1: u64, a2: Vec<u8>) -> bool needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_78() != 50010 { fail UniffiError { code: -1 } }
+    let encoded_2 = encode_bytes(a2.view_of())?
+    let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
+        fail error
+    } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        discard_buffer(move buf_2)
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_78(handle_receiver, a0, a1, move buf_2, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value != 0
+}
+
+pub fn f_ExperimentalQos2Session_complete_write(receiver: Object_ExperimentalQos2Session, a0: u64, a1: u64, a2: bool) -> bool needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_79() != 1371 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_79(handle_receiver, a0, a1, if a2 { 1 } else { 0 }, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value != 0
+}
+
+pub fn f_ExperimentalQos2Session_discard_uncertain(receiver: Object_ExperimentalQos2Session) -> Vec<Record_ForeignQos2Discarded> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_80() != 2913 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_80(handle_receiver, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_sequence_record_ForeignQos2Discarded(copy_owned(move value)?)?
+}
+
+pub fn f_ExperimentalQos2Session_input_remaining(receiver: Object_ExperimentalQos2Session, a0: u64) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_81() != 52887 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_81(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value
+}
+
+pub fn f_ExperimentalQos2Session_next_write(receiver: Object_ExperimentalQos2Session, a0: u64) -> Option<Record_ForeignQos2Write> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_82() != 17240 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_82(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_optional_record_ForeignQos2Write(copy_owned(move value)?)?
+}
+
+pub fn f_ExperimentalQos2Session_poll(receiver: Object_ExperimentalQos2Session, a0: u64) -> Option<Enum_ForeignQos2Event> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_83() != 55894 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_83(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_optional_enum_ForeignQos2Event(copy_owned(move value)?)?
+}
+
+pub fn f_ExperimentalQos2Session_poll_retired(receiver: Object_ExperimentalQos2Session) -> Option<Enum_ForeignQos2Event> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_84() != 49938 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_84(handle_receiver, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_optional_enum_ForeignQos2Event(copy_owned(move value)?)?
+}
+
+pub fn f_ExperimentalQos2Session_publish(receiver: Object_ExperimentalQos2Session, a0: u64, a1: str, a2: Vec<u8>) -> u64 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_85() != 11309 { fail UniffiError { code: -1 } }
+    let encoded_1 = std.bytes.of_str(a1)
+    let encoded_2 = encode_bytes(a2.view_of())?
+    let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
+        fail error
+    } }
+    let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
+        discard_buffer(move buf_1)
+        fail error
+    } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        discard_buffer(move buf_1)
+        discard_buffer(move buf_2)
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_85(handle_receiver, a0, move buf_1, move buf_2, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value
+}
+
+pub fn f_ExperimentalQos2Session_recover_unprocessed(receiver: Object_ExperimentalQos2Session) -> Option<Enum_ForeignQos2Unprocessed> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_86() != 59759 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_86(handle_receiver, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_optional_enum_ForeignQos2Unprocessed(copy_owned(move value)?)?
+}
+
+pub fn f_ExperimentalQos2Session_recover_unsettled(receiver: Object_ExperimentalQos2Session) -> Option<Record_ForeignQos2Unsettled> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_87() != 56649 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_87(handle_receiver, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_optional_record_ForeignQos2Unsettled(copy_owned(move value)?)?
+}
+
+pub fn f_ExperimentalQos2Session_start_connect(receiver: Object_ExperimentalQos2Session, a0: u64, a1: str, a2: str) -> Record_ForeignQos2Write needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_88() != 48877 { fail UniffiError { code: -1 } }
+    let encoded_1 = std.bytes.of_str(a1)
+    let encoded_2 = std.bytes.of_str(a2)
+    let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
+        fail error
+    } }
+    let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
+        discard_buffer(move buf_1)
+        fail error
+    } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        discard_buffer(move buf_1)
+        discard_buffer(move buf_2)
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_88(handle_receiver, a0, move buf_1, move buf_2, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_record_ForeignQos2Write(copy_owned(move value)?)?
+}
+
 pub fn f_ClientOperation_poll(receiver: Object_ClientOperation) -> Option<Enum_OperationResult> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_73() != 22246 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_89() != 22246 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ClientOperation(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_73(handle_receiver, mut status)
+    let value = UniffiFfi.call_89(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -4872,16 +5684,16 @@ pub fn f_ClientOperation_poll(receiver: Object_ClientOperation) -> Option<Enum_O
 }
 
 pub fn f_ClientOperation_wait(receiver: Object_ClientOperation, a0: u32) -> Option<Enum_OperationResult> needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_74() != 56213 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_90() != 56213 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ClientOperation(receiver.handle)? } catch { error => {
         fail error
     } }
-    let future = UniffiFfi.call_74(handle_receiver, a0)
+    let future = UniffiFfi.call_90(handle_receiver, a0)
     if future == 0 { fail UniffiError { code: -2 } }
-    if UniffiBloodAsync.wait_74(future) != 0 { UniffiFfi.future_free_74(future); fail UniffiError { code: -3 } }
+    if UniffiBloodAsync.wait_90(future) != 0 { UniffiFfi.future_free_90(future); fail UniffiError { code: -3 } }
     let status = empty_status()
-    let value = UniffiFfi.future_complete_74(future, mut status)
-    UniffiFfi.future_free_74(future)
+    let value = UniffiFfi.future_complete_90(future, mut status)
+    UniffiFfi.future_free_90(future)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -4896,9 +5708,9 @@ pub fn f_ClientOperation_wait(receiver: Object_ClientOperation, a0: u32) -> Opti
 }
 
 pub fn f_CodecStream_new(a0: u32, a1: u32) -> Object_CodecStream needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_75() != 51757 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_91() != 51757 { fail UniffiError { code: -1 } }
     let status = empty_status()
-    let value = UniffiFfi.call_75(a0, a1, mut status)
+    let value = UniffiFfi.call_91(a0, a1, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
@@ -4914,12 +5726,12 @@ pub fn f_CodecStream_new(a0: u32, a1: u32) -> Object_CodecStream needs { UniffiF
 }
 
 pub fn f_CodecStream_buffered_len(receiver: Object_CodecStream) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_76() != 17994 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_92() != 17994 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_CodecStream(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_76(handle_receiver, mut status)
+    let value = UniffiFfi.call_92(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
@@ -4934,12 +5746,12 @@ pub fn f_CodecStream_buffered_len(receiver: Object_CodecStream) -> u32 needs { U
 }
 
 pub fn f_CodecStream_clear(receiver: Object_CodecStream) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_77() != 4594 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_93() != 4594 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_CodecStream(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_77(handle_receiver, mut status)
+    let value = UniffiFfi.call_93(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
@@ -4954,7 +5766,7 @@ pub fn f_CodecStream_clear(receiver: Object_CodecStream) -> u32 needs { UniffiFf
 }
 
 pub fn f_CodecStream_feed(receiver: Object_CodecStream, a0: Vec<u8>) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_78() != 49278 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_94() != 49278 { fail UniffiError { code: -1 } }
     let encoded_0 = encode_bytes(a0.view_of())?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -4964,7 +5776,7 @@ pub fn f_CodecStream_feed(receiver: Object_CodecStream, a0: Vec<u8>) -> u32 need
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_78(handle_receiver, move buf_0, mut status)
+    let value = UniffiFfi.call_94(handle_receiver, move buf_0, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
@@ -4979,12 +5791,12 @@ pub fn f_CodecStream_feed(receiver: Object_CodecStream, a0: Vec<u8>) -> u32 need
 }
 
 pub fn f_CodecStream_next(receiver: Object_CodecStream, a0: bool) -> Option<Record_DecodedPacket> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_79() != 55866 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_95() != 55866 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_CodecStream(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_79(handle_receiver, if a0 { 1 } else { 0 }, mut status)
+    let value = UniffiFfi.call_95(handle_receiver, if a0 { 1 } else { 0 }, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
