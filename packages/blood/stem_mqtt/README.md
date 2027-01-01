@@ -18,7 +18,7 @@ export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LD_RUN_PATH="$native${LD_RUN_PATH:+:$LD_RUN_PATH}"
 ```
 
-`LD_RUN_PATH` lets native test executables find the library even when the test runner clears `LD_LIBRARY_PATH`. It embeds a local path at link time. Use this only for development with a trusted build directory, not for distributing binaries.
+Blood 0.0.29 can clear `LD_LIBRARY_PATH` when running pure tests alongside FFI tests. GNU ld can embed `LD_RUN_PATH`, but other linkers may ignore it. If the loader cannot find the library, configure an explicit linker runpath to a trusted directory (see the [Linux test harness](../../../scripts/test_blood_consumer.nu)). Do not distribute binaries with a development machine’s absolute paths.
 
 ## Install in a Blood project
 
@@ -59,5 +59,7 @@ test "match a topic filter" {
 | Async client and broker | QoS 0–2, TLS, broker WebSockets and pull queues instead of foreign callbacks. No WebSocket client. Enhanced authentication requires application-level transcript verification. MQTT 5 unsubscribe reports rejection as an error. |
 | Custom transport bridge | QoS 0–1 only. You own socket and TLS verification. On `DrainRequired`, close the transport and poll until `Drained`. Do not retry an uncertain write blindly. |
 | Packet codec | Typed control packets, properties and incremental framing. Parsing can normalize malformed input; it is not complete protocol validation. |
+
+The async client keeps unfinished inbound QoS 2 messages in memory across a confirmed session resume. A failed or cancelled CONNECT can leave session identity uncertain and discard held messages. Do not rely on this for durable application delivery.
 
 Queue and frame limits are not total-memory bounds. Do not assume arbitrary-thread FFI entry is safe.
