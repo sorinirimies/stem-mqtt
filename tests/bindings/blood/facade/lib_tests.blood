@@ -1250,6 +1250,31 @@ priv fn await_bridge_result(client: Object_BridgeClient, mut poll: std.sys.Polle
     .None
 }
 
+test "custom transport bridge rejects cross-client and late write completions" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy } {
+        let first = f_BridgeClient_new(f_bridge_options("blood-write-first", false)?)?
+        defer close_bridge_quiet(move first)
+        let second = f_BridgeClient_new(f_bridge_options("blood-write-second", false)?)?
+        defer close_bridge_quiet(move second)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        f_BridgeClient_start_connect(first)?
+        f_BridgeClient_start_connect(second)?
+        let .Some(a) = await_bridge_write(first, mut poll)? else { assert(false); return }
+        let .Some(b) = await_bridge_write(second, mut poll)? else { assert(false); return }
+        assert(a.f_id != b.f_id)
+        assert(!f_BridgeClient_complete_write(second, a.f_id, b.f_bytes.len().to_u32(), false)?)
+        assert(f_BridgeClient_complete_write(second, b.f_id, b.f_bytes.len().to_u32(), false)?)
+        f_BridgeClient_close(first)?
+        assert(!f_BridgeClient_complete_write(first, a.f_id, a.f_bytes.len().to_u32(), false)?)
+        let rejected = try { f_BridgeClient_start_publish(second, "topic", Vec.new<u8>(), 2u8, false)?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(rejected)
+    }
+}
+
 test "custom transport bridge waits for a terminal write-timeout result" {
     provide { std.sys.Host, UniffiFfi, UniffiBloodCopy } {
         let options = f_bridge_options("blood-terminal-result", false)?

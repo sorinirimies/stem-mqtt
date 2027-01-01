@@ -156,9 +156,10 @@ bytes actually accepted. A failed, zero-length or oversized completion makes
 the bridge transport terminal (the bridge may then require message draining).
 A timed-out or failed write can already have changed the external
 transport: **never retry unknown-effect bytes on a new session**. Close the
-external transport and discard stale completions. Request IDs are predictable,
-scoped to one bridge, non-reused and not authentication tokens. `take_write`
-returns `None` after closure; check `poll_result` for the terminal result.
+external transport and discard stale completions. Request IDs are predictable
+and non-reused across bridges within one loaded library copy; they are not
+authentication tokens or transferable across processes or library copies.
+`take_write` returns `None` after closure; check `poll_result` for the terminal result.
 
 A bridge owns one dedicated Rust OS thread, not a Tokio worker or foreign
 callback. Up to 16 workers are admitted per loaded copy of the library, with
