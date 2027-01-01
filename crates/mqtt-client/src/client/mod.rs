@@ -638,6 +638,43 @@ fn subscribe_packet(packet_id: u16, topic_filter: &str, qos: QoS) -> Packet {
     })
 }
 
+/// Fence the previous reader before attempting CONNECT. If the attempt ends
+/// without activation, the broker may have created or replaced a session even
+/// when we never received its CONNACK. Conservatively forget old payloads.
+struct IncomingHandshake {
+    session: Arc<Mutex<IncomingSession>>,
+    generation: Arc<()>,
+    activated: bool,
+}
+
+impl IncomingHandshake {
+    fn begin(session: &Arc<Mutex<IncomingSession>>) -> Self {
+        let generation = Arc::new(());
+        session.lock_safe().generation = generation.clone();
+        Self {
+            session: session.clone(),
+            generation,
+            activated: false,
+        }
+    }
+
+    fn clear_if_current(&self) {
+        let mut session = self.session.lock_safe();
+        if Arc::ptr_eq(&session.generation, &self.generation) {
+            session.held.clear();
+            session.held_bytes = 0;
+        }
+    }
+}
+
+impl Drop for IncomingHandshake {
+    fn drop(&mut self) {
+        if !self.activated {
+            self.clear_if_current();
+        }
+    }
+}
+
 /// The actual connect handshake, shared between [`MqttClient::connect`]
 /// and the reconnect supervisor (which calls this again after a loss).
 /// Allows reconnecting over a dead-but-still-present `Inner` (not just a
@@ -835,6 +872,9 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
                 "static enhanced-auth initial data already used".into(),
             ));
         }
+        // Arm before the write: a partial or cancelled CONNECT can already
+        // have replaced the broker session, even without a received CONNACK.
+        let mut incoming_handshake = IncomingHandshake::begin(&shared.incoming_qos2);
         writer.write_all(&encoded).await?;
         drop(encoded);
 
@@ -940,6 +980,11 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
             )));
         }
 
+        // A successful new-session CONNACK invalidates the previous broker
+        // session before final authentication or old-socket shutdown awaits.
+        if !connack.session_present {
+            incoming_handshake.clear_if_current();
+        }
         if connack.session_present && options.clean_start {
             return Err(MqttError::MalformedPacket(
                 "CONNACK session present is invalid for a clean start".into(),
@@ -1018,6 +1063,7 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
             options.operation_timeout(),
         );
         inner.incoming_qos2 = shared.incoming_qos2.clone();
+        inner.discard_incoming_on_disconnect = options.clean_start;
         let inner = Arc::new(inner);
 
         // Reserve the new task slots before taking the synchronous generation
@@ -1040,6 +1086,7 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
                     session.held_bytes = 0;
                 }
                 session.generation = inner.incoming_generation.clone();
+                incoming_handshake.activated = true;
             }
             *read_slot = Some(tokio::spawn(read_loop(
                 inner.clone(),
@@ -1316,6 +1363,39 @@ mod lifecycle_regressions {
     use super::*;
     use crate::protocol::MqttVersion;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn cancelled_connect_guard_discards_only_its_own_session_generation() {
+        let session = Arc::new(Mutex::new(IncomingSession::default()));
+        let make_message = || MqttMessage {
+            topic: "t".into(),
+            payload: vec![1],
+            qos: QoS::ExactlyOnce,
+            retain: false,
+        };
+        {
+            let mut state = session.lock_safe();
+            state.held.insert(1, make_message());
+            state.held_bytes = 2;
+        }
+        let attempt = IncomingHandshake::begin(&session);
+        assert_eq!(session.lock_safe().held.len(), 1);
+        drop(attempt);
+        assert!(session.lock_safe().held.is_empty());
+        assert_eq!(session.lock_safe().held_bytes, 0);
+
+        let old_attempt = IncomingHandshake::begin(&session);
+        let replacement = IncomingHandshake::begin(&session);
+        {
+            let mut state = session.lock_safe();
+            state.held.insert(2, make_message());
+            state.held_bytes = 2;
+        }
+        drop(old_attempt);
+        assert!(session.lock_safe().held.contains_key(&2));
+        drop(replacement);
+        assert!(session.lock_safe().held.is_empty());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn rejected_manual_connect_cannot_undo_disconnect_while_attempt_is_admitted() {

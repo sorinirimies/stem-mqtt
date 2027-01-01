@@ -64,6 +64,8 @@ pub(super) struct Inner {
     /// handing the message to the listener until the handshake completes.
     pub incoming_qos2: Arc<Mutex<IncomingSession>>,
     pub incoming_generation: Arc<()>,
+    /// Clean sessions cannot resume after this connection terminates.
+    pub discard_incoming_on_disconnect: bool,
     listener: ListenerSlot,
     pub connected: AtomicBool,
     pub read_task: AsyncMutex<Option<JoinHandle<()>>>,
@@ -98,6 +100,7 @@ impl Inner {
             pending: Mutex::new(HashMap::new()),
             incoming_qos2,
             incoming_generation,
+            discard_incoming_on_disconnect: false,
             listener,
             connected: AtomicBool::new(true),
             read_task: AsyncMutex::new(None),
@@ -149,12 +152,26 @@ impl Inner {
         self.last_rx.lock_safe().elapsed()
     }
 
+    /// Discard clean-session payloads only when this connection still owns the
+    /// session. A late old teardown must not clear a replacement's messages.
+    fn discard_clean_incoming(&self) {
+        if self.discard_incoming_on_disconnect {
+            let mut session = self.incoming_qos2.lock_safe();
+            if Arc::ptr_eq(&session.generation, &self.incoming_generation) {
+                session.held.clear();
+                session.held_bytes = 0;
+                session.generation = Arc::new(());
+            }
+        }
+    }
+
     /// Best-effort synchronous teardown (used from `Drop` and from sync
     /// contexts): mark disconnected, drop the write half, abort the
     /// background tasks. Never blocks; a lock that's busy is skipped (its
     /// holder is already in the middle of tearing the connection down).
     pub fn shutdown_now(&self) {
         self.connected.store(false, Ordering::Relaxed);
+        self.discard_clean_incoming();
         self.pending.lock_safe().clear();
         if let Ok(mut writer) = self.writer.try_lock() {
             writer.take();
@@ -172,6 +189,7 @@ impl Inner {
     /// background tasks. Safe to call on an already-dead connection.
     pub async fn shutdown(&self) {
         self.connected.store(false, Ordering::Relaxed);
+        self.discard_clean_incoming();
         self.pending.lock_safe().clear();
         if let Some(mut w) = self.writer.lock().await.take() {
             let _ = w.shutdown().await;
@@ -250,6 +268,7 @@ pub(super) fn deliver(inner: &Arc<Inner>, message: MqttMessage) {
 /// loop, and a failed write race to report the same loss.
 pub(super) fn finish_disconnected(inner: &Arc<Inner>, reason: String) {
     let was_connected = inner.connected.swap(false, Ordering::Relaxed);
+    inner.discard_clean_incoming();
     // Dropping the senders wakes every `wait_for` with "connection closed".
     inner.pending.lock_safe().clear();
     if !was_connected {

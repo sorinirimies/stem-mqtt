@@ -397,6 +397,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clean_session_disconnect_discards_held_messages_but_not_new_generation() {
+        let mut old = inner();
+        Arc::get_mut(&mut old)
+            .unwrap()
+            .discard_incoming_on_disconnect = true;
+        assert!(handle_incoming(&old, qos2(5)).await);
+        finish_disconnected(&old, "closed".into());
+        assert!(old.incoming_qos2.lock_safe().held.is_empty());
+        assert_eq!(old.incoming_qos2.lock_safe().held_bytes, 0);
+
+        let mut stale = inner();
+        Arc::get_mut(&mut stale)
+            .unwrap()
+            .discard_incoming_on_disconnect = true;
+        let new_generation = Arc::new(());
+        {
+            let mut session = stale.incoming_qos2.lock_safe();
+            session.generation = new_generation;
+            let Packet::Publish(publish) = qos2(7) else {
+                unreachable!()
+            };
+            session.held.insert(7, MqttMessage::from(&publish));
+            session.held_bytes = 2;
+        }
+        finish_disconnected(&stale, "old closed".into());
+        let session = stale.incoming_qos2.lock_safe();
+        assert!(session.held.contains_key(&7));
+        assert_eq!(session.held_bytes, 2);
+    }
+
+    #[tokio::test]
+    async fn clean_shutdown_and_drop_path_discard_held_messages() {
+        let mut graceful = inner();
+        Arc::get_mut(&mut graceful)
+            .unwrap()
+            .discard_incoming_on_disconnect = true;
+        assert!(handle_incoming(&graceful, qos2(5)).await);
+        graceful.shutdown().await;
+        assert!(graceful.incoming_qos2.lock_safe().held.is_empty());
+
+        let mut immediate = inner();
+        Arc::get_mut(&mut immediate)
+            .unwrap()
+            .discard_incoming_on_disconnect = true;
+        assert!(handle_incoming(&immediate, qos2(5)).await);
+        immediate.shutdown_now();
+        assert!(immediate.incoming_qos2.lock_safe().held.is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_connection_cannot_mutate_reused_session_ids() {
         let old = inner();
         let new = inner();
