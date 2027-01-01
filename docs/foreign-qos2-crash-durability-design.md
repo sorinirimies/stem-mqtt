@@ -6,6 +6,13 @@ claim, storage specification, or assurance of MQTT conformance**. The existing
 contract are unchanged. Implementation and independent review must precede any
 claim of crash recovery.
 
+A private, Linux-only append-only journal experiment exists in
+`foreign_qos2_journal.rs`; it is not wired to the session, not exposed to Blood,
+and has no compaction. Its strict truncation handling, advisory locking and
+synchronization are preliminary and require independent review. It does not
+provide durable MQTT recovery, application acknowledgement, rollback
+protection or a production storage guarantee.
+
 ## Objective and limits
 
 Add a separate opt-in session with durable protocol state and explicit

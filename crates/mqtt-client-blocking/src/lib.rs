@@ -35,6 +35,11 @@ struct ReadmeDoctests;
 #[cfg(feature = "foreign-qos2")]
 pub mod foreign_qos2;
 
+// Private storage experiment; not wired to any session or foreign API.
+#[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
+#[allow(dead_code)]
+mod foreign_qos2_journal;
+
 // Staged foreign I/O retirement barrier; not wired to the legacy client or FFI.
 #[allow(dead_code)]
 mod foreign_session_transport;
