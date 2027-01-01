@@ -98,7 +98,10 @@ A narrow input stage now accepts read-ticket-fenced bytes, caps its byte
 buffer at 256 KiB, and frames a restricted QoS 2 subset in order. It rejects
 unsupported packet kinds and properties rather than claiming full MQTT
 coverage; fragmented, pipelined and malformed input are tested. Undecoded
-bytes at retirement force an explicit uncertain reset. This does not implement
+bytes at retirement force an explicit uncertain reset. The same stage can
+encode a bounded QoS 2 frame after obtaining its session write ticket; an
+encoding failure fences the generation. The foreign caller still owns the
+returned bytes and must report completion. This does not implement
 CONNECT/CONNACK processing, full validation, a write-byte queue, or a driver.
 
 This prototype **does not own, close, or cancel the foreign socket** and cannot

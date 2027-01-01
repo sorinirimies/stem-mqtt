@@ -18,6 +18,7 @@ use bytes::BytesMut;
 use std::collections::VecDeque;
 
 const MAX_WIRE_INPUT: usize = 262_144;
+const MAX_WIRE_OUTPUT: usize = 262_144;
 
 /// Validated framing and MQTT property checks remain the driver's responsibility.
 /// Events are queued in wire order and must not contain topic-alias references.
@@ -260,7 +261,7 @@ impl ForeignSessionTransport {
 
     /// Atomically register one foreign write and authorize its QoS 2 frame.
     /// From this point the remote effect is uncertain until confirmed.
-    pub(crate) fn begin_session_write(
+    fn begin_session_write(
         &mut self,
         lease: ForeignLease,
         id: u16,
@@ -280,6 +281,67 @@ impl ForeignSessionTransport {
             Err(error) => {
                 self.write = None;
                 Err(error.into())
+            }
+        }
+    }
+
+    /// Authorize and encode one whole QoS 2 frame. The returned bytes and
+    /// exact ticket must remain paired until a full or failed completion.
+    /// A size or encoding error fences the generation; no bytes are returned.
+    pub(crate) fn begin_encoded_write(
+        &mut self,
+        lease: ForeignLease,
+        id: u16,
+        exchange: Ticket,
+        kind: WriteKind,
+    ) -> Result<(IoTicket, Vec<u8>), ForeignError> {
+        use mqtt_proto::{
+            QoS, ack::SimpleAck, packet::Packet, properties::Properties, publish::PublishPacket,
+        };
+        let (io, action) = self.begin_session_write(lease, id, exchange, kind)?;
+        let packet = match action {
+            SendAction::Publish {
+                id,
+                dup,
+                topic,
+                payload,
+                ..
+            } => {
+                if topic
+                    .len()
+                    .checked_add(payload.len())
+                    .is_none_or(|n| n > MAX_WIRE_OUTPUT)
+                {
+                    self.complete_session_write(io, false)?;
+                    return Err(ForeignError::Wire);
+                }
+                Packet::Publish(PublishPacket {
+                    dup,
+                    qos: QoS::ExactlyOnce,
+                    retain: false,
+                    topic,
+                    packet_id: Some(id),
+                    payload: payload.into(),
+                    properties: Properties::new(),
+                })
+            }
+            SendAction::PubRel { id, .. } => Packet::PubRel(SimpleAck::success(id)),
+            SendAction::PubRec { id, reason, .. } => Packet::PubRec(SimpleAck {
+                packet_id: id,
+                reason_code: reason,
+                properties: Properties::new(),
+            }),
+            SendAction::PubComp { id, reason, .. } => Packet::PubComp(SimpleAck {
+                packet_id: id,
+                reason_code: reason,
+                properties: Properties::new(),
+            }),
+        };
+        match packet.encode(self.version) {
+            Ok(bytes) if bytes.len() <= MAX_WIRE_OUTPUT => Ok((io, bytes.to_vec())),
+            _ => {
+                self.complete_session_write(io, false)?;
+                Err(ForeignError::Wire)
             }
         }
     }
@@ -973,14 +1035,12 @@ mod tests {
 
     #[test]
     fn foreign_owned_tcp_replays_ambiguous_publish_after_retirement() {
-        use bytes::{Bytes, BytesMut};
+        use bytes::BytesMut;
         use mqtt_proto::{
-            QoS,
             ack::SimpleAck,
             connect::{ConnAckPacket, ConnectPacket, ConnectReasonCode},
             packet::Packet,
             properties::{Properties, Property},
-            publish::PublishPacket,
         };
         use std::{
             io::{Read, Write},
@@ -1040,27 +1100,6 @@ mod tests {
                 reason_code: ConnectReasonCode::SUCCESS,
                 properties: Properties::new(),
             })
-        }
-        fn action_packet(action: SendAction) -> Packet {
-            match action {
-                SendAction::Publish {
-                    id,
-                    dup,
-                    topic,
-                    payload,
-                    ..
-                } => Packet::Publish(PublishPacket {
-                    dup,
-                    qos: QoS::ExactlyOnce,
-                    retain: false,
-                    topic,
-                    packet_id: Some(id),
-                    payload: Bytes::from(payload),
-                    properties: Properties::new(),
-                }),
-                SendAction::PubRel { id, .. } => Packet::PubRel(SimpleAck::success(id)),
-                _ => panic!("unexpected action"),
-            }
         }
         for version in [MqttVersion::V311, MqttVersion::V5] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1125,10 +1164,10 @@ mod tests {
             assert_eq!(s.complete_read(ticket), Ok(Completion::Active));
             s.accept_connack(old, false, None).unwrap();
             let item = s.publish(old, "sensors/x".into(), vec![1, 2, 3]).unwrap();
-            let (io, action) = s
-                .begin_session_write(old, item.id, item.ticket, WriteKind::Publish)
+            let (io, bytes) = s
+                .begin_encoded_write(old, item.id, item.ticket, WriteKind::Publish)
                 .unwrap();
-            write_packet(&mut socket, version, action_packet(action));
+            socket.write_all(&bytes).unwrap();
             // The peer confirms receipt; the foreign completion is delayed.
             seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             s.begin_retirement(old).unwrap();
@@ -1158,10 +1197,10 @@ mod tests {
                     dup: true
                 }]
             );
-            let (io, action) = s
-                .begin_session_write(new, item.id, item.ticket, WriteKind::Publish)
+            let (io, bytes) = s
+                .begin_encoded_write(new, item.id, item.ticket, WriteKind::Publish)
                 .unwrap();
-            write_packet(&mut socket, version, action_packet(action));
+            socket.write_all(&bytes).unwrap();
             // The peer responds before the delayed foreign write notification.
             read_and_queue(&mut s, new, &mut socket);
             assert_eq!(s.process_peer_event(new), Ok(None));
@@ -1170,10 +1209,10 @@ mod tests {
                 s.process_peer_event(new),
                 Ok(Some(PeerOutcome::PubRec(PubRecOutcome::PubRelReady { .. })))
             ));
-            let (io, action) = s
-                .begin_session_write(new, item.id, item.ticket, WriteKind::PubRel)
+            let (io, bytes) = s
+                .begin_encoded_write(new, item.id, item.ticket, WriteKind::PubRel)
                 .unwrap();
-            write_packet(&mut socket, version, action_packet(action));
+            socket.write_all(&bytes).unwrap();
             assert_eq!(s.complete_session_write(io, true), Ok(Completion::Active));
             read_and_queue(&mut s, new, &mut socket);
             assert_eq!(
@@ -1646,6 +1685,74 @@ mod tests {
         assert_eq!(
             s.finish_read_bytes(read, &vec![0; MAX_WIRE_INPUT + 1]),
             Err(ForeignError::Session(SessionError::Capacity))
+        );
+    }
+
+    #[test]
+    fn encoded_inbound_acknowledgements_are_ticketed_and_bounded() {
+        use mqtt_proto::packet::Packet;
+        for version in [MqttVersion::V311, MqttVersion::V5] {
+            let mut s = ForeignSessionTransport::new(version, 4, 1024).unwrap();
+            let lease = s.attach(false, version.is_v5().then_some(60)).unwrap();
+            s.accept_connack(lease, false, None).unwrap();
+            s.queue_peer_event(
+                lease,
+                PeerEvent::Publish {
+                    id: 8,
+                    topic: "in".into(),
+                    payload: vec![1],
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                s.process_peer_event(lease),
+                Ok(Some(PeerOutcome::Publish(ReceiveOutcome::New)))
+            );
+            let ack = s.next_inbound_ack(lease).unwrap().unwrap();
+            let (io, bytes) = s
+                .begin_encoded_write(lease, ack.id, ack.ticket, ack.kind)
+                .unwrap();
+            assert!(
+                matches!(Packet::decode(&mut BytesMut::from(bytes.as_slice()), version).unwrap(), Some(Packet::PubRec(a)) if a.packet_id == 8)
+            );
+            s.complete_session_write(io, true).unwrap();
+            s.queue_peer_event(lease, PeerEvent::PubRel { id: 8, reason: 0 })
+                .unwrap();
+            assert_eq!(
+                s.process_peer_event(lease),
+                Ok(Some(PeerOutcome::PubRel(ReleaseOutcome::Delivered)))
+            );
+            let ack = s.next_inbound_ack(lease).unwrap().unwrap();
+            let (io, bytes) = s
+                .begin_encoded_write(lease, ack.id, ack.ticket, ack.kind)
+                .unwrap();
+            assert!(
+                matches!(Packet::decode(&mut BytesMut::from(bytes.as_slice()), version).unwrap(), Some(Packet::PubComp(a)) if a.packet_id == 8)
+            );
+            s.complete_session_write(io, true).unwrap();
+            assert_eq!(s.pop_delivery().unwrap().payload, vec![1]);
+        }
+        let mut s =
+            ForeignSessionTransport::new(MqttVersion::V311, 1, MAX_WIRE_OUTPUT + 2).unwrap();
+        let lease = s.attach(false, None).unwrap();
+        s.accept_connack(lease, false, None).unwrap();
+        let item = s
+            .publish(lease, "x".into(), vec![0; MAX_WIRE_OUTPUT])
+            .unwrap();
+        assert_eq!(
+            s.begin_encoded_write(lease, item.id, item.ticket, WriteKind::Publish),
+            Err(ForeignError::Wire)
+        );
+        assert_eq!(s.begin_read(lease), Err(ForeignError::State));
+        s.acknowledge_retired(lease).unwrap();
+        let next = s.attach(false, None).unwrap();
+        assert_eq!(
+            s.accept_connack(next, true, None).unwrap(),
+            vec![ReplayItem::Publish {
+                id: item.id,
+                ticket: item.ticket,
+                dup: true
+            }]
         );
     }
 }
