@@ -194,7 +194,7 @@ export def binary_skipped [exe: string, file: path]: nothing -> bool {
 # Run one test binary under Darling in its own session (setsid), output to files, and kill the
 # whole process group on completion or timeout. A plain `timeout` only signals `darling`: its
 # mldr children can outlive it and contaminate subsequent runs or hold output pipes open.
-export def run_one [abs: string, skips: list<string>, threads: int, secs: int, --launcher: string = "darling"]: nothing -> record {
+export def run_one [abs: string, skips: list<string>, threads: int, secs: int, --launcher: string = "darling", --extra-args: list<string> = []]: nothing -> record {
     let out = (mktemp -t darling-out-XXXXXX)
     let err = (mktemp -t darling-err-XXXXXX)
     let script = r#'out=$1; err=$2; secs=$3; shift 3
@@ -220,10 +220,76 @@ kill -KILL -- -$pid 2>/dev/null
 pkill -KILL -s $pid 2>/dev/null
 echo "$code"'#
     # Darling can exit during a panic before libtest flushes its captured output.
-    let code = (^bash -c $script bash $out $err ($secs | into string) $launcher $abs --nocapture --test-threads ($threads | into string) ...$skips | str trim | into int)
+    let code = (^bash -c $script bash $out $err ($secs | into string) $launcher $abs --nocapture --test-threads ($threads | into string) ...$skips ...$extra_args | str trim | into int)
     let r = { exit_code: $code, stdout: (open --raw $out), stderr: (open --raw $err) }
     rm -f $out $err
     $r
+}
+
+# Only suites with recurrent multi-test process failures in the hosted Darling
+# artifacts use per-test processes. Every selected test is still run; this is
+# not a new exclusion and does not change the standard native macOS gate.
+export def isolate_tests [exe: string]: nothing -> bool {
+    let name = $exe | path basename | str replace -r '-[0-9a-f]{16}$' ''
+    let crate = $exe | path split | where {|p| $p =~ '^stem-mqtt' } | last | default ''
+    (
+        ($crate == 'stem-mqtt-broker' and $name == 'wire') or
+        ($crate == 'stem-mqtt-client-blocking' and $name in [mqtt_client_blocking tls]) or
+        ($crate == 'stem-mqtt-client' and $name == 'robustness_auth')
+    )
+}
+
+# Discover with the same libtest skips, then run each exact name in a fresh
+# process. Fail closed on discovery errors, an incomplete or empty listing,
+# or a zero-test / ignored result: launcher exit alone does not prove coverage.
+export def run_isolated [abs: string, skips: list<string>, threads: int, secs: int, attempts: int, --launcher: string = 'darling']: nothing -> record {
+    mut listing = { exit_code: 1, stdout: '', stderr: '' }
+    mut discovery_attempt = 0
+    mut discovery_errors = ''
+    while $listing.exit_code != 0 and $discovery_attempt < $attempts {
+        $discovery_attempt += 1
+        $listing = (run_one $abs $skips $threads $secs --launcher $launcher --extra-args [--list])
+        if $listing.exit_code != 0 {
+            $discovery_errors = $"($discovery_errors)discovery attempt ($discovery_attempt): exit ($listing.exit_code)\n($listing.stdout)\n($listing.stderr)\n"
+        }
+    }
+    if $listing.exit_code != 0 {
+        return { exit_code: 1, stdout: '', stderr: $discovery_errors, observed: '' }
+    }
+    let names = ($listing.stdout | lines | where {|line| $line ends-with ': test' } | each {|line| $line | str replace -r ': test$' '' })
+    let counts = ($listing.stdout | lines | parse --regex '^(?<count>[0-9]+) tests?, [0-9]+ benchmarks?$')
+    let complete = if ($counts | length) == 1 { ($counts.0.count | into int) == ($names | length) } else { false }
+    if ($names | is-empty) or (($names | uniq | length) != ($names | length)) or not $complete {
+        return { exit_code: 1, stdout: '', stderr: $"($discovery_errors)empty, duplicate, or incomplete test listing:\n($listing.stdout)\n($listing.stderr)", observed: '' }
+    }
+    mut log = $"discovered ($names | length) tests for isolated execution\n"
+    if $discovery_attempt > 1 { $log = $"($log)::warning::($abs) discovery needed ($discovery_attempt) attempts under Darling\n" }
+    mut errors = $discovery_errors
+    mut observed = ''
+    mut failures = 0
+    for name in $names {
+        mut attempt = 0
+        mut passed = false
+        mut result = { exit_code: 1, stdout: '', stderr: '' }
+        while $attempt < $attempts and not $passed {
+            $attempt += 1
+            $result = (run_one $abs $skips $threads $secs --launcher $launcher --extra-args [$name --exact])
+            let lines = $result.stdout | lines
+            $passed = $result.exit_code == 0 and ('running 1 test' in $lines) and ($lines | any {|line| $line starts-with 'test result: ok. 1 passed; 0 failed; 0 ignored;' })
+            if not $passed {
+                $errors = $"($errors)── ($abs) :: ($name) attempt ($attempt) exit ($result.exit_code) ──\n($result.stdout)\n($result.stderr)\n"
+            }
+        }
+        $observed = $"($observed)($result.stdout)\n"
+        if $passed {
+            $log = $"($log)  PASS ($name) attempt ($attempt)/($attempts)\n"
+            if $attempt > 1 { $log = $"($log)::warning::($abs) :: ($name) needed ($attempt) attempts under Darling\n" }
+        } else {
+            $failures += 1
+            $log = $"($log)  FAIL ($name) after ($attempt) attempts\n"
+        }
+    }
+    { exit_code: (if $failures == 0 { 0 } else { 1 }), stdout: $log, stderr: $errors, observed: $observed }
 }
 
 def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/darling_skip.toml", --no-skips, --show-output, --test-threads: int = 1, --attempts: int = 3, --timeout-secs: int = 120] {
@@ -236,6 +302,18 @@ def "main run" [...exe: string, --allow-fail, --skip-file: path = "scripts/ci/da
         }
         let abs = $e | path expand
         print $"▶ ($e)"
+        if (isolate_tests $e) {
+            let isolated = (run_isolated $abs $skips $test_threads $timeout_secs $attempts)
+            print $isolated.stdout
+            if ($isolated.stderr | is-not-empty) { print -e $isolated.stderr }
+            if $show_output {
+                print $"DARLING_OUTPUT ($e)"
+                print $isolated.observed
+                print $"DARLING_RESULT ($e) ($isolated.exit_code)"
+            }
+            $results = $results | append { exe: $e, code: $isolated.exit_code }
+            continue
+        }
         # Darling flakes now and then (a binary exits 1 before main, with no output). A real
         # failure fails every attempt; a flake passes on retry and is logged, not hidden.
         mut r = { exit_code: 1, stdout: "", stderr: "" }

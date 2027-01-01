@@ -64,6 +64,19 @@ files under `/Volumes/SystemRoot`; writing to the overlay's upper directory
 from Linux after startup can leave the symlink invisible to the guest. Build,
 smoke, and test diagnostics are uploaded as `darling-trial-results`.
 
+Hosted runs `53086180911`, `53089842591`, and `53117194458` showed intermittent
+exits or hangs at varying points in the broker wire, blocking-client unit and
+TLS, and async client authentication suites. The earlier TLS attempt and a
+later broker-wire attempt also reported OS error 22 while locking a Rust mutex;
+the artifact alone does not identify its cause. Those suites are discovered
+with the existing Darling skip arguments and run one exact libtest case per fresh process; failed
+attempts and retries remain in the artifact. Discovery failures, empty,
+repeated, or incomplete listings, and an exact invocation that does not report
+one passed case fail the job. No additional cases are skipped. This limits cross-test
+process contamination but does not establish the underlying cause or prove
+Darling's emulator behavior matches native macOS. The existing native macOS
+panic job and other Darling exceptions are unchanged.
+
 Known gaps live in [`scripts/ci/darling_skip.toml`](../scripts/ci/darling_skip.toml).
 The targeted native job does not establish broad Apple Silicon or native macOS
 filesystem and kernel coverage; test those separately when needed. See [Darling toolchain updates](darling-updates.md)
