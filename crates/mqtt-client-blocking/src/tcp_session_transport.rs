@@ -1361,6 +1361,8 @@ mod tests {
             if let Some(packet) = codec.read_next().unwrap() {
                 return packet;
             }
+            // Avoid spinning while retaining the deadline and packet assertions.
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -2293,12 +2295,8 @@ mod tests {
             for version in [MqttVersion::V311, MqttVersion::V5] {
                 let mut subscriber = TcpSessionTransport::new(version, 4, 1024).unwrap();
                 let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_millis(250)))
-                    .unwrap();
-                socket
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
+                // Bounded reads without SO_SNDTIMEO, which Darling rejects.
+                socket.set_nonblocking(true).unwrap();
                 let sub_lease = subscriber.attach(socket, false, expiry(version)).unwrap();
                 let mut sub_codec = TcpFrameCodec::new(sub_lease.clone(), 1024, 1024).unwrap();
                 let id = if version.is_v5() {
@@ -2329,12 +2327,7 @@ mod tests {
 
                 let mut publisher = TcpSessionTransport::new(version, 4, 1024).unwrap();
                 let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_millis(250)))
-                    .unwrap();
-                socket
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
+                socket.set_nonblocking(true).unwrap();
                 let pub_lease = publisher.attach(socket, false, expiry(version)).unwrap();
                 let mut pub_codec = TcpFrameCodec::new(pub_lease.clone(), 1024, 1024).unwrap();
                 let id = if version.is_v5() {
@@ -2440,8 +2433,7 @@ mod tests {
                 let mut owner = TcpSessionTransport::new(version, 4, 1024).unwrap();
                 let id = if version.is_v5() { "framed-real-v5" } else { "framed-real-v311" };
                 let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-                socket.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
-                socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket.set_nonblocking(true).unwrap();
                 let first = owner.attach(socket, false, expiry(version)).unwrap();
                 let mut codec = TcpFrameCodec::new(first.clone(), 1024, 1024).unwrap();
                 codec.write_connect(&mut owner, id, 30).unwrap();
@@ -2456,8 +2448,7 @@ mod tests {
                 begin_retirement(&mut owner, &first);
                 assert!(owner.try_finish_retirement(&first).unwrap());
                 let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-                socket.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
-                socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket.set_nonblocking(true).unwrap();
                 let second = owner.attach(socket, false, expiry(version)).unwrap();
                 let mut codec = TcpFrameCodec::new(second.clone(), 1024, 1024).unwrap();
                 codec.write_connect(&mut owner, id, 30).unwrap();
