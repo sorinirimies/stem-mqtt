@@ -58,6 +58,30 @@ main = do
   Just port <- mqttBrokerBoundPort broker
   must (port /= 0) "bound port"
 
+  -- Haskell's compatible enhanced-auth path uses request/attempt IDs instead
+  -- of foreign callback objects. Denying an initial decision fails closed;
+  -- a later connect must receive a fresh, independent attempt ID.
+  authClient <- C.newMqttClient ((options port "hs-enhanced" Nothing) { C.authMethod = Just "test-method" })
+  C.mqttClientHaskellConfigureEnhancedAuthQueue authClient True
+  let denyAttempt = do
+        result <- newEmptyMVar
+        _ <- forkIO (C.mqttClientConnect authClient >>= putMVar result)
+        request <- C.mqttClientHaskellNextEnhancedAuthRequest authClient 5000
+        case request of
+          Just (C.HaskellAuthRequest requestId attemptId phase method payload) -> do
+            must (phase == C.HaskellAuthPhaseInitial && method == "test-method" && payload == Nothing) "enhanced-auth initial request"
+            accepted <- C.mqttClientHaskellResolveEnhancedAuthRequest authClient requestId False Nothing
+            must accepted "enhanced-auth denial accepted"
+            duplicate <- C.mqttClientHaskellResolveEnhancedAuthRequest authClient requestId True Nothing
+            must (not duplicate) "enhanced-auth request cannot be reused"
+            failed <- takeMVar result
+            must (either (const True) (const False) failed) "enhanced-auth denial fails closed"
+            pure attemptId
+          Nothing -> hPutStrLn stderr "FAIL enhanced-auth request timeout" >> exitFailure
+  firstAttempt <- denyAttempt
+  secondAttempt <- denyAttempt
+  must (firstAttempt /= secondAttempt) "enhanced-auth attempts are independent"
+
   sub <- C.newMqttClient (options port "hs-sub" (Just "user"))
   C.mqttClientEnableMessageQueue sub 16 -- pull, don't push
   C.ConnectResult _ connectReason <- ok "sub connect" =<< connectAnswering broker sub True
@@ -95,4 +119,33 @@ main = do
   ok "broker stop" =<< mqttBrokerStop broker
   stopped <- mqttBrokerIsRunning broker
   must (not stopped) "broker stopped"
+
+  -- A real multi-round MQTT 5 handshake exercises both compatibility queues,
+  -- including server-final verification, presence of empty data and attempt IDs.
+  authBroker <- newMqttBroker
+    (MqttBrokerConfig "127.0.0.1" 0 Nothing False 0 QoSExactlyOnce 100 100 0 Nothing 0 0 0)
+  mqttBrokerHaskellConfigureEnhancedAuthQueue authBroker 2
+  ok "enhanced broker start" =<< mqttBrokerStart authBroker
+  Just authPort <- mqttBrokerBoundPort authBroker
+  exchangeClient <- C.newMqttClient ((options authPort "hs-exchange" Nothing) { C.authMethod = Just "test-method" })
+  C.mqttClientHaskellConfigureEnhancedAuthQueue exchangeClient True
+  exchangeResult <- newEmptyMVar
+  _ <- forkIO (C.mqttClientConnect exchangeClient >>= putMVar exchangeResult)
+  Just (C.HaskellAuthRequest c0 ca0 C.HaskellAuthPhaseInitial "test-method" Nothing) <- C.mqttClientHaskellNextEnhancedAuthRequest exchangeClient 5000
+  flip must "send initial auth data" =<< C.mqttClientHaskellResolveEnhancedAuthRequest exchangeClient c0 True (Just (B.pack "initial"))
+  Just (HaskellBrokerAuthRequest b0 ba0 "hs-exchange" "test-method" 0 (Just initial)) <- mqttBrokerHaskellNextEnhancedAuthRequest authBroker 5000
+  must (initial == B.pack "initial") "broker sees initial data"
+  flip must "broker sends challenge" =<< mqttBrokerHaskellResolveEnhancedAuthRequest authBroker b0 (EnhancedAuthStepV2 EnhancedAuthOutcomeContinue (Just (B.pack "challenge")))
+  Just (C.HaskellAuthRequest c1 ca1 C.HaskellAuthPhaseChallenge "test-method" (Just challenge)) <- C.mqttClientHaskellNextEnhancedAuthRequest exchangeClient 5000
+  must (ca0 == ca1 && challenge == B.pack "challenge") "client sees challenge in same attempt"
+  flip must "client sends present-empty response" =<< C.mqttClientHaskellResolveEnhancedAuthRequest exchangeClient c1 True (Just B.empty)
+  Just (HaskellBrokerAuthRequest b1 ba1 "hs-exchange" "test-method" 1 (Just response)) <- mqttBrokerHaskellNextEnhancedAuthRequest authBroker 5000
+  must (ba0 == ba1 && response == B.empty) "broker sees response in same attempt"
+  flip must "broker sends final data" =<< mqttBrokerHaskellResolveEnhancedAuthRequest authBroker b1 (EnhancedAuthStepV2 EnhancedAuthOutcomeSuccess (Just (B.pack "final")))
+  Just (C.HaskellAuthRequest c2 ca2 C.HaskellAuthPhaseVerify "test-method" (Just finalData)) <- C.mqttClientHaskellNextEnhancedAuthRequest exchangeClient 5000
+  must (ca0 == ca2 && finalData == B.pack "final") "client sees final data in same attempt"
+  flip must "verify final data" =<< C.mqttClientHaskellResolveEnhancedAuthRequest exchangeClient c2 True Nothing
+  _ <- ok "enhanced connect" =<< takeMVar exchangeResult
+  ok "enhanced disconnect" =<< C.mqttClientDisconnect exchangeClient
+  ok "enhanced broker stop" =<< mqttBrokerStop authBroker
   putStrLn "SMOKE OK"

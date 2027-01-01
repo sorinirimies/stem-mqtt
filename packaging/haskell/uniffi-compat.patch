@@ -1,0 +1,155 @@
+diff --git a/crates/mqtt-broker/src/broker.rs b/crates/mqtt-broker/src/broker.rs
+index d57eab7..ee492d7 100644
+--- a/crates/mqtt-broker/src/broker.rs
++++ b/crates/mqtt-broker/src/broker.rs
+@@ -254,6 +254,18 @@ pub struct MqttBroker {
+     running: Mutex<Option<Running>>,
+ }
+
++/// Haskell compatibility view of one broker enhanced-auth decision.
++#[derive(uniffi::Record)]
++pub struct HaskellBrokerAuthRequest {
++    pub id: u64,
++    pub attempt_id: u64,
++    pub client_id: String,
++    pub method: String,
++    pub round: u32,
++    pub data: Option<Vec<u8>>,
++}
++mqtt_client::redacted_debug!(HaskellBrokerAuthRequest { id, attempt_id, client_id, method, round } secret { data });
++
+ #[uniffi::export(async_runtime = "tokio")]
+ impl MqttBroker {
+     #[uniffi::constructor]
+@@ -265,6 +277,24 @@ impl MqttBroker {
+         }
+     }
+
++    /// Configure the broker's queued enhanced-authentication decisions.
++    pub fn haskell_configure_enhanced_auth_queue(&self, capacity: u32) {
++        self.configure_queued_enhanced_auth(capacity);
++    }
++
++    /// Pull one decision, correlated by a non-reused attempt ID.
++    pub async fn haskell_next_enhanced_auth_request(&self, timeout_ms: u32) -> Option<HaskellBrokerAuthRequest> {
++        self.next_queued_enhanced_auth(timeout_ms).await.map(|(id, request)| HaskellBrokerAuthRequest {
++            id, attempt_id: request.attempt_id, client_id: request.client_id,
++            method: request.method, round: request.round, data: request.data,
++        })
++    }
++
++    /// Resolve a request once. False means it expired or was invalid.
++    pub fn haskell_resolve_enhanced_auth_request(&self, id: u64, step: crate::EnhancedAuthStepV2) -> bool {
++        self.resolve_queued_enhanced_auth(id, step)
++    }
++
+     /// Register a pluggable authentication provider. Must be called before
+     /// [`start`](Self::start) to affect connections made right away, but
+     /// may be replaced at any time.
+diff --git a/crates/mqtt-client/src/client/mod.rs b/crates/mqtt-client/src/client/mod.rs
+index 0e9263f..e5eaeff 100644
+--- a/crates/mqtt-client/src/client/mod.rs
++++ b/crates/mqtt-client/src/client/mod.rs
+@@ -165,6 +165,20 @@ impl std::fmt::Debug for MqttClient {
+     }
+ }
+
++/// Haskell compatibility view of one queued client-auth decision.
++#[derive(Debug, uniffi::Enum)]
++pub enum HaskellAuthPhase { Initial, Challenge, Verify }
++
++#[derive(uniffi::Record)]
++pub struct HaskellAuthRequest {
++    pub id: u64,
++    pub attempt_id: u64,
++    pub phase: HaskellAuthPhase,
++    pub method: String,
++    pub data: Option<Vec<u8>>,
++}
++crate::redacted_debug!(HaskellAuthRequest { id, attempt_id, phase, method } secret { data });
++
+ #[uniffi::export(async_runtime = "tokio")]
+ impl MqttClient {
+     /// Create a new client from `options`. Does not connect yet.
+@@ -268,21 +282,27 @@ impl MqttClient {
+         drop(old);
+     }
+
+-    /// Atomically install an exchange factory for subsequent handshakes,
+-    /// replacing any direct exchange or legacy callbacks. The factory must
+-    /// return a fresh, independent exchange for every attempt. Its output is
+-    /// snapshotted for the entire handshake. Static `auth_data` is incompatible.
+-    pub fn set_auth_exchange_factory(&self, factory: Arc<dyn MqttAuthExchangeFactory>) {
+-        let old = {
+-            let mut hooks = self.shared.auth_hooks.lock_safe();
+-            (
+-                hooks.factory.replace(factory),
+-                hooks.exchange.take(),
+-                hooks.handler.take(),
+-                hooks.verifier.take(),
+-            )
+-        };
+-        drop(old);
++    /// Enable or disable queued enhanced authentication for this client.
++    pub fn haskell_configure_enhanced_auth_queue(&self, enabled: bool) {
++        self.configure_queued_enhanced_auth(enabled);
++    }
++
++    /// Pull one decision; attempt IDs identify independent transcripts.
++    pub async fn haskell_next_enhanced_auth_request(&self, timeout_ms: u32) -> Option<HaskellAuthRequest> {
++        self.next_queued_enhanced_auth(timeout_ms).await.map(|(id, request)| HaskellAuthRequest {
++            id, attempt_id: request.attempt_id,
++            phase: match request.phase {
++                crate::queued_auth::Phase::Initial => HaskellAuthPhase::Initial,
++                crate::queued_auth::Phase::Challenge => HaskellAuthPhase::Challenge,
++                crate::queued_auth::Phase::Verify => HaskellAuthPhase::Verify,
++            },
++            method: request.method, data: request.data,
++        })
++    }
++
++    /// Resolve a request once. False means it expired or was invalid.
++    pub fn haskell_resolve_enhanced_auth_request(&self, id: u64, accept: bool, data: Option<Vec<u8>>) -> bool {
++        self.resolve_queued_enhanced_auth(id, crate::queued_auth::Response { accept, data })
+     }
+
+     /// Pull-style alternative to [`set_message_listener`](Self::set_message_listener)
+@@ -517,6 +537,26 @@ impl MqttClient {
+     }
+ }
+
++impl MqttClient {
++    /// Atomically install an exchange factory for subsequent handshakes,
++    /// replacing any direct exchange or legacy callbacks. The factory must
++    /// return a fresh, independent exchange for every attempt. Its output is
++    /// snapshotted for the entire handshake. Static `auth_data` is incompatible.
++    pub fn set_auth_exchange_factory(&self, factory: Arc<dyn MqttAuthExchangeFactory>) {
++        let old = {
++            let mut hooks = self.shared.auth_hooks.lock_safe();
++            (
++                hooks.factory.replace(factory),
++                hooks.exchange.take(),
++                hooks.handler.take(),
++                hooks.verifier.take(),
++            )
++        };
++        drop(old);
++    }
++
++}
++
+ // Native-only, not yet exposed to UniFFI. Queue mode overrides callback mode;
+ // changing it fences any in-flight handshake. Consumer-owned request copies
+ // and pre-admission parsing are excluded from logical reservation accounting.
+diff --git a/crates/mqtt-client/src/client/types.rs b/crates/mqtt-client/src/client/types.rs
+index 52e1a78..da5f631 100644
+--- a/crates/mqtt-client/src/client/types.rs
++++ b/crates/mqtt-client/src/client/types.rs
+@@ -319,7 +319,6 @@ pub trait MqttAuthExchange: Send + Sync {
+ /// isolation cannot be verified across foreign runtimes. Factory callbacks run
+ /// on blocking workers under the same per-client slot restrictions as
+ /// [`MqttAuthExchange`].
+-#[uniffi::export(with_foreign)]
+ pub trait MqttAuthExchangeFactory: Send + Sync {
+     fn create(&self, method: String) -> Option<Arc<dyn MqttAuthExchange>>;
+ }

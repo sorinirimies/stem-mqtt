@@ -10,3 +10,32 @@ generator is installed unpatched and this directory holds only `cabal-header.txt
 Callback interfaces are exposed only as opaque handles, so a Haskell program cannot implement
 `MqttMessageListener` & co. Use the pull-style API: `mqttClientEnableMessageQueue` /
 `mqttClientNextMessage` and `mqttBrokerEnableEventQueue` / `mqttBrokerNextEvent`.
+
+## MQTT 5 enhanced authentication
+
+The pinned UniFFI 0.32 generator cannot represent a callback that returns another
+foreign interface. Haskell's build therefore applies `uniffi-compat.patch` to its
+**scratch Rust workspace only**: it omits the foreign `MqttAuthExchangeFactory`
+export and exposes the existing client and broker enhanced-auth decision queues.
+Native Rust and other languages retain their original APIs. Generated Haskell must
+be used with its matching Haskell-built native library; a normal native build has
+different UniFFI metadata and is not interchangeable. The Hackage source package
+contains the corresponding adapted Rust sources.
+
+Set an MQTT 5 `authMethod` with no static `authData`, enable
+`mqttClientHaskellConfigureEnhancedAuthQueue`, run `mqttClientConnect` on another
+Haskell thread, and service `mqttClientHaskellNextEnhancedAuthRequest` with
+`mqttClientHaskellResolveEnhancedAuthRequest`. A broker can use the analogous
+`mqttBrokerHaskellConfigureEnhancedAuthQueue`, `...Next...` and `...Resolve...`
+functions. The client phases are initial, challenge, and server-final verification;
+see the executable multi-round example in `tests/bindings/haskell/Main.hs`.
+
+These queues transport decisions; they do **not** implement an authentication
+method. Applications must implement and verify the protocol, isolate per-attempt
+transcripts, bound and expire their own state, and explicitly deny failures. IDs
+are correlation values, not secrets: client attempt IDs are scoped to a client,
+and broker attempt IDs to a loaded library instance. Request IDs are single-use;
+late or duplicate resolution returns false. Client queue capacity is one; broker
+capacity is capped at 1,024. Full queues and timeouts fail closed, and changing
+queue configuration cancels in-flight decisions. For verification, accept only
+with absent output data. Reconnection requires fresh attempt state.
