@@ -397,8 +397,31 @@ mod tests {
     }
 
     // A test-only assertion, not a demonstration of storage remediation.
+    //
+    // `flock` belongs to the open file description and survives `fork` until
+    // the child execs or closes its copy. Another test in this binary may spawn
+    // a process exactly as a previous owner is dropped, so reopening right
+    // after a drop can legitimately observe `Locked`. Callers must retry; this
+    // bounded retry only removes that harness artifact and never hides a
+    // lock that outlives the deadline.
     fn recover(path: &Path) -> Result<(Journal, Vec<Vec<u8>>), JournalError> {
-        Journal::open_existing(path, RevalidatedStorage::caller_attests_remediated())
+        crate::foreign_qos2_journal::tests::retry_locked(|| {
+            Journal::open_existing(path, RevalidatedStorage::caller_attests_remediated())
+        })
+    }
+
+    pub(super) fn retry_locked<T>(
+        mut attempt: impl FnMut() -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match attempt() {
+                Err(JournalError::Locked) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
     }
 
     #[test]

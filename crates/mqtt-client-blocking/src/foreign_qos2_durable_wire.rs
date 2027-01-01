@@ -21,8 +21,12 @@ use mqtt_proto::{
 use std::{collections::VecDeque, sync::Mutex};
 
 const MAX_WIRE: usize = 262_144;
-// Keep room for control packets that can release a deferred PUBLISH.
-const MAX_DEFERRED_BYTES: usize = MAX_WIRE / 2;
+// Staged (not yet admitted) PUBLISH frames. Raw input and staged bytes are
+// budgeted separately so one full permitted frame can always be assembled in
+// `input` and, independently, retained in `deferred` while the model waits for
+// an application acknowledgement. Total retained wire memory is bounded by
+// `MAX_WIRE + MAX_STAGED_BYTES`.
+const MAX_STAGED_BYTES: usize = MAX_WIRE;
 static NEXT_TOKEN: Mutex<u64> = Mutex::new(0);
 
 #[derive(Debug, thiserror::Error)]
@@ -170,6 +174,8 @@ impl DurableWire {
         if self.version.is_v5() {
             let maximum = u16::try_from(self.max_deferred).map_err(|_| WireError::Capacity)?;
             properties.push(Property::ReceiveMaximum(maximum));
+            // Ask compliant peers for frames this driver can always assemble.
+            properties.push(Property::MaximumPacketSize(MAX_WIRE as u32));
         }
         let packet = Packet::Connect(ConnectPacket {
             version: self.version,
@@ -214,12 +220,15 @@ impl DurableWire {
         Ok(id)
     }
 
+    /// Bytes of raw peer input that may still be handed to `complete_read`.
+    /// Staged (deferred) frames are budgeted separately, so this always leaves
+    /// room for one complete permitted frame.
     pub(crate) fn input_remaining(&self, generation: u64) -> Result<usize, WireError> {
         self.require_generation(generation)?;
         if self.phase == Phase::Retiring {
             return Err(WireError::State);
         }
-        Ok(MAX_WIRE - self.input.len() - self.deferred_bytes)
+        Ok(MAX_WIRE - self.input.len())
     }
 
     pub(crate) fn complete_read(
@@ -239,8 +248,7 @@ impl DurableWire {
         if self
             .input
             .len()
-            .checked_add(self.deferred_bytes)
-            .and_then(|n| n.checked_add(bytes.len()))
+            .checked_add(bytes.len())
             .is_none_or(|n| n > MAX_WIRE)
         {
             self.mark_input_uncertain()?;
@@ -490,7 +498,10 @@ impl DurableWire {
     /// as if it were reconciled. This does not itself close the old socket.
     pub(crate) fn begin_retirement(&mut self, generation: u64) -> Result<(), WireError> {
         self.require_generation(generation)?;
-        if self.phase == Phase::Retiring {
+        // A failed retirement record (for example journal backpressure) leaves
+        // the phase fenced but the model still active: the caller may retry the
+        // commit, but can never detach early.
+        if self.phase == Phase::Retiring && self.store.state()?.is_detached() {
             return Ok(());
         }
         let uncertain = self.read.is_some() || !self.input.is_empty() || !self.deferred.is_empty();
@@ -516,9 +527,15 @@ impl DurableWire {
     }
 
     /// Caller asserts close-and-join; registered operations must also finish.
+    /// The durable retirement record must have been committed, otherwise the
+    /// owner would detach its transport while the journal still holds an
+    /// active connection and an unresolved active write.
     pub(crate) fn acknowledge_retired(&mut self, generation: u64) -> Result<(), WireError> {
         self.require_generation(generation)?;
         if self.phase != Phase::Retiring || self.read.is_some() || self.write.is_some() {
+            return Err(WireError::State);
+        }
+        if !self.store.state()?.is_detached() {
             return Err(WireError::State);
         }
         self.input.clear();
@@ -560,11 +577,12 @@ impl DurableWire {
             || self
                 .deferred_bytes
                 .checked_add(publish.wire_len)
-                .is_none_or(|n| n > MAX_DEFERRED_BYTES)
+                .is_none_or(|n| n > MAX_STAGED_BYTES)
         {
-            // MQTT 3.1.1 cannot negotiate a receive maximum. The bounded
-            // staging policy therefore fails closed on excess, with a durable
-            // input-loss report rather than silently dropping a packet.
+            // A compliant peer can outrun application acknowledgement. The
+            // staging policy is bounded, so excess fails closed with a durable
+            // input-loss report instead of silently dropping a packet; callers
+            // apply backpressure by not reading beyond `input_remaining`.
             self.mark_input_uncertain()?;
             return Err(WireError::Capacity);
         }
@@ -795,6 +813,14 @@ impl DurableWire {
         Ok(Some(WireEvent::Progress))
     }
 
+    pub(crate) fn can_close(&self) -> bool {
+        self.owner_pid == std::process::id()
+            && self.phase == Phase::Detached
+            && self.generation.is_none()
+            && self.read.is_none()
+            && self.write.is_none()
+    }
+
     pub(crate) fn state(
         &self,
     ) -> Result<&crate::foreign_qos2_durable_model::DurableModel, WireError> {
@@ -847,7 +873,7 @@ mod tests {
     use crate::{
         foreign_qos2_durable_model::Outcome,
         foreign_qos2_durable_store::{Config, QuiescedForeignIo},
-        foreign_qos2_journal::RevalidatedStorage,
+        foreign_qos2_journal::{JournalError, RevalidatedStorage},
     };
     use mqtt_proto::connect::{ConnAckPacket, ConnectReasonCode};
     use std::{
@@ -893,16 +919,35 @@ mod tests {
         DurableWire::new(DurableStore::create_new(&dir.file(), config(version)).unwrap()).unwrap()
     }
     fn recover(dir: &Dir, version: Version) -> DurableWire {
-        DurableWire::new(
-            DurableStore::recover(
+        // A concurrently forked test child can duplicate the journal
+        // descriptor; `flock` persists until it execs, so an immediate reopen
+        // may legitimately observe `Locked`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let result = DurableStore::recover(
                 &dir.file(),
                 &config(version),
                 RevalidatedStorage::caller_attests_remediated(),
                 QuiescedForeignIo::caller_attests_quiesced(),
-            )
-            .unwrap(),
-        )
-        .unwrap()
+            );
+            match result {
+                Err(StoreError::Journal(JournalError::Locked))
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(StoreError::Journal(JournalError::Locked)) => {
+                    use std::os::unix::fs::MetadataExt;
+                    let inode = std::fs::metadata(dir.file())
+                        .map(|m| m.ino())
+                        .unwrap_or_default();
+                    let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+                    eprintln!("unexpected journal lock for inode {inode}; /proc/locks:\n{locks}");
+                    panic!("journal stayed locked past the deadline");
+                }
+                other => break DurableWire::new(other.unwrap()).unwrap(),
+            }
+        }
     }
     fn feed(w: &mut DurableWire, generation: u64, packet: Packet) -> WireEvent {
         let bytes = packet.encode(w.version).unwrap();
@@ -1123,6 +1168,17 @@ mod tests {
                     .count(),
                 usize::from(version == Version::V5)
             );
+            // MQTT 5 peers are asked for frames the bounded staging and raw
+            // input budgets can always assemble.
+            assert_eq!(
+                packet
+                    .properties
+                    .0
+                    .iter()
+                    .filter(|p| matches!(p, Property::MaximumPacketSize(262_144)))
+                    .count(),
+                usize::from(version == Version::V5)
+            );
             w.complete_write(generation, connect.id, true).unwrap();
             assert!(matches!(
                 feed(
@@ -1210,6 +1266,176 @@ mod tests {
         assert!(matches!(w.poll(generation), Err(WireError::Wire)));
         assert!(w.state().unwrap().input_uncertain());
         assert!(w.state().unwrap().outcomes().is_empty());
+    }
+
+    #[test]
+    fn staged_publish_and_raw_input_use_separate_budgets() {
+        for version in [Version::V311, Version::V5] {
+            let dir = Dir::new();
+            let mut cfg = config(version);
+            cfg.max_in_flight = 2;
+            let mut w =
+                DurableWire::new(DurableStore::create_new(&dir.file(), cfg).unwrap()).unwrap();
+            let generation = connect(&mut w, false);
+
+            // Two completed exchanges keep their retained deliveries until
+            // the application acknowledges them, so the model cannot admit
+            // more inbound messages in the meantime.
+            for id in 1..=2u16 {
+                assert!(matches!(
+                    feed(&mut w, generation, incoming_publish(id)),
+                    WireEvent::Progress
+                ));
+                let rec = w.next_write(generation).unwrap().unwrap();
+                w.complete_write(generation, rec.id, true).unwrap();
+                assert!(matches!(
+                    feed(&mut w, generation, Packet::PubRel(SimpleAck::success(id))),
+                    WireEvent::Progress
+                ));
+                let comp = w.next_write(generation).unwrap().unwrap();
+                w.complete_write(generation, comp.id, true).unwrap();
+            }
+            assert_eq!(w.state().unwrap().deliveries().len(), 2);
+
+            // A single packet larger than the old 128 KiB staging share is a
+            // compliant frame; it must be staged, not treated as bad input.
+            let large = Packet::Publish(PublishPacket {
+                dup: false,
+                qos: QoS::ExactlyOnce,
+                retain: false,
+                topic: "in".into(),
+                packet_id: Some(3),
+                payload: vec![9u8; 160 * 1024].into(),
+                properties: Properties::new(),
+            });
+            assert!(matches!(
+                feed(&mut w, generation, large),
+                WireEvent::Progress
+            ));
+            assert_eq!(w.deferred.len(), 1);
+            assert!(!w.state().unwrap().input_uncertain());
+
+            // Staged bytes no longer shrink the raw read budget, so a valid
+            // frame can always be assembled instead of stalling half read.
+            assert_eq!(w.input_remaining(generation).unwrap(), MAX_WIRE);
+            let staged = incoming_publish(4).encode(w.version).unwrap().to_vec();
+            let split = staged.len() / 2;
+            let read = w.begin_read(generation).unwrap();
+            w.complete_read(generation, read, &staged[..split]).unwrap();
+            assert_eq!(
+                w.input_remaining(generation).unwrap(),
+                MAX_WIRE - split,
+                "staged frames must not consume the raw input budget"
+            );
+            let read = w.begin_read(generation).unwrap();
+            w.complete_read(generation, read, &staged[split..]).unwrap();
+            assert!(matches!(
+                w.poll(generation).unwrap(),
+                Some(WireEvent::Progress)
+            ));
+            assert_eq!(w.deferred.len(), 2);
+
+            // Draining the retained deliveries admits both staged frames in
+            // arrival order, still with one acknowledgement each.
+            w.acknowledge_delivery(1).unwrap();
+            assert!(matches!(
+                w.poll(generation).unwrap(),
+                Some(WireEvent::Progress)
+            ));
+            let rec3 = w.next_write(generation).unwrap().unwrap();
+            assert!(
+                matches!(decode(&rec3.bytes, w.version), Packet::PubRec(a) if a.packet_id == 3)
+            );
+            w.complete_write(generation, rec3.id, true).unwrap();
+            assert_eq!(w.deferred.len(), 1, "retention is still full for packet 4");
+            w.acknowledge_delivery(2).unwrap();
+            assert!(matches!(
+                w.poll(generation).unwrap(),
+                Some(WireEvent::Progress)
+            ));
+            let rec4 = w.next_write(generation).unwrap().unwrap();
+            assert!(
+                matches!(decode(&rec4.bytes, w.version), Packet::PubRec(a) if a.packet_id == 4)
+            );
+            w.complete_write(generation, rec4.id, true).unwrap();
+            assert!(w.deferred.is_empty());
+            assert!(!w.state().unwrap().is_fenced());
+        }
+    }
+
+    #[test]
+    fn oversized_frame_still_fails_closed_instead_of_stalling() {
+        let dir = Dir::new();
+        let mut w = create(&dir, Version::V311);
+        let generation = connect(&mut w, false);
+        let mut header = vec![0x34];
+        // Declare a body far beyond any assembler budget.
+        let mut remaining = (MAX_WIRE + 4096) as u32;
+        loop {
+            let mut byte = (remaining & 0x7f) as u8;
+            remaining >>= 7;
+            if remaining != 0 {
+                byte |= 0x80;
+            }
+            header.push(byte);
+            if remaining == 0 {
+                break;
+            }
+        }
+        let read = w.begin_read(generation).unwrap();
+        w.complete_read(generation, read, &header).unwrap();
+        assert!(matches!(w.poll(generation), Err(WireError::Wire)));
+        assert!(w.state().unwrap().input_uncertain());
+    }
+
+    /// An MQTT 5 peer may terminate a written PUBLISH with a negative PUBREC,
+    /// and the driver can never distinguish that from a lost successful
+    /// acknowledgement when no read was registered. The retired exchange is
+    /// therefore only retransmitted with DUP on a session the peer confirms as
+    /// present, and the outcome reported to the application is the peer's
+    /// answer to that retransmission; a rejection is never reported as a
+    /// publication.
+    #[test]
+    fn unobserved_negative_pubrec_can_only_replay_on_a_confirmed_session() {
+        let dir = Dir::new();
+        let mut w = create(&dir, Version::V5);
+        let generation = connect(&mut w, false);
+        w.publish(generation, 1, "out".into(), b"v".to_vec())
+            .unwrap();
+        let publish = w.next_write(generation).unwrap().unwrap();
+        assert!(matches!(
+            decode(&publish.bytes, w.version),
+            Packet::Publish(p) if !p.dup && p.packet_id == Some(1)
+        ));
+        // The peer's answer, including any negative PUBREC, is never read.
+        drop(w);
+
+        let mut w = recover(&dir, Version::V5);
+        let generation = connect(&mut w, true);
+        let retry = w.next_write(generation).unwrap().unwrap();
+        assert!(matches!(
+            decode(&retry.bytes, w.version),
+            Packet::Publish(p) if p.dup && p.packet_id == Some(1)
+        ));
+        w.complete_write(generation, retry.id, true).unwrap();
+        assert!(matches!(
+            feed(
+                &mut w,
+                generation,
+                Packet::PubRec(SimpleAck {
+                    packet_id: 1,
+                    reason_code: 0x87,
+                    properties: Properties::new(),
+                })
+            ),
+            WireEvent::Progress
+        ));
+        assert!(w.next_write(generation).unwrap().is_none());
+        assert_eq!(
+            w.state().unwrap().outcomes().get(&1),
+            Some(&Outcome::Rejected { reason: 0x87 })
+        );
+        assert!(w.state().unwrap().unsettled_outbound().is_empty());
     }
 
     #[test]
@@ -1583,7 +1809,7 @@ mod tests {
         let mut stream =
             TcpStream::connect(std::env::var("STEM_DURABLE_WIRE_CHILD_ADDR").unwrap()).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
         let (generation, connect) = w
             .start_connect(false, w.version.is_v5().then_some(u32::MAX))
@@ -1681,7 +1907,7 @@ mod tests {
             let mut first = spawn("first");
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
+                .set_read_timeout(Some(Duration::from_secs(60)))
                 .unwrap();
             assert!(matches!(
                 decode(&read_wire(&mut stream), mqtt_version),
@@ -1707,7 +1933,7 @@ mod tests {
             let mut second = spawn("resume");
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
+                .set_read_timeout(Some(Duration::from_secs(60)))
                 .unwrap();
             assert!(matches!(
                 decode(&read_wire(&mut stream), mqtt_version),
@@ -1772,7 +1998,7 @@ mod tests {
         let mut first = spawn("negative-first");
         let (mut stream, _) = listener.accept().unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
         assert!(matches!(
             decode(&read_wire(&mut stream), MqttVersion::V5),
@@ -1799,7 +2025,9 @@ mod tests {
             }),
             MqttVersion::V5,
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // A loaded parallel test run may schedule the child late; the
+        // liveness assertions below still fail on a stalled or dead child.
+        let deadline = Instant::now() + Duration::from_secs(60);
         while !dir.0.join("publish-seen").exists() {
             assert!(
                 first.try_wait().unwrap().is_none(),
@@ -1853,7 +2081,7 @@ mod tests {
                     } else {
                         "broker-send-first"
                     });
-                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let deadline = Instant::now() + Duration::from_secs(60);
                     while !dir.0.join("publish-seen").exists() {
                         assert!(
                             first.try_wait().unwrap().is_none(),

@@ -47,7 +47,7 @@ def main [generator: path] {
         let old_loader = ($env.LD_LIBRARY_PATH? | default "")
         let loader = if $old_loader == "" { $vendor } else { $"($vendor):($old_loader)" }
         cd $package
-        with-env {LD_LIBRARY_PATH: $loader, BLOOD_OFFLINE: "1"} {
+        with-env {LD_LIBRARY_PATH: $loader, BLOOD_OFFLINE: "1", STEM_DURABLE_BLOOD_DIR: $scratch} {
             let store = ($scratch | path join store)
             run-checked blood -- --db $store test
             run-checked blood -- --db $store check

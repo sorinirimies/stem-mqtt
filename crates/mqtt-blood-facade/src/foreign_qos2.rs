@@ -9,9 +9,9 @@ use std::sync::{
 const MAX_SESSIONS: usize = 16;
 static SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
-struct SessionPermit;
+pub(crate) struct SessionPermit;
 impl SessionPermit {
-    fn acquire() -> Result<Self, FacadeError> {
+    pub(crate) fn acquire() -> Result<Self, FacadeError> {
         let mut current = SESSIONS.load(Ordering::Acquire);
         loop {
             if current >= MAX_SESSIONS {

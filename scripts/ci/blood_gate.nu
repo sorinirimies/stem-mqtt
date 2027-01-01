@@ -55,5 +55,7 @@ def main [generator_source: path] {
     # Includes byte-for-byte regeneration comparison, FFI-permission denial,
     # Path and pinned local-Git consumer linking/real-socket execution.
     run-checked nu -- scripts/test_blood_consumer.nu $generator
+    # Native Blood-owned sockets, actual process death and durable reopen.
+    run-checked nu -- scripts/test_blood_durable_restart.nu $generator
     print "Blood gate passed (Linux x86-64; no public-fetch or indexer claim)."
 }

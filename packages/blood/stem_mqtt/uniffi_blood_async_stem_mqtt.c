@@ -211,4 +211,4 @@ extern void ffi_mqtt_blood_facade_rust_future_poll_void(uint64_t, uniffi_blood_c
 int8_t uniffi_blood_wait_stem_mqtt_59(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_void); }
 
 extern void ffi_mqtt_blood_facade_rust_future_poll_rust_buffer(uint64_t, uniffi_blood_continuation, uint64_t);
-int8_t uniffi_blood_wait_stem_mqtt_92(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_rust_buffer); }
+int8_t uniffi_blood_wait_stem_mqtt_116(uint64_t future) { return uniffi_blood_wait(future, ffi_mqtt_blood_facade_rust_future_poll_rust_buffer); }

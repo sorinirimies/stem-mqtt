@@ -1,10 +1,10 @@
-# Foreign QoS 2: crash-durability design (not implemented)
+# Foreign QoS 2: experimental crash-durability design
 
-This is a proposed design and test plan, **not an implementation, release
-claim, storage specification, or assurance of MQTT conformance**. The existing
-`ExperimentalQos2Session` remains in-memory only. Its APIs and retirement
-contract are unchanged. Implementation and independent review must precede any
-claim of crash recovery.
+This design and test plan is **not a production release claim, a complete
+storage specification, or assurance of MQTT conformance**. An opt-in
+experimental durable API now exists; independent review and additional crash
+validation remain necessary. The existing `ExperimentalQos2Session` remains
+in-memory only, with unchanged APIs and retirement contract.
 
 A private, Linux-only append-only journal experiment exists in
 `foreign_qos2_journal.rs`; it is not wired to the session, not exposed to Blood,
@@ -34,14 +34,25 @@ rollback protection or a production storage guarantee. A separate private
 transitions and retaining delivery/outcome records until explicit model-level
 acknowledgements. A private `foreign_qos2_durable_wire.rs` prototype drives a
 restricted MQTT wire subset using caller-owned transport; none of these modules
-is exposed to application APIs or Blood. Private tests include scripted and
-project-broker process-restart cases, but do not establish power-loss safety,
+is directly exposed to applications; the separate opt-in facade wraps the
+prototype for Blood. Tests include scripted, native Blood and project-broker
+process-restart cases, but do not establish power-loss safety,
 complete interoperability or production crash durability. A read intent is
 committed before foreign input is issued, and unresolved input after restart
 requires explicit uncertainty handling. The wire prototype serializes writes
 behind outstanding foreign reads; its bounded MQTT 3.1.1 excess-input staging
 fences instead of dropping packets when full. MQTT 5 advertises a receive
-maximum. The append-only adapter reserves room for cleanup and offers a
+maximum and a maximum packet size. Raw peer input and staged (not yet admitted)
+frames are budgeted independently, so retained wire memory is bounded by twice
+the 256 KiB frame limit while one full frame can always be assembled and one
+full frame can wait for application acknowledgement. A retirement blocked by
+journal backpressure can be retried but never detaches early. An MQTT 5
+PUBLISH whose PUBREC was never observed is retransmitted with DUP only after
+the peer confirms the session is present; a negative PUBREC the peer sent but
+this process never read cannot be recovered, because MQTT 5 permits the peer to
+treat the retransmission as a new PUBLISH. The reported outcome is therefore
+the answer to the retransmission, never an invented success. The append-only
+adapter reserves room for cleanup and offers a
 validated read-only export for full legacy journals; it has no compaction and
 will eventually backpressure new work. These measures remain under review.
 

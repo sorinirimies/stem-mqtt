@@ -35,6 +35,10 @@ struct ReadmeDoctests;
 #[cfg(feature = "foreign-qos2")]
 pub mod foreign_qos2;
 
+/// Opt-in durable foreign QoS 2 interface; unsupported platforms fail explicitly.
+#[cfg(feature = "foreign-qos2")]
+pub mod durable_foreign_qos2;
+
 // Private durability reducer; not wired to storage, networking or FFI.
 #[cfg(feature = "foreign-qos2")]
 #[allow(dead_code)]

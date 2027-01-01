@@ -196,6 +196,103 @@ Blood-owned sockets across QoS 2 resume for both protocol versions; it does not
 establish full interoperability, arbitrary-thread FFI safety or production
 readiness. Independent integration review remains required.
 
+### Opt-in durable foreign QoS 2 session (experimental)
+
+`DurableQos2Session` is a **separate, explicit opt-in**, not a change to
+`ExperimentalQos2Session` or `BridgeClient`. The generated API has the same
+shape on supported build targets; construction, recovery and export return
+`DurableQos2Error::UnsupportedPlatform` outside Linux. This narrow QoS 2 subset
+still has no subscriptions, QoS 0/1 operations, keepalive, credentials, Will,
+retain or MQTT 5 message properties. It is not a full client and remains
+subject to independent protocol, storage and FFI review.
+
+* `create_new(path, config)` exclusively creates an absolute, direct final
+  path on verified healthy storage. It never replaces an existing path.
+  `recover_existing(path, config, storage_revalidated, old_io_quiesced)`
+  opens only an existing matching journal; both booleans must be true. They are
+  **caller attestations**, not tests performed by Rust. The pinned peer label
+  is an assertion, not broker or TLS authentication.
+* The deployment must prevent rollback, uncooperative writes and path
+  replacement, including symlink replacement during open. The parent must
+  already be durably linked and exclusively controlled; the final path must
+  not be a symlink. Journal files require owner read/write and no group/world
+  access. After an unclean exit or storage I/O error an operator must
+  independently remediate and revalidate the storage. Reading cached bytes or
+  syncing a new file descriptor does not prove that writeback EIO was repaired.
+* The caller must fence, close **and join** every old socket operation, task,
+  process, inherited descriptor and buffered write before affirming old-I/O
+  quiescence. Neither `acknowledge_retired` nor an attestation closes sockets
+  or proves this. After fork, child processes must promptly close inherited
+  journal descriptors; copied owners are PID-fenced and inherited descriptors
+  can retain advisory locks. These rules also apply after a crash.
+* `start_connect` and `next_write` return whole frames only after durable
+  intent; report completion only after all bytes are accepted, and report a
+  partial or ambiguous write as false. `begin_read` commits input intent
+  **before** foreign I/O may consume bytes; pair it with the original
+  generation and `complete_read`. Do not issue a write while a foreign read is
+  outstanding: `next_write` returns none until it completes. A zero-byte report
+  is valid only after the caller has actually joined the read and knows it
+  consumed no bytes; EOF and failure require retirement. Bound reads using
+  `input_remaining`. Deferred input and retired reads are never silently
+  treated as reconciled. A crash with an unresolved read fences recovery,
+  including a potentially lost negative PUBREC. An MQTT 5 PUBLISH that was
+  written but whose PUBREC was never observed is not fenced: it can only be
+  retransmitted with DUP after the peer confirms the session is present, and
+  the durable outcome is the peer's answer to that retransmission. If the peer
+  had already terminated the exchange with a negative PUBREC, MQTT 5 lets it
+  treat the retransmission as a new PUBLISH, so a rejection that was never
+  read cannot be reported; that earlier answer is lost, not the later outcome.
+  A lost session (`Session Present` false), an unresolved read or a rejected
+  retransmission is never resumed blindly.
+* `publish` takes a caller-selected, strictly increasing nonzero operation ID.
+  `snapshot` returns stable unacknowledged operation outcomes, delivery IDs,
+  held inbound messages, unresolved outbound operations, and operation/delivery
+  high-water IDs (zero before any are allocated). Choose future operation IDs
+  above the persisted high-water mark, including after outcomes are ACKed.
+  Snapshots can copy
+  sensitive topics and payloads and incur FFI memory outside logical budgets.
+  `acknowledge_delivery` and `acknowledge_outcome` durably acknowledge only the
+  named effect. Delivery is at least once until ACK. A lost or failed ACK return
+  has an uncertain outcome. Exactly-once external side effects require an
+  atomic application transaction or idempotency using the stable delivery ID.
+* `acknowledge_retired` succeeds only after the durable retirement record has
+  been committed; a retirement blocked by journal backpressure can be retried
+  but never detached early.
+* On failure call `begin_retirement`, stop and join foreign I/O, report all
+  registered completions, then `acknowledge_retired`. Unresolved input and
+  session loss require explicit uncertainty handling: inspect the snapshot,
+  `acknowledge_uncertain_input`, `recover_held` or `abandon_operation`, ACK the
+  resulting deliveries/outcomes and `reset_uncertain`. `UnknownEffect` may
+  include a remotely applied operation; it is not success or a rollback. A
+  lost CONNECT response and finite MQTT 5 expiry are conservatively fenced
+  where prior broker-bound state cannot safely be resumed.
+* The journal is limited to 128 MiB and 65,536 records and has **no
+  compaction**. Count and byte reserves backpressure new work to retain room
+  for crash fencing and explicit cleanup. Existing full journals may be
+  recoverable only through `DurableQos2Export.open`, which exposes a validated
+  locked read-only snapshot and cannot acknowledge or resume. `close` releases
+  the journal lock only after retirement; it does not close foreign sockets.
+  Wire input and individual output frames each have separate 256 KiB limits.
+  Raw peer input and not-yet-admitted staging are budgeted **independently**,
+  so one full permitted frame can always be assembled and, separately, one
+  full permitted frame can wait for application acknowledgement: retained
+  wire memory is bounded by 256 KiB + 256 KiB, excluding the journal, FFI,
+  allocator, TLS and kernel buffers. MQTT 5 advertises both a Receive Maximum
+  and a Maximum Packet Size of 256 KiB; a peer that outruns application
+  acknowledgement is fenced with a durable input-loss report rather than
+  silently dropped, and callers apply backpressure by not reading beyond
+  `input_remaining`. MQTT 3.1.1 cannot negotiate either limit and overflow
+  fails closed. None of these limits bounds foreign, FFI, allocator, TLS or
+  kernel memory.
+
+Linux x86-64 tests currently exercise real Blood-owned sockets against the
+project broker, including separate Blood processes killed after PUBLISH and
+after a registered read consumed PUBREC. A separate local scripted peer also
+covers a consumed but unreported negative PUBREC. They do not prove power-loss
+safety, Linux writeback-EIO repair, true fork behavior, all protocol cut points,
+arbitrary-thread FFI safety or production readiness. See the [design and
+remaining verification plan](../../docs/foreign-qos2-crash-durability-design.md).
+
 ### Experimental callback-free blocking transport bridge
 
 `BridgeClient` adapts the Rust blocking client to bytes supplied by the Blood

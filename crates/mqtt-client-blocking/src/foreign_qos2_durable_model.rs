@@ -316,6 +316,11 @@ impl DurableModel {
     pub(crate) fn is_fenced(&self) -> bool {
         self.fenced
     }
+    /// True once a retirement/crash boundary has been committed. The wire must
+    /// never report a detached transport while this is false.
+    pub(crate) fn is_detached(&self) -> bool {
+        self.connection == Connection::Detached
+    }
     pub(crate) fn input_uncertain(&self) -> bool {
         self.input_uncertain
     }
@@ -327,6 +332,19 @@ impl DurableModel {
     }
     pub(crate) fn outcomes(&self) -> &BTreeMap<u64, Outcome> {
         &self.outcomes
+    }
+    pub(crate) fn outbound_with_attempt(
+        &self,
+    ) -> impl Iterator<Item = (u64, u16, &str, &[u8], bool)> {
+        self.outbound.iter().map(|entry| {
+            (
+                entry.operation,
+                entry.packet,
+                entry.topic.as_str(),
+                entry.payload.as_slice(),
+                entry.publish_order.is_some(),
+            )
+        })
     }
     pub(crate) fn unsettled_outbound(&self) -> Vec<(u64, u16)> {
         self.outbound
@@ -345,6 +363,27 @@ impl DurableModel {
                 )
             })
         })
+    }
+    pub(crate) fn held_inbound_with_attempt(
+        &self,
+    ) -> impl Iterator<Item = (u16, u64, &str, &[u8], bool)> {
+        self.inbound.iter().filter_map(|entry| {
+            entry.message.as_ref().map(|(topic, payload)| {
+                (
+                    entry.packet,
+                    entry.delivery,
+                    topic.as_str(),
+                    payload.as_slice(),
+                    entry.pubrec_attempted,
+                )
+            })
+        })
+    }
+    pub(crate) fn last_operation_id(&self) -> u64 {
+        self.last_operation
+    }
+    pub(crate) fn last_delivery_id(&self) -> u64 {
+        self.last_delivery
     }
     pub(crate) fn held_inbound_packets(&self) -> Vec<u16> {
         self.inbound

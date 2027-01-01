@@ -596,10 +596,32 @@ mod tests {
     }
     // These are test assertions, not a demonstration of actual foreign-I/O
     // quiescence or storage remediation.
+    //
+    // `flock` belongs to the open file description and survives `fork` until
+    // the child execs or closes its copy. Another test in this binary may spawn
+    // a process exactly as a previous owner is dropped, so an immediate reopen
+    // can legitimately observe `Locked`. That is real behaviour a caller must
+    // retry, not corruption; retrying briefly keeps these reopen assertions
+    // deterministic, while genuine contention still fails and the journal has
+    // its own lock tests.
     fn recover(path: &Path) -> Result<DurableStore, StoreError> {
         recover_for(path, Version::V311)
     }
     fn recover_for(path: &Path, version: Version) -> Result<DurableStore, StoreError> {
+        // Retry the fork-inherited-lock window; see recover() above.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match recover_once(path, version) {
+                Err(StoreError::Journal(JournalError::Locked))
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
+    }
+    fn recover_once(path: &Path, version: Version) -> Result<DurableStore, StoreError> {
         DurableStore::recover(
             path,
             &config_for(version),
