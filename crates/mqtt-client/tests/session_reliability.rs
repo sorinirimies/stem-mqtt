@@ -283,7 +283,7 @@ async fn cancelled_new_session_authentication_cannot_revive_old_qos2() {
                     let _ = tx.send(());
                 }
                 if let Some(rx) = self.release.lock().unwrap().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                    let _ = rx.recv();
                 }
             }
             true
@@ -329,31 +329,33 @@ async fn cancelled_new_session_authentication_cannot_revive_old_qos2() {
         send(&mut s, v, auth_ack(false)).await;
         let _ = s.read_buf(&mut b).await;
         drop(s);
-        // The cancelled blocking verifier retains its slot until it returns.
-        // If a retry reaches CONNACK before that happens, accept another retry
-        // rather than depending on scheduler timing.
+        // A resumed CONNACK is refused before final verification, even while
+        // the cancelled verifier still owns its blocking-callback permit.
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut b = BytesMut::new();
+        assert!(matches!(recv(&mut s, &mut b, v).await, Packet::Connect(_)));
+        send(&mut s, v, auth_ack(true)).await;
+        assert!(attempt_rx.recv().await.unwrap());
+        drop(s);
+
+        // A fresh-session attempt can still encounter the retained permit.
+        // Retry only that specific error, and acknowledge each attempt before
+        // accepting the next one so broker and client cannot drift apart.
         for _ in 0..100 {
-            let (mut s, _) = timeout(Duration::from_secs(3), l.accept())
+            let (mut s, _) = timeout(Duration::from_secs(5), l.accept())
                 .await
-                .unwrap()
+                .expect("expected fresh-session attempt")
                 .unwrap();
             let mut b = BytesMut::new();
             assert!(matches!(recv(&mut s, &mut b, v).await, Packet::Connect(_)));
-            send(&mut s, v, auth_ack(true)).await;
-            let refused_uncertain = timeout(Duration::from_secs(5), attempt_rx.recv())
+            send(&mut s, v, auth_ack(false)).await;
+            if !timeout(Duration::from_secs(5), attempt_rx.recv())
                 .await
                 .expect("client must report the authentication outcome")
-                .expect("client outcome channel must remain open");
-            if !refused_uncertain {
+                .expect("client outcome channel must remain open")
+            {
                 continue;
             }
-            drop(s);
-            // Only a verified fresh session may replace the retained payload.
-            let (mut s, _) = l.accept().await.unwrap();
-            let mut b = BytesMut::new();
-            assert!(matches!(recv(&mut s, &mut b, v).await, Packet::Connect(_)));
-            send(&mut s, v, auth_ack(false)).await;
-            assert!(attempt_rx.recv().await.unwrap());
             send(&mut s, v, Packet::PubRel(SimpleAck::success(7))).await;
             assert!(matches!(recv(&mut s, &mut b, v).await, Packet::PubComp(_)));
             return;
@@ -389,13 +391,24 @@ async fn cancelled_new_session_authentication_cannot_revive_old_qos2() {
         .unwrap()
         .unwrap();
     client.disconnect().await.unwrap();
-    let _ = release_tx.send(());
     assert!(second.await.unwrap().is_err());
+    assert!(matches!(
+        client.connect().await,
+        Err(mqtt_client::MqttError::Session(message)) if message.contains("uncertain")
+    ));
+    attempt_tx.send(true).unwrap();
+    assert!(matches!(
+        client.connect().await,
+        Err(mqtt_client::MqttError::ConnectionRefused(message))
+            if message.contains("previous authentication callback is still running")
+    ));
+    attempt_tx.send(false).unwrap();
+    release_tx.send(()).unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             match client.connect().await {
-                Err(mqtt_client::MqttError::Session(message)) => {
-                    assert!(message.contains("uncertain"));
+                Ok(result) => {
+                    assert!(!result.session_present);
                     attempt_tx.send(true).unwrap();
                     break;
                 }
@@ -405,15 +418,12 @@ async fn cancelled_new_session_authentication_cannot_revive_old_qos2() {
                     attempt_tx.send(false).unwrap();
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                Err(error) => panic!("unexpected reconnect failure: {error}"),
-                Ok(_) => panic!("unverified fresh CONNACK must not permit silent resume"),
+                Err(error) => panic!("unexpected fresh-session failure: {error}"),
             }
         }
     })
     .await
-    .unwrap();
-    assert!(!client.connect().await.unwrap().session_present);
-    attempt_tx.send(true).unwrap();
+    .expect("callback slot must eventually become available");
     peer.await.unwrap();
     assert!(
         client.next_message(100).await.is_none(),
