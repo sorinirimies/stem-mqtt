@@ -1,0 +1,124 @@
+# Foreign QoS 2: crash-durability design (not implemented)
+
+This is a proposed design and test plan, **not an implementation, release
+claim, storage specification, or assurance of MQTT conformance**. The existing
+`ExperimentalQos2Session` remains in-memory only. Its APIs and retirement
+contract are unchanged. Implementation and independent review must precede any
+claim of crash recovery.
+
+## Objective and limits
+
+Add a separate opt-in session with durable protocol state and explicit
+application acknowledgement, without changing the existing session. The
+foreign caller still owns networking, TLS and endpoint authentication. It must
+fence, close and join old foreign I/O; after process death the deployment must
+also ensure no surviving process, task, inherited descriptor or buffered write
+can use the old transport. A storage lock does not prove socket quiescence. A
+caller-supplied peer label does not authenticate a broker.
+
+Application delivery is **at least once until application acknowledgement**:
+a crash after delivery but before the acknowledgement is durably committed can
+redeliver. Exactly-once external side effects require the application to make
+its effect and acknowledgement part of one atomic transaction, or to make the
+effect idempotent using the stable delivery ID. An acknowledgement does not
+undo an effect, prove broker behavior, or make unrelated application storage
+transactional.
+
+## Proposed persistence boundary
+
+The new mode needs a single serialized state owner and an exclusive storage
+owner for a session, held across recovery and all later I/O. No network write,
+application admission, operation outcome, delivery, acknowledgement success,
+or successful reset may be exposed before the corresponding state transition
+is committed durably. In particular:
+
+* Persist outbound admission and a stable operation ID before returning it.
+  Before exposing a PUBLISH or PUBREL write, commit its attempt and replay
+  order. Persist terminal outcomes until explicitly acknowledged or otherwise
+  durably consumed under a specified application contract; do not silently
+  remove an outcome because a transient event was polled.
+* Persist an inbound PUBLISH and deduplication state before exposing PUBREC;
+  persist receipt of PUBREL, a stable delivery ID, and the delivery contents
+  before exposing either delivery or PUBCOMP. Keep unacknowledged deliveries
+  across restart and ID reuse; persist explicit application acknowledgement
+  before reporting it successful. Repeated polls must identify the same
+  unacknowledged delivery, not create new ones.
+* Commit CONNECT issuance before exposing its bytes. If a process stops after
+  issuance but before a successful CONNACK is durably reconciled, the broker
+  might have created a fresh session and lost the response. A later Session
+  Present can refer to that fresh session. Fence unresolved exchanges and
+  require explicit unknown-effect recovery/reset; never send old PUBREL on
+  that basis. A failed, partial or unreported write is also ambiguous.
+* Commit all other protocol transitions that affect retransmission, packet ID
+  ownership, duplicate detection or externally visible outcomes before
+  allowing the next dependent write. A completed disk record whose return was
+  lost can represent an operation that did not actually run; its recovery
+  semantics must therefore be conservative, never a false success.
+* Storage errors, resource exhaustion, corrupt or unrecognized state, and
+  uncertain commit outcomes fence new I/O and prevent acknowledgement of
+  success. Do not recover by silently starting a new empty session. Explicit
+  reset must preserve or return unresolved inbound and outbound effects.
+
+Neither generation numbers, owner-bound I/O tickets, `Instant`, raw socket
+handles, nor pointers are portable across a process restart. A restored session
+needs freshly allocated process-local capabilities, stable persisted operation
+and delivery IDs, and a validated mapping between them. MQTT packet IDs are
+not application delivery IDs. Restore must validate all sizes, counts, stages,
+IDs, ordering and protocol/version/identity invariants before accepting work.
+Unknown schema versions and impossible states fail closed.
+
+## Storage contract to implement and review
+
+A candidate first implementation may restrict support to a documented local
+filesystem and use exclusive operating-system locking plus durable atomic
+commits. The contract must specify supported operating systems and filesystems,
+file creation and directory synchronization, commit ordering, torn or partial
+writes, fsync failures, power loss, lock lifetime and post-error behavior.
+Storage must be bounded, including any log and temporary copy; a full store
+must apply backpressure or fence, not drop unresolved data. Compaction must
+preserve atomicity and cannot discard unacknowledged events. Paths and files
+must be protected by the deploying application; advisory locks do not prevent
+uncooperative writers or path replacement.
+
+The durability guarantee is conditional on the storage stack truthfully
+honoring its flush/atomicity contract. Recovery must reject observable
+corruption, truncation and invalid records. No ordinary on-disk checksum or
+sequence number can by itself detect replacement with an older valid snapshot;
+rollback prevention needs a separate trusted monotonic anchor, or a documented
+assumption that storage is not rolled back. Do not advertise rollback, malicious
+modification, or total-memory protection without independently implementing and
+verifying it. Payload confidentiality and secure deletion are separate concerns.
+
+Session expiry is also not solved by persisting `Instant`: finite MQTT 5
+expiry across process or machine restart needs a conservative policy with an
+explicit trusted-time assumption, or must require unknown-effect recovery
+rather than resuming. Session Present is necessary for replay but is not proof
+of endpoint identity, exclusive client-ID ownership or absence of an
+intervening unobserved CONNECT. MQTT 3.1.1 cannot use a successful PUBCOMP for
+an unknown packet ID as proof that an old exchange survived session loss.
+
+## Required validation before exposure
+
+1. Deterministic fault injection at every durable-commit and external-output
+   boundary, including commits that succeed but whose return is lost, torn
+   writes, fsync failures, corrupt/oversized/version-mismatched state, store
+   exhaustion and lock contention. Prove rejected/corrupt state never becomes
+   an empty successful session. Exercise recovery and compaction repeatedly.
+2. Restart at each outbound PUBLISH/PUBREC/PUBREL/PUBCOMP cut point and inbound
+   PUBLISH/PUBREC/PUBREL/PUBCOMP cut point for both MQTT versions, including
+   duplicate packets, packet-ID reuse, uncertain writes, delayed completions,
+   session loss, expiry, fresh CONNACK loss followed by Session Present, and
+   retained messages after session expiry. Assert ordering and unknown-effect
+   reporting; do not infer delivery from an ambiguous ACK.
+3. Restart before and after each application delivery and application ACK,
+   including app-side effects committed before ACK. Verify stable delivery IDs,
+   intentional redelivery, durable ACKs, resource bounds, and no loss of
+   unacknowledged messages or operation outcomes.
+4. Exercise a genuine Blood-owned socket and actual broker across process
+   restarts, not merely a Rust mock or in-process object reconstruction. Also
+   test clean lock release after process death, competing owners and the
+   configured storage error cases. Verify generated bindings, package consumer,
+   pinned compiler and supported host targets.
+5. Independently review the model, serialization, storage ordering, FFI
+   retirement assumptions, implementation, tests and documented limits before
+   integration, release or production claims.
