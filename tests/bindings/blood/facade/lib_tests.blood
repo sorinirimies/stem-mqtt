@@ -1109,10 +1109,31 @@ priv fn close_bridge_quiet(move client: Object_BridgeClient) needs { UniffiFfi }
     let _ignored = try close_BridgeClient(move client)
 }
 
-priv fn drive_bridge(client: Object_BridgeClient, sock: std.os.Fd, mut poll: std.sys.Poller) -> Enum_BridgeResult needs { std.sys.Net, std.sys.Poll, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_FacadeError } {
+// An input error can precede publication of the worker's terminal result.
+// Wait for that result on an empty poller, rather than spinning on a readable
+// or closed socket. Keep the driver's original operation assertions intact.
+priv fn await_bridge_terminal(client: Object_BridgeClient) -> Enum_BridgeResult needs { std.sys.Poll, std.sys.Stdio, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_FacadeError } {
+    let idle = std.sys.Poll.open()?
+    defer close_codec_poll_quiet(mut idle)
+    let events = Vec.new<std.sys.PollEvent>()
+    for _ in 0..5000u64 {
+        if f_BridgeClient_poll_result(client)? is .Some(result) {
+            if result is .V_Failed { f_0: message } { std.sys.Stdio.eprintln("bridge operation failed: $message") }
+            return result
+        }
+        std.sys.Poll.wait(mut idle, mut events, .Some(1000000u64))?
+    }
+    assert(false)
+    .V_Failed { f_0: "bridge terminal result timed out" }
+}
+
+priv fn drive_bridge(client: Object_BridgeClient, sock: std.os.Fd, mut poll: std.sys.Poller) -> Enum_BridgeResult needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, UniffiFfi, UniffiBloodCopy } fails { std.sys.IoError, UniffiError, Error_FacadeError } {
     let events = Vec.new<std.sys.PollEvent>()
     for _ in 0..10000u64 {
-        if f_BridgeClient_poll_result(client)? is .Some(result) { return result }
+        if f_BridgeClient_poll_result(client)? is .Some(result) {
+            if result is .V_Failed { f_0: message } { std.sys.Stdio.eprintln("bridge operation failed: $message") }
+            return result
+        }
         if f_BridgeClient_take_write(client)? is .Some(write) {
             let count = if write.f_bytes.len() > 4096 { 4096u64 } else if write.f_bytes.len() > 1024 { write.f_bytes.len() } else if write.f_bytes.len() < 7 { write.f_bytes.len() } else { 7u64 }
             let partial = Vec.new<u8>()
@@ -1125,10 +1146,7 @@ priv fn drive_bridge(client: Object_BridgeClient, sock: std.os.Fd, mut poll: std
                 Error_FacadeError { value: _ } => .None
                 UniffiError { .. } => .None
             }
-            let .Some(room) = available else {
-                if f_BridgeClient_poll_result(client)? is .Some(result) { return result }
-                assert(false); return .V_Failed { f_0: "bridge closed without result" }
-            }
+            let .Some(room) = available else { return await_bridge_terminal(client)? }
             if room == 0 { continue }
             let limit = if room < 4096 { room.to_u64() } else { 4096u64 }
             let input = std.bytes.Bytes.with_capacity(limit)
@@ -1138,10 +1156,7 @@ priv fn drive_bridge(client: Object_BridgeClient, sock: std.os.Fd, mut poll: std
                     Error_FacadeError { value: _ } => false
                     UniffiError { .. } => false
                 }
-                if !ok {
-                    if f_BridgeClient_poll_result(client)? is .Some(result) { return result }
-                    assert(false)
-                }
+                if !ok { return await_bridge_terminal(client)? }
             } else {
                 let bytes = Vec.new<u8>()
                 for b in input.view_of() { bytes.push(b) }
@@ -1149,10 +1164,7 @@ priv fn drive_bridge(client: Object_BridgeClient, sock: std.os.Fd, mut poll: std
                     Error_FacadeError { value: _ } => false
                     UniffiError { .. } => false
                 }
-                if !ok {
-                    if f_BridgeClient_poll_result(client)? is .Some(result) { return result }
-                    assert(false)
-                }
+                if !ok { return await_bridge_terminal(client)? }
             }
         }
     }
@@ -1236,6 +1248,29 @@ priv fn await_bridge_result(client: Object_BridgeClient, mut poll: std.sys.Polle
         std.sys.Poll.wait(mut poll, mut events, .Some(1000000u64))?
     }
     .None
+}
+
+test "custom transport bridge waits for a terminal write-timeout result" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy } {
+        let options = f_bridge_options("blood-terminal-result", false)?
+        options.f_write_timeout_ms = 20u32
+        let bridge = f_BridgeClient_new(options)?
+        defer close_bridge_quiet(move bridge)
+        let poll = std.sys.Poll.open()?
+        defer close_codec_poll_quiet(mut poll)
+        f_BridgeClient_start_connect(bridge)?
+        let .Some(_write) = await_bridge_write(bridge, mut poll)? else { assert(false); return }
+        let events = Vec.new<std.sys.PollEvent>()
+        std.sys.Poll.wait(mut poll, mut events, .Some(100000000u64))?
+        // Observe the expired request even if the worker has not run yet.
+        assert(f_BridgeClient_take_write(bridge)? is .None)
+        let rejected = try { f_BridgeClient_input_remaining(bridge)?; false } catch {
+            Error_FacadeError { value: _ } => true
+            UniffiError { .. } => false
+        }
+        assert(rejected)
+        assert(await_bridge_terminal(bridge)? is .V_Failed)
+    }
 }
 
 test "custom transport bridge drains acknowledged messages after overflow" {
