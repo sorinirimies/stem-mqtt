@@ -759,9 +759,9 @@ async fn last_will_is_published_on_ungraceful_disconnect() {
 async fn offline_session_resumes_and_flushes_queued_messages() {
     let (broker, port) = start_broker(|_| {}).await;
 
-    // First connection: clean_start = false, so the broker must keep this
-    // session (subscriptions + an offline queue) after we disconnect.
-    let mut opts = ConnectOptions::new("127.0.0.1", port, "persist-me", MqttVersion::V5);
+    // MQTT 3.1.1 clean_start=false retains the session and offline queue.
+    // MQTT 5 persistence is exercised separately with explicit expiry.
+    let mut opts = ConnectOptions::new("127.0.0.1", port, "persist-me", MqttVersion::V311);
     opts.clean_start = false;
     let first = MqttClient::new(opts.clone());
     let result = first.connect().await.unwrap();
@@ -953,6 +953,38 @@ impl RawClient {
             other => panic!("expected CONNACK, got {other:?}"),
         };
         (me, present)
+    }
+
+    async fn connect_properties(
+        port: u16,
+        client_id: &str,
+        clean_start: bool,
+        properties: Properties,
+    ) -> (Self, mqtt_client::protocol::connect::ConnAckPacket) {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut me = RawClient {
+            stream,
+            buf: bytes::BytesMut::new(),
+            version: MqttVersion::V5,
+        };
+        me.send(Packet::Connect(ConnectPacket {
+            version: MqttVersion::V5,
+            client_id: client_id.to_string(),
+            clean_start,
+            keep_alive: 30,
+            username: None,
+            password: None,
+            will: None,
+            properties,
+        }))
+        .await;
+        let Packet::ConnAck(ack) = me.read_packet().await else {
+            panic!("expected CONNACK")
+        };
+        assert!(ack.reason_code.is_success());
+        (me, ack)
     }
 
     async fn send(&mut self, packet: Packet) {
@@ -1362,6 +1394,395 @@ async fn mqtt5_qos2_publish_waits_for_resume_before_dup_replay() {
         ))
         .await;
     publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+fn expiry_property(seconds: u32) -> Properties {
+    let mut properties = Properties::new();
+    properties.push(mqtt_client::protocol::properties::Property::SessionExpiryInterval(seconds));
+    properties
+}
+
+#[tokio::test]
+async fn mqtt5_absent_expiry_discards_session_even_when_clean_start_is_false() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut client, ack) =
+        RawClient::connect_properties(port, "expiry-absent", false, Properties::new()).await;
+    assert!(!ack.session_present);
+    client
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/absent", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(client.read_packet().await, Packet::SubAck(_)));
+    // Take over immediately even if old connection teardown has not yet run.
+    let (_next, ack) =
+        RawClient::connect_properties(port, "expiry-absent", false, expiry_property(60)).await;
+    assert!(
+        !ack.session_present,
+        "absent expiry means zero even on takeover"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_clean_start_with_nonzero_expiry_creates_a_resumable_session() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut first, ack) =
+        RawClient::connect_properties(port, "expiry-fresh", true, expiry_property(60)).await;
+    assert!(!ack.session_present);
+    first
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/fresh", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(first.read_packet().await, Packet::SubAck(_)));
+    drop(first);
+    let (_next, ack) =
+        RawClient::connect_properties(port, "expiry-fresh", false, expiry_property(60)).await;
+    assert!(
+        ack.session_present,
+        "clean start creates a fresh session that persists when expiry is nonzero"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_broker_announces_expiry_cap_and_refuses_expired_replay_before_sweep() {
+    use mqtt_client::protocol::properties::Property;
+    let (broker, port) = start_broker(|c| {
+        c.session_expiry_secs = 1;
+        c.redelivery_interval_secs = 10;
+    })
+    .await;
+    let (mut first, ack) =
+        RawClient::connect_properties(port, "expiry-capped", false, expiry_property(60)).await;
+    assert!(
+        ack.properties
+            .0
+            .iter()
+            .any(|property| matches!(property, Property::SessionExpiryInterval(1)))
+    );
+    first
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/capped", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(first.read_packet().await, Packet::SubAck(_)));
+    let publisher = client(port, "expiry-capped-pub");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "expiry/capped".into(),
+            b"pending".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(first.read_packet().await, Packet::Publish(_)));
+    first.send(Packet::Disconnect(Default::default())).await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), first.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    publisher
+        .publish(
+            "expiry/capped".into(),
+            b"offline".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (mut next, ack) =
+        RawClient::connect_properties(port, "expiry-capped", false, expiry_property(60)).await;
+    assert!(
+        !ack.session_present,
+        "expired session must not resume before the periodic sweep"
+    );
+    next.send(Packet::PingReq).await;
+    assert!(
+        matches!(next.read_packet().await, Packet::PingResp),
+        "expired pending and queued PUBLISH must not replay"
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_explicit_expiry_retains_offline_queued_publication() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut subscriber, _) =
+        RawClient::connect_properties(port, "expiry-queue", true, expiry_property(60)).await;
+    subscriber
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/queue", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(subscriber.read_packet().await, Packet::SubAck(_)));
+    subscriber
+        .send(Packet::Disconnect(Default::default()))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), subscriber.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let publisher = client(port, "expiry-queue-pub");
+    publisher.connect().await.unwrap();
+    publisher
+        .publish(
+            "expiry/queue".into(),
+            b"queued".to_vec(),
+            QoS::AtLeastOnce,
+            false,
+        )
+        .await
+        .unwrap();
+    let (mut resumed, ack) =
+        RawClient::connect_properties(port, "expiry-queue", false, expiry_property(0)).await;
+    assert!(
+        ack.session_present,
+        "new zero expiry still resumes a previously persistent session"
+    );
+    assert!(
+        matches!(resumed.read_packet().await, Packet::Publish(p) if p.payload.as_ref() == b"queued")
+    );
+    resumed.send(Packet::Disconnect(Default::default())).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), resumed.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let (_fresh, ack) =
+        RawClient::connect_properties(port, "expiry-queue", false, expiry_property(60)).await;
+    assert!(
+        !ack.session_present,
+        "new zero expiry applies after this connection ends"
+    );
+    publisher.disconnect().await.unwrap();
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_can_set_expiry_zero_and_discard_session() {
+    let (broker, port) = start_broker(|_| {}).await;
+    let (mut client, _) =
+        RawClient::connect_properties(port, "expiry-disconnect-zero", false, expiry_property(60))
+            .await;
+    client
+        .send(Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            filters: vec![SubscribeFilter::new("expiry/override", QoS::AtLeastOnce)],
+            properties: Properties::new(),
+        }))
+        .await;
+    assert!(matches!(client.read_packet().await, Packet::SubAck(_)));
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties: expiry_property(0),
+            },
+        ))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let (_next, ack) =
+        RawClient::connect_properties(port, "expiry-disconnect-zero", false, expiry_property(60))
+            .await;
+    assert!(!ack.session_present);
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_expiry_override_is_checked_before_resume() {
+    let (broker, port) = start_broker(|c| c.redelivery_interval_secs = 10).await;
+    let (mut client, _) =
+        RawClient::connect_properties(port, "expiry-disconnect-short", false, expiry_property(60))
+            .await;
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties: expiry_property(1),
+            },
+        ))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (_next, ack) =
+        RawClient::connect_properties(port, "expiry-disconnect-short", false, expiry_property(60))
+            .await;
+    assert!(!ack.session_present);
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_expiry_increase_within_broker_cap_is_honored() {
+    let (broker, port) = start_broker(|c| {
+        c.session_expiry_secs = 4;
+        c.redelivery_interval_secs = 10;
+    })
+    .await;
+    let (mut client, _) =
+        RawClient::connect_properties(port, "expiry-increase", false, expiry_property(1)).await;
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties: expiry_property(4),
+            },
+        ))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "valid DISCONNECT gets no server DISCONNECT"
+    );
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (_resumed, ack) =
+        RawClient::connect_properties(port, "expiry-increase", false, expiry_property(4)).await;
+    assert!(
+        ack.session_present,
+        "a valid increase below the cap extends retention"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_expiry_above_cap_is_valid_but_expires_at_cap() {
+    let (broker, port) = start_broker(|c| {
+        c.session_expiry_secs = 1;
+        c.redelivery_interval_secs = 10;
+    })
+    .await;
+    let (mut client, _) =
+        RawClient::connect_properties(port, "expiry-override-capped", false, expiry_property(1))
+            .await;
+    client
+        .send(Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0,
+                properties: expiry_property(60),
+            },
+        ))
+        .await;
+    let mut eof = [0; 1];
+    assert_eq!(
+        timeout(Duration::from_secs(2), client.stream.read(&mut eof))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "larger override is valid and must not trigger a server DISCONNECT"
+    );
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (_resumed, ack) =
+        RawClient::connect_properties(port, "expiry-override-capped", false, expiry_property(60))
+            .await;
+    assert!(
+        !ack.session_present,
+        "broker resource cap applies to DISCONNECT override"
+    );
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_rejects_duplicate_or_invalid_disconnect_expiry() {
+    use mqtt_client::protocol::properties::Property;
+    let (broker, port) = start_broker(|_| {}).await;
+    for (name, connect_expiry, values) in [
+        ("expiry-invalid-zero", 0, vec![1]),
+        ("expiry-invalid-duplicate", 60, vec![1, 2]),
+    ] {
+        let (mut client, _) =
+            RawClient::connect_properties(port, name, false, expiry_property(connect_expiry)).await;
+        let mut properties = Properties::new();
+        for value in values {
+            properties.push(Property::SessionExpiryInterval(value));
+        }
+        client
+            .send(Packet::Disconnect(
+                mqtt_client::protocol::packet::DisconnectPacket {
+                    reason_code: 0,
+                    properties,
+                },
+            ))
+            .await;
+        assert!(
+            matches!(client.read_packet().await, Packet::Disconnect(d) if d.reason_code == 0x82),
+            "invalid DISCONNECT should report Protocol Error"
+        );
+    }
+    broker.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mqtt5_rejects_duplicate_connect_expiry() {
+    use mqtt_client::protocol::properties::Property;
+    let (broker, port) = start_broker(|_| {}).await;
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut client = RawClient {
+        stream,
+        buf: bytes::BytesMut::new(),
+        version: MqttVersion::V5,
+    };
+    let mut properties = expiry_property(60);
+    properties.push(Property::SessionExpiryInterval(10));
+    client
+        .send(Packet::Connect(ConnectPacket {
+            version: MqttVersion::V5,
+            client_id: "expiry-duplicate".into(),
+            clean_start: false,
+            keep_alive: 30,
+            username: None,
+            password: None,
+            will: None,
+            properties,
+        }))
+        .await;
+    assert!(
+        matches!(client.read_packet().await, Packet::ConnAck(ack) if ack.reason_code.0 == 0x82)
+    );
     broker.stop().await.unwrap();
 }
 
@@ -2169,7 +2590,7 @@ async fn offline_sessions_expire() {
     })
     .await;
 
-    let mut opts = ConnectOptions::new("127.0.0.1", port, "forgetful", MqttVersion::V5);
+    let mut opts = ConnectOptions::new("127.0.0.1", port, "forgetful", MqttVersion::V311);
     opts.clean_start = false;
     let first = MqttClient::new(opts.clone());
     first.connect().await.unwrap();

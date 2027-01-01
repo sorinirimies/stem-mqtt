@@ -92,10 +92,8 @@ dropped instead of evicting its already-admitted front. A single queued message 
 closes each resume attempt because no acknowledgement can make it fit. A clean
 session, offline-session
 expiry, explicit broker shutdown, or process crash may discard state; there is
-no crash durability or unconditional delivery guarantee. Existing broker
-session-lifetime configuration is not complete per-client MQTT 5 session-expiry
-negotiation. These bounds and behavior are not a full MQTT conformance or
-security proof.
+no crash durability or unconditional delivery guarantee. These bounds and
+behavior are not a full MQTT conformance or security proof.
 
 ## Running the CLI binary
 
@@ -198,7 +196,25 @@ All of these are fields on `MqttBrokerConfig` (and CLI flags on `mqtt-broker`):
 | `max_outbound_queue` / `--max-outbound-queue` | 4096 | Packets queued per client socket; a slow consumer past this has further deliveries dropped (QoS 1/2 are retried) instead of growing memory without bound. |
 | `max_clients` / `--max-clients` | unlimited | Checked atomically; a client taking over its own session doesn't count against it. |
 | `redelivery_interval_secs` | 5 | MQTT 3.1.1 timed resend interval for unacked QoS 1/2 deliveries; also controls the offline-expiry sweep. MQTT 5 retries only on session resume. |
-| `session_expiry_secs` | 0 (never) | Discard persistent (`clean_start = false`) sessions — with their subscriptions and queued messages — that stay offline this long, so clients that never return can't leak memory. |
+| `session_expiry_secs` | 0 (no broker cap) | Administrative offline-session lifetime cap. MQTT 3.1.1 persistent sessions otherwise remain indefinitely; MQTT 5 uses its negotiated per-connection expiry, including the default zero when absent. |
+
+MQTT 5 Clean Start selects whether to resume an existing session, independently
+of how long the new session survives disconnect. The client's Session Expiry
+Interval defaults to zero when absent; a fresh session with Clean Start and a
+nonzero interval can persist. The broker announces a capped CONNECT interval
+in CONNACK and honors valid DISCONNECT expiry overrides subject to the broker
+cap. A valid DISCONNECT override above that cap is not a protocol error, but
+this broker enforces the cap and can therefore expire the session earlier than
+the client's requested override. MQTT 5 forbids communicating a replacement
+expiry in a server DISCONNECT, so the client receives no new cap notification
+for that override. This is an administrative resource policy and an MQTT 5
+session-lifetime conformance limitation, not a rejection of invalid input.
+Expiry is checked on reconnect as well as by the periodic sweep, so an
+expired session and its pending or queued messages cannot be replayed. The
+current async Rust client, Blood facade and ordinary blocking client do not
+expose a nonzero MQTT 5 expiry option; their MQTT 5 sessions therefore expire
+at disconnect unless they provide the property through another API. This is a
+compatibility change from the previous broker's implicit persistence.
 
 Behaviour worth knowing: `start()` is all-or-nothing and serialised; `stop()` closes live
 connections (without publishing Last Wills) and keeps persistent sessions; dropping a broker stops

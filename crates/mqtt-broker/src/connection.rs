@@ -94,17 +94,39 @@ pub(crate) async fn handle_connection<S>(
 
     let version = connect.version;
     let mut receive_maximum = None;
+    let mut requested_expiry = None;
     if version.is_v5() {
         for property in &connect.properties.0 {
-            if let Property::ReceiveMaximum(value) = property
-                && (*value == 0 || receive_maximum.replace(*value).is_some())
-            {
+            let invalid = match property {
+                Property::ReceiveMaximum(value) => {
+                    *value == 0 || receive_maximum.replace(*value).is_some()
+                }
+                Property::SessionExpiryInterval(value) => {
+                    requested_expiry.replace(*value).is_some()
+                }
+                _ => false,
+            };
+            if invalid {
                 reject(&mut writer, version, ConnectReasonCode(0x82)).await;
                 return;
             }
         }
     }
     let receive_maximum = receive_maximum.unwrap_or(u16::MAX);
+    let requested_expiry = requested_expiry.unwrap_or(0);
+    let cap = state.config.session_expiry_secs;
+    let effective_expiry = if cap != 0 {
+        requested_expiry.min(cap)
+    } else {
+        requested_expiry
+    };
+    let session_expiry = if version.is_v5() {
+        (effective_expiry != u32::MAX).then(|| Duration::from_secs(u64::from(effective_expiry)))
+    } else if connect.clean_start {
+        Some(Duration::ZERO)
+    } else {
+        state.config.session_expiry()
+    };
 
     // MQTT-3.1.3-2: the will topic is a Topic Name — never a wildcard
     // filter. Unchecked, it would be published (and retained) verbatim.
@@ -330,6 +352,7 @@ pub(crate) async fn handle_connection<S>(
                 version,
                 clean_start: connect.clean_start,
                 receive_maximum,
+                session_expiry,
                 will: connect.will.clone(),
                 max_queued: state.config.max_queued_per_client as usize,
                 max_clients: state.config.max_clients,
@@ -367,6 +390,9 @@ pub(crate) async fn handle_connection<S>(
         let _ = writer.shutdown().await;
     });
 
+    if version.is_v5() && effective_expiry != requested_expiry {
+        connack_properties.push(Property::SessionExpiryInterval(effective_expiry));
+    }
     let connack = Packet::ConnAck(ConnAckPacket {
         session_present: attached.session_present,
         reason_code: ConnectReasonCode::SUCCESS,
@@ -404,6 +430,7 @@ pub(crate) async fn handle_connection<S>(
     let keep_alive = connect.keep_alive;
     let disconnect_reason: String;
     let mut graceful = false;
+    let mut protocol_error = false;
 
     loop {
         let result = tokio::select! {
@@ -434,10 +461,17 @@ pub(crate) async fn handle_connection<S>(
         let metadata = packet_metadata(&packet);
         let retained_bytes =
             policy_retained_bytes(packet_bytes, &buf, transport_reservation, metadata);
-        if matches!(packet, Packet::Disconnect(_)) {
-            graceful = true;
-            disconnect_reason = "client disconnected".into();
-            handle_packet(&context, packet, retained_bytes).await;
+        if let Packet::Disconnect(ref disconnect) = packet {
+            let publish_will = version.is_v5() && disconnect.reason_code == 0x04;
+            let valid = handle_packet(&context, packet, retained_bytes).await;
+            graceful = valid && !publish_will;
+            protocol_error = !valid && version.is_v5();
+            disconnect_reason = if valid {
+                "client disconnected"
+            } else {
+                "invalid DISCONNECT"
+            }
+            .into();
             break;
         }
         // Only queued-policy operations can suspend awaiting a decision.
@@ -484,6 +518,21 @@ pub(crate) async fn handle_connection<S>(
     }
 
     replay_task.0.abort();
+    let may_report_error = protocol_error
+        && context
+            .commit(|| state.sessions.fail_delivery_for(&client_id, conn_id))
+            .is_some();
+    if may_report_error
+        && outbound.send_packet(&Packet::Disconnect(
+            mqtt_client::protocol::packet::DisconnectPacket {
+                reason_code: 0x82,
+                properties: Properties::new(),
+            },
+        ))
+    {
+        // Best effort: never let a stalled peer hold shutdown indefinitely.
+        let _ = tokio::time::timeout(Duration::from_secs(1), outbound.wait_empty()).await;
+    }
     writer_task.abort();
     state.detach_session(&client_id, conn_id, epoch, graceful);
     state
@@ -1079,11 +1128,28 @@ async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_byt
             ctx.outbound.send_packet(&Packet::PingResp);
             true
         }
-        Packet::Disconnect(_) => ctx
-            .commit(|| {
-                ctx.state.sessions.discard_will(ctx.client_id);
+        Packet::Disconnect(disconnect) => {
+            let mut expiry = None;
+            if ctx.outbound.is_v5() {
+                for property in &disconnect.properties.0 {
+                    if let Property::SessionExpiryInterval(value) = property
+                        && expiry.replace(*value).is_some()
+                    {
+                        return false;
+                    }
+                }
+            }
+            ctx.commit(|| {
+                ctx.state.sessions.apply_disconnect(
+                    ctx.client_id,
+                    ctx.conn_id,
+                    expiry,
+                    ctx.state.config.session_expiry_secs,
+                    disconnect.reason_code != 0x04,
+                )
             })
-            .is_some(),
+            .unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -1475,6 +1541,7 @@ mod tests {
                 version: MqttVersion::V311,
                 clean_start: true,
                 receive_maximum: u16::MAX,
+                session_expiry: None,
                 will: None,
                 max_queued: 10,
                 max_clients: 0,
@@ -1590,6 +1657,7 @@ mod tests {
                 version: MqttVersion::V5,
                 clean_start: false,
                 receive_maximum: u16::MAX,
+                session_expiry: None,
                 will: None,
                 max_queued: 10,
                 max_clients: 0,
@@ -1649,6 +1717,7 @@ mod tests {
                 version: MqttVersion::V5,
                 clean_start: false,
                 receive_maximum: u16::MAX,
+                session_expiry: None,
                 will: None,
                 max_queued: 10,
                 max_clients: 0,
@@ -1942,6 +2011,7 @@ mod tests {
                     version: MqttVersion::V5,
                     clean_start: false,
                     receive_maximum: u16::MAX,
+                    session_expiry: None,
                     will,
                     max_queued: 0,
                     max_clients: 0,

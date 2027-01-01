@@ -45,6 +45,8 @@ pub struct AttachRequest {
     pub clean_start: bool,
     /// MQTT 5 client's nonzero Receive Maximum (ignored for 3.1.1).
     pub receive_maximum: u16,
+    /// Effective post-disconnect session lifetime; None means no expiry.
+    pub session_expiry: Option<Duration>,
     pub will: Option<Will>,
     /// Per-session offline queue cap (`0` = unlimited).
     pub max_queued: usize,
@@ -102,7 +104,7 @@ pub(crate) enum ReplayStep {
 }
 
 /// Registry of every client session the broker currently knows about,
-/// whether connected right now or persisted offline (`clean_start = false`).
+/// whether connected right now or retained offline.
 #[derive(Debug)]
 pub struct SessionRegistry {
     sessions: RwLock<HashMap<String, Arc<Mutex<Session>>>>,
@@ -173,6 +175,10 @@ impl SessionRegistry {
         }
         let existing = sessions.get(&req.client_id).cloned();
 
+        let session_present = !req.clean_start
+            && existing
+                .as_ref()
+                .is_some_and(|session| session.lock_safe().resumable_at(Instant::now()));
         let was_connected = existing
             .as_ref()
             .is_some_and(|s| s.lock_safe().is_connected());
@@ -189,7 +195,7 @@ impl SessionRegistry {
         // limits permit. Refuse a cross-version resume before eviction rather
         // than silently bypassing the MQTT 5 resource bounds.
         if req.version.is_v5()
-            && !req.clean_start
+            && session_present
             && existing
                 .as_ref()
                 .is_some_and(|s| !s.lock_safe().pending_fits_qos5())
@@ -215,7 +221,6 @@ impl SessionRegistry {
             }
         }
 
-        let session_present = existing.is_some() && !req.clean_start;
         let session = match existing {
             Some(session) if session_present => session,
             replaced => {
@@ -237,6 +242,7 @@ impl SessionRegistry {
             let mut guard = session.lock_safe();
             guard.version = req.version;
             guard.clean_start = req.clean_start;
+            guard.session_expiry = req.session_expiry;
             guard.will = req.will;
             guard.offline_since = None;
             guard.conn = Some(LiveConn {
@@ -259,8 +265,8 @@ impl SessionRegistry {
     }
 
     /// Detach connection `conn_id` from `client_id`'s session. If
-    /// `clean_start` is set the whole session is discarded; otherwise it's
-    /// kept (minus the live connection) so a future CONNECT can resume it.
+    /// The session is discarded for a zero effective expiry; otherwise it is
+    /// retained (minus the live connection) until its expiry interval elapses.
     /// Returns the will to publish, if the disconnect was ungraceful and
     /// one was configured.
     ///
@@ -282,13 +288,13 @@ impl SessionRegistry {
         guard.conn = None;
         self.client_count.fetch_sub(1, Ordering::Relaxed);
         let will = if graceful { None } else { guard.will.take() };
-        let clean_start = guard.clean_start;
-        if !clean_start {
+        let discard = guard.session_expiry == Some(Duration::ZERO);
+        if !discard {
             guard.offline_since = Some(Instant::now());
         }
         drop(guard);
 
-        if clean_start && let Some(removed) = sessions.remove(client_id) {
+        if discard && let Some(removed) = sessions.remove(client_id) {
             self.unindex_session(client_id, &removed.lock_safe());
         }
         will
@@ -733,24 +739,18 @@ impl SessionRegistry {
         .unwrap_or(false)
     }
 
-    /// Discard persistent sessions that have been offline for at least `ttl`
-    /// (`MqttBrokerConfig::session_expiry_secs`) — otherwise every
-    /// `clean_start = false` client that never returns (random client ids are
-    /// the usual culprit) would stay in memory forever. Returns how many were
-    /// removed.
-    pub fn sweep_expired(&self, ttl: Duration) -> usize {
-        self.sweep_expired_at(Instant::now(), ttl)
+    /// Reap offline sessions whose individual expiry interval has elapsed.
+    pub fn sweep_expired(&self) -> usize {
+        self.sweep_expired_at(Instant::now())
     }
 
-    fn sweep_expired_at(&self, now: Instant, ttl: Duration) -> usize {
+    fn sweep_expired_at(&self, now: Instant) -> usize {
         let mut sessions = self.sessions.write_safe();
         let expired: Vec<String> = sessions
             .iter()
             .filter(|(_, s)| {
                 let s = s.lock_safe();
-                !s.is_connected()
-                    && s.offline_since
-                        .is_some_and(|since| now.saturating_duration_since(since) >= ttl)
+                !s.is_connected() && !s.resumable_at(now)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -762,8 +762,33 @@ impl SessionRegistry {
         expired.len()
     }
 
-    pub fn discard_will(&self, client_id: &str) {
-        self.with_session(client_id, |s| s.will = None);
+    /// Validate and commit a DISCONNECT expiry override against this generation.
+    pub fn apply_disconnect(
+        &self,
+        client_id: &str,
+        conn_id: u64,
+        expiry: Option<u32>,
+        cap: u32,
+        discard_will: bool,
+    ) -> bool {
+        self.with_session(client_id, |s| {
+            if s.conn.as_ref().map(|conn| conn.id) != Some(conn_id) {
+                return false;
+            }
+            if let Some(value) = expiry {
+                if s.session_expiry == Some(Duration::ZERO) && value != 0 {
+                    return false;
+                }
+                let effective = if cap == 0 { value } else { value.min(cap) };
+                s.session_expiry =
+                    (effective != u32::MAX).then(|| Duration::from_secs(u64::from(effective)));
+            }
+            if discard_will {
+                s.will = None;
+            }
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// Send a retained message directly to one (just-subscribed) client,
@@ -854,7 +879,7 @@ impl SessionRegistry {
                 .conn
                 .as_ref()
                 .is_some_and(|conn| !conn.delivery_failed)
-                || (!guard.is_connected() && !guard.clean_start)
+                || (!guard.is_connected() && guard.resumable_at(Instant::now()))
             {
                 guard.enqueue_offline(QueuedMessage {
                     topic: message.topic.clone(),
@@ -905,6 +930,11 @@ mod tests {
                 version: MqttVersion::V5,
                 clean_start,
                 receive_maximum: u16::MAX,
+                session_expiry: if clean_start {
+                    Some(Duration::ZERO)
+                } else {
+                    None
+                },
                 will: None,
                 max_queued: 10,
                 max_clients,
@@ -1033,7 +1063,8 @@ mod tests {
     #[test]
     fn expired_sessions_are_removed_with_their_index_entries() {
         let registry = SessionRegistry::new();
-        let (req, _a) = request("ghost", false, 0);
+        let (mut req, _a) = request("ghost", false, 0);
+        req.session_expiry = Some(Duration::from_secs(60));
         let attached = registry.attach(req).unwrap();
         registry.add_subscription(
             "ghost",
@@ -1046,18 +1077,11 @@ mod tests {
         );
         registry.detach("ghost", attached.conn_id, true);
 
-        let ttl = Duration::from_secs(60);
         let now = Instant::now();
-        assert_eq!(registry.sweep_expired_at(now, ttl), 0, "not old enough yet");
-        assert_eq!(
-            registry.sweep_expired_at(now + Duration::from_secs(61), ttl),
-            1
-        );
+        assert_eq!(registry.sweep_expired_at(now), 0, "not old enough yet");
+        assert_eq!(registry.sweep_expired_at(now + Duration::from_secs(61)), 1);
         assert!(registry.index.read_safe().matching("t/x").is_empty());
-        assert_eq!(
-            registry.sweep_expired_at(now + Duration::from_secs(120), ttl),
-            0
-        );
+        assert_eq!(registry.sweep_expired_at(now + Duration::from_secs(120)), 0);
     }
 
     #[test]
@@ -1066,7 +1090,7 @@ mod tests {
         let (req, _a) = request("alive", false, 0);
         registry.attach(req).unwrap();
         let far = Instant::now() + Duration::from_secs(10_000);
-        assert_eq!(registry.sweep_expired_at(far, Duration::from_secs(1)), 0);
+        assert_eq!(registry.sweep_expired_at(far), 0);
     }
 
     #[test]

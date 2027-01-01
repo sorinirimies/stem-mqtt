@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use mqtt_client::MqttVersion;
@@ -49,7 +49,7 @@ impl Qos0Frames {
     }
 }
 
-/// A queued message waiting for an offline (`clean_start = false`) session
+/// A queued message waiting for a persistent offline session
 /// to reconnect.
 #[derive(Debug, Clone)]
 pub struct QueuedMessage {
@@ -210,6 +210,19 @@ impl ConnectionOutbound {
         }
     }
 
+    /// Wait until the writer has finished every currently queued frame.
+    pub async fn wait_empty(&self) {
+        loop {
+            let released = self.budget.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if self.budget.used.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            released.await;
+        }
+    }
+
     /// Await both byte and packet capacity without holding a session lock.
     /// A cancelled future returns any byte reservation through `BudgetClaim`.
     pub async fn reserve_packet(&self, packet: &Packet) -> Option<ReservedOutbound> {
@@ -319,12 +332,14 @@ pub struct LiveConn {
 }
 
 /// All state the broker keeps for one client identifier, whether currently
-/// connected or persisted across a `clean_start = false` disconnect.
+/// connected or retained after disconnect according to its expiry interval.
 #[derive(Debug)]
 pub struct Session {
     pub client_id: String,
     pub version: MqttVersion,
     pub clean_start: bool,
+    /// Effective lifetime after this connection ends; None means no expiry.
+    pub session_expiry: Option<Duration>,
     pub subscriptions: HashMap<String, Subscription>,
     pub will: Option<Will>,
     /// Set while the client is connected.
@@ -341,7 +356,7 @@ pub struct Session {
     /// 3.1.1 additionally applies bounded timed retries.
     pub pending_redelivery: HashMap<u16, RedeliveryEntry>,
     /// When this (persistent) session lost its connection; `None` while
-    /// connected. Drives `session_expiry_secs`.
+    /// connected. Combined with `session_expiry` to determine expiry.
     pub offline_since: Option<Instant>,
     next_packet_id: u16,
     next_delivery_order: u64,
@@ -359,6 +374,7 @@ impl Session {
             client_id,
             version,
             clean_start,
+            session_expiry: clean_start.then_some(Duration::ZERO),
             subscriptions: HashMap::new(),
             will: None,
             conn: None,
@@ -375,6 +391,17 @@ impl Session {
 
     pub fn is_connected(&self) -> bool {
         self.conn.is_some()
+    }
+
+    pub fn resumable_at(&self, now: Instant) -> bool {
+        if self.is_connected() {
+            // Takeover ends the current connection before it can resume.
+            return self.session_expiry != Some(Duration::ZERO);
+        }
+        !self.offline_since.is_some_and(|since| {
+            self.session_expiry
+                .is_some_and(|expiry| now.saturating_duration_since(since) >= expiry)
+        })
     }
 
     /// Next non-zero packet id not already awaiting an ack from this
