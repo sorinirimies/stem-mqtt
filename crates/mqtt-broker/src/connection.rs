@@ -1082,11 +1082,18 @@ async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_byt
                 .send_packet(&Packet::PubComp(SimpleAck::success(ack.packet_id)));
             true
         }
-        Packet::PubAck(ack) | Packet::PubComp(ack) => ctx
+        Packet::PubAck(ack) => ctx
             .commit(|| {
                 ctx.state
                     .sessions
-                    .clear_pending_redelivery(ctx.client_id, ack.packet_id);
+                    .clear_pending_redelivery(ctx.client_id, ack.packet_id)
+            })
+            .is_some(),
+        Packet::PubComp(ack) => ctx
+            .commit(|| {
+                ctx.state
+                    .sessions
+                    .complete_outgoing_pubrel(ctx.client_id, ack.packet_id)
             })
             .is_some(),
         Packet::PubRec(ack) => {
@@ -1131,11 +1138,17 @@ async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_byt
         Packet::Disconnect(disconnect) => {
             let mut expiry = None;
             if ctx.outbound.is_v5() {
+                let mut reason_seen = false;
                 for property in &disconnect.properties.0 {
-                    if let Property::SessionExpiryInterval(value) = property
-                        && expiry.replace(*value).is_some()
-                    {
-                        return false;
+                    match property {
+                        Property::SessionExpiryInterval(value) => {
+                            if expiry.replace(*value).is_some() {
+                                return false;
+                            }
+                        }
+                        Property::ReasonString(_) if !reason_seen => reason_seen = true,
+                        Property::UserProperty(_) => (),
+                        _ => return false,
                     }
                 }
             }

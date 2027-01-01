@@ -105,6 +105,9 @@ pub enum PendingRedelivery {
 /// we've already retried it.
 #[derive(Debug, Clone)]
 pub struct RedeliveryEntry {
+    /// Connection whose MQTT 5 send quota was consumed by its PUBLISH.
+    /// PUBREL replay does not consume quota and must not overwrite this.
+    pub quota_generation: Option<u64>,
     pub kind: PendingRedelivery,
     pub attempts: u32,
     pub last_sent: Instant,
@@ -593,6 +596,11 @@ impl Session {
         self.pending_redelivery.insert(
             id,
             RedeliveryEntry {
+                quota_generation: if enqueued && self.version.is_v5() {
+                    self.conn.as_ref().map(|conn| conn.id)
+                } else {
+                    None
+                },
                 kind: PendingRedelivery::Publish(message),
                 attempts: 0,
                 last_sent: Instant::now(),
@@ -807,6 +815,7 @@ mod tests {
             s.pending_redelivery.insert(
                 id,
                 RedeliveryEntry {
+                    quota_generation: None,
                     kind: PendingRedelivery::PubRel,
                     attempts: 0,
                     last_sent: Instant::now(),

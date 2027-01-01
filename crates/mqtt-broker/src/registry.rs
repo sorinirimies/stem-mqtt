@@ -443,6 +443,7 @@ impl SessionRegistry {
                 s.pending_redelivery.insert(
                     id,
                     RedeliveryEntry {
+                        quota_generation: None,
                         kind: PendingRedelivery::Publish(message),
                         attempts: 0,
                         last_sent: Instant::now(),
@@ -477,6 +478,7 @@ impl SessionRegistry {
                 if is_publish && !s.publish_quota_available() {
                     return false;
                 }
+                let is_v5 = s.version.is_v5();
                 let Some(entry) = s.pending_redelivery.get_mut(&id) else {
                     return false;
                 };
@@ -486,6 +488,9 @@ impl SessionRegistry {
                 reserved.send();
                 entry.enqueued = true;
                 entry.sent_generation = Some(conn_id);
+                if is_publish && is_v5 {
+                    entry.quota_generation = Some(conn_id);
+                }
                 entry.attempts = 0;
                 entry.last_sent = Instant::now();
                 if is_publish {
@@ -615,14 +620,9 @@ impl SessionRegistry {
         .unwrap_or(false)
     }
 
-    /// A failed PUBREC ends a QoS 2 PUBLISH exchange and replenishes quota.
+    /// A failed PUBREC ends only a matching QoS 2 PUBLISH exchange.
     pub fn reject_outgoing_qos2(&self, client_id: &str, packet_id: u16) {
-        self.with_session(client_id, |s| {
-            let is_qos2_publish = matches!(s.pending_redelivery.get(&packet_id).map(|entry| &entry.kind), Some(PendingRedelivery::Publish(message)) if message.qos == QoS::ExactlyOnce);
-            if is_qos2_publish { s.pending_redelivery.remove(&packet_id); }
-            s.replenish_publish_quota();
-            if let Some(conn) = &s.conn { conn.wake.notify_one(); }
-        });
+        self.finish_outgoing(client_id, packet_id, |kind| matches!(kind, PendingRedelivery::Publish(message) if message.qos == QoS::ExactlyOnce));
     }
 
     /// Fence delivery on the particular connection whose outbound control
@@ -635,13 +635,40 @@ impl SessionRegistry {
         });
     }
 
-    /// Called on receiving a PUBACK (QoS 1) or PUBCOMP (QoS 2, final step)
-    /// for a packet we sent — clears its pending-redelivery entry so
-    /// [`Self::retry_pending`] stops resending it.
+    /// Complete a matching QoS 1 PUBLISH on PUBACK.
     pub fn clear_pending_redelivery(&self, client_id: &str, packet_id: u16) {
+        self.finish_outgoing(client_id, packet_id, |kind| matches!(kind, PendingRedelivery::Publish(message) if message.qos == QoS::AtLeastOnce));
+    }
+
+    /// Complete a matching QoS 2 PUBREL on PUBCOMP.
+    pub(crate) fn complete_outgoing_pubrel(&self, client_id: &str, packet_id: u16) {
+        self.finish_outgoing(client_id, packet_id, |kind| {
+            matches!(kind, PendingRedelivery::PubRel)
+        });
+    }
+
+    fn finish_outgoing(
+        &self,
+        client_id: &str,
+        packet_id: u16,
+        matches_kind: impl FnOnce(&PendingRedelivery) -> bool,
+    ) {
         self.with_session(client_id, |s| {
-            s.pending_redelivery.remove(&packet_id);
-            s.replenish_publish_quota();
+            if !s
+                .pending_redelivery
+                .get(&packet_id)
+                .is_some_and(|entry| matches_kind(&entry.kind))
+            {
+                return;
+            }
+            let Some(entry) = s.pending_redelivery.remove(&packet_id) else {
+                return;
+            };
+            if entry.quota_generation.is_some()
+                && entry.quota_generation == s.conn.as_ref().map(|conn| conn.id)
+            {
+                s.replenish_publish_quota();
+            }
             if let Some(conn) = &s.conn {
                 conn.wake.notify_one();
             }
@@ -1136,6 +1163,7 @@ mod tests {
         s.pending_redelivery.insert(
             first.wrapping_add(1),
             RedeliveryEntry {
+                quota_generation: None,
                 kind: PendingRedelivery::PubRel,
                 attempts: 0,
                 last_sent: Instant::now(),
@@ -1362,6 +1390,10 @@ mod tests {
                 s.pending_redelivery.insert(
                     i as u16,
                     RedeliveryEntry {
+                        // Only the exchanges whose PUBLISH this connection sent
+                        // hold one of its send-quota slots, so only their PUBCOMP
+                        // frees capacity for the queued front.
+                        quota_generation: (i <= 2).then_some(attached.conn_id),
                         kind: PendingRedelivery::PubRel,
                         attempts: 0,
                         last_sent: Instant::now(),
@@ -1391,7 +1423,7 @@ mod tests {
             let notified = wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            registry.clear_pending_redelivery("c", old_id);
+            registry.complete_outgoing_pubrel("c", old_id);
             tokio::time::timeout(Duration::from_secs(1), notified)
                 .await
                 .unwrap();
@@ -1464,6 +1496,7 @@ mod tests {
                 s.pending_redelivery.insert(
                     id,
                     RedeliveryEntry {
+                        quota_generation: None,
                         kind: PendingRedelivery::Publish(message("t", QoS::AtLeastOnce)),
                         attempts: if id == 2 { MAX_REDELIVERY_ATTEMPTS } else { 0 },
                         last_sent: if id <= 2 { old } else { Instant::now() },
@@ -1557,6 +1590,7 @@ mod tests {
             s.pending_redelivery.insert(
                 7,
                 RedeliveryEntry {
+                    quota_generation: None,
                     kind: PendingRedelivery::Publish(message("t", QoS::AtLeastOnce)),
                     attempts: MAX_REDELIVERY_ATTEMPTS - 1,
                     last_sent: Instant::now() - Duration::from_secs(2),
@@ -1603,6 +1637,7 @@ mod tests {
             s.pending_redelivery.insert(
                 7,
                 RedeliveryEntry {
+                    quota_generation: None,
                     kind: PendingRedelivery::Publish(message("t", QoS::AtLeastOnce)),
                     attempts: MAX_REDELIVERY_ATTEMPTS,
                     last_sent: Instant::now() - Duration::from_secs(2),
@@ -1702,6 +1737,7 @@ mod tests {
                 s.pending_redelivery.insert(
                     i as u16,
                     RedeliveryEntry {
+                        quota_generation: None,
                         kind: PendingRedelivery::PubRel,
                         attempts: 0,
                         last_sent: Instant::now(),
