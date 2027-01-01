@@ -128,6 +128,9 @@ struct ClientShared {
     /// `true` while a reconnect supervisor task is alive, so repeated
     /// `connect()` calls never stack up duplicate supervisors.
     supervisor_running: AtomicBool,
+    /// Automatic reconnect stopped on an unsafe inbound-session resume.
+    /// Reset only by a successful explicit connect, under the generation gate.
+    reconnect_terminal: AtomicBool,
 }
 
 impl ClientShared {
@@ -189,6 +192,7 @@ impl MqttClient {
                 legacy_initial_used: AtomicBool::new(false),
                 user_disconnected: AtomicBool::new(false),
                 supervisor_running: AtomicBool::new(false),
+                reconnect_terminal: AtomicBool::new(false),
             }),
         }
     }
@@ -309,7 +313,9 @@ impl MqttClient {
     }
 
     /// Why the most recent connection was lost (`None` if it never was) —
-    /// the pull-style twin of `MqttMessageListener::on_disconnected`.
+    /// the pull-style twin of `MqttMessageListener::on_disconnected`. Also
+    /// reports a terminal automatic-reconnect refusal when an inbound QoS 2
+    /// session cannot safely be resumed.
     pub fn last_disconnect_reason(&self) -> Option<String> {
         self.shared.delivery.last_disconnect.lock_safe().clone()
     }
@@ -324,7 +330,11 @@ impl MqttClient {
     /// supervisor is started (once) that automatically re-runs this same
     /// handshake — with exponential backoff — after any *unexpected*
     /// connection loss (i.e. not caused by [`Self::disconnect`]), then
-    /// replays every topic this client is currently subscribed to.
+    /// replays every topic this client is currently subscribed to. Automatic
+    /// reconnect stops if a resumed inbound QoS 2 session is uncertain. An
+    /// explicit `connect()` may recover if the broker confirms a fresh session;
+    /// otherwise create a new clean-start client, explicitly abandoning the
+    /// old client's held messages and subscription bookkeeping.
     pub async fn connect(&self) -> MqttResult<ConnectResult> {
         self.shared.options.validate()?;
         let result = connect_once(&self.shared, true).await?;
@@ -660,15 +670,6 @@ impl IncomingHandshake {
         }
     }
 
-    fn clear_if_current(&self) {
-        let mut session = self.session.lock_safe();
-        if Arc::ptr_eq(&session.generation, &self.generation) {
-            session.held.clear();
-            session.held_bytes = 0;
-            session.uncertain = false;
-        }
-    }
-
     fn is_uncertain(&self) -> bool {
         let session = self.session.lock_safe();
         Arc::ptr_eq(&session.generation, &self.generation) && session.uncertain
@@ -999,15 +1000,6 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
             )));
         }
 
-        // A successful new-session CONNACK invalidates the previous broker
-        // session before final authentication or old-socket shutdown awaits.
-        if !connack.session_present {
-            incoming_handshake.clear_if_current();
-        } else if incoming_handshake.is_uncertain() {
-            return Err(MqttError::Session(
-                "cannot resume: inbound QoS 2 session state is uncertain after an interrupted CONNECT; start a fresh session".into(),
-            ));
-        }
         if connack.session_present && options.clean_start {
             return Err(MqttError::MalformedPacket(
                 "CONNACK session present is invalid for a clean start".into(),
@@ -1017,6 +1009,33 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
             return Err(MqttError::MalformedPacket(
                 "cannot resume a session without a stable client id".into(),
             ));
+        }
+
+        // A claimed resume of uncertain state must fail closed even before
+        // authentication: retrying it could reset expiry and trigger Wills.
+        // In contrast, a claimed fresh session cannot replace held state
+        // until authentication and generation-checked activation succeed.
+        if connack.session_present && incoming_handshake.is_uncertain() {
+            let reason = "cannot resume: inbound QoS 2 session state is uncertain after an interrupted CONNECT; start a fresh session";
+            let listener = {
+                let current = shared.connection_generation.lock_safe();
+                if !manual
+                    && Arc::ptr_eq(&generation, &current)
+                    && !shared.user_disconnected.load(Ordering::Relaxed)
+                {
+                    shared.reconnect_terminal.store(true, Ordering::Release);
+                    *shared.delivery.last_disconnect.lock_safe() = Some(reason.into());
+                    shared.delivery.listener.lock_safe().clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(listener) = listener {
+                guard_callback("on_disconnected", || {
+                    listener.on_disconnected(reason.into())
+                });
+            }
+            return Err(MqttError::Session(reason.into()));
         }
 
         match (
@@ -1111,6 +1130,9 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
                 }
                 session.generation = inner.incoming_generation.clone();
                 incoming_handshake.activated = true;
+                if manual {
+                    shared.reconnect_terminal.store(false, Ordering::Release);
+                }
             }
             *read_slot = Some(tokio::spawn(read_loop(
                 inner.clone(),
@@ -1319,12 +1341,14 @@ fn spawn_reconnect_supervisor(shared: &Arc<ClientShared>) {
             let Some(strong) = weak.upgrade() else {
                 return;
             };
+            let _generation = strong.connection_generation.lock_safe();
             strong.supervisor_running.store(false, Ordering::Release);
             // Close the exit race: if the user called `connect()` again
             // between our last `user_disconnected` check and the flag
             // being cleared above, that call saw `supervisor_running`
             // still set and spawned nothing — so take over here.
             if strong.user_disconnected.load(Ordering::Relaxed)
+                || strong.reconnect_terminal.load(Ordering::Acquire)
                 || strong.supervisor_running.swap(true, Ordering::AcqRel)
             {
                 return;
@@ -1340,7 +1364,9 @@ async fn reconnect_supervisor(shared: &Weak<ClientShared>) {
             let Some(strong) = shared.upgrade() else {
                 return;
             };
-            if strong.user_disconnected.load(Ordering::Relaxed) {
+            if strong.user_disconnected.load(Ordering::Relaxed)
+                || strong.reconnect_terminal.load(Ordering::Acquire)
+            {
                 return;
             }
             let live = strong.is_live().await;
@@ -1363,7 +1389,9 @@ async fn reconnect_supervisor(shared: &Weak<ClientShared>) {
             let Some(strong) = shared.upgrade() else {
                 return;
             };
-            if strong.user_disconnected.load(Ordering::Relaxed) {
+            if strong.user_disconnected.load(Ordering::Relaxed)
+                || strong.reconnect_terminal.load(Ordering::Acquire)
+            {
                 return;
             }
             match connect_once(&strong, false).await {
@@ -1409,8 +1437,12 @@ mod lifecycle_regressions {
         assert_eq!(session.lock_safe().held_bytes, 2);
         assert!(session.lock_safe().uncertain);
 
-        let fresh = IncomingHandshake::begin(&session);
-        fresh.clear_if_current();
+        {
+            let mut state = session.lock_safe();
+            state.held.clear();
+            state.held_bytes = 0;
+            state.uncertain = false;
+        }
         assert!(session.lock_safe().held.is_empty());
         assert!(!session.lock_safe().uncertain);
         let old_attempt = IncomingHandshake::begin(&session);
