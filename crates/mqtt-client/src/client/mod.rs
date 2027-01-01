@@ -188,8 +188,13 @@ impl OutboundPublish {
         Ok(Self {
             state: shared.outbound_qos.clone(),
             inner: inner.clone(),
-            complete: false,
+            // Until the first PUBLISH write can begin, cancellation cannot
+            // have left a broker-visible QoS exchange.
+            complete: true,
         })
+    }
+    fn mark_uncertain(&mut self) {
+        self.complete = false;
     }
     fn complete(&mut self) {
         self.complete = true;
@@ -459,6 +464,12 @@ impl MqttClient {
     /// whether the old publish was delivered. With MQTT 3.1.1 an unacked step
     /// is retried up to three times before [`MqttError::Timeout`].
     ///
+    /// Dropping the future before the first PUBLISH write can begin releases
+    /// its packet identifier and leaves the connection usable. Once a write
+    /// may have started, the identifier stays reserved so a late
+    /// acknowledgement cannot reach another operation, and an MQTT 5
+    /// connection is retired because the outcome is unknown.
+    ///
     /// A topic containing wildcards (`+`, `#`) or that is empty is
     /// rejected locally with [`MqttError::Protocol`] (a broker would drop
     /// the whole connection for it). An MQTT 5.0 broker that answers with a
@@ -502,7 +513,12 @@ impl MqttClient {
         };
         let mut packet_id = if qos != QoS::AtMostOnce {
             match inner.reserve_packet_id() {
-                Ok(id) => Some(id),
+                Ok(mut id) => {
+                    // No wire attempt yet: cancellation or encode failure
+                    // may release this reservation without fencing.
+                    id.complete();
+                    Some(id)
+                }
                 Err(error) => {
                     // No packet was attempted; exhaustion must not fence an
                     // otherwise healthy MQTT 5 connection.
@@ -519,8 +535,22 @@ impl MqttClient {
             QoS::AtMostOnce => send_packet(&inner, &publish(None, false)).await,
             QoS::AtLeastOnce => {
                 let id = packet_id.as_ref().expect("QoS 1 requires packet id").id();
-                let ack =
-                    exchange_with_retry(&inner, id, retries, |dup| publish(Some(id), dup)).await?;
+                let ack = exchange_with_retry(
+                    &inner,
+                    id,
+                    retries,
+                    |dup| publish(Some(id), dup),
+                    || {
+                        packet_id
+                            .as_mut()
+                            .expect("QoS 1 requires packet id")
+                            .mark_uncertain();
+                        if let Some(guard) = &mut outbound {
+                            guard.mark_uncertain();
+                        }
+                    },
+                )
+                .await?;
                 match ack {
                     Packet::PubAck(ack) => {
                         if let Some(id) = &mut packet_id {
@@ -537,8 +567,22 @@ impl MqttClient {
             QoS::ExactlyOnce => {
                 let id = packet_id.as_ref().expect("QoS 2 requires packet id").id();
                 // Step 1: PUBLISH -> PUBREC.
-                let rec =
-                    exchange_with_retry(&inner, id, retries, |dup| publish(Some(id), dup)).await?;
+                let rec = exchange_with_retry(
+                    &inner,
+                    id,
+                    retries,
+                    |dup| publish(Some(id), dup),
+                    || {
+                        packet_id
+                            .as_mut()
+                            .expect("QoS 2 requires packet id")
+                            .mark_uncertain();
+                        if let Some(guard) = &mut outbound {
+                            guard.mark_uncertain();
+                        }
+                    },
+                )
+                .await?;
                 match rec {
                     Packet::PubRec(ack) => {
                         if ack.reason_code >= REASON_FAILURE_THRESHOLD {
@@ -555,9 +599,13 @@ impl MqttClient {
                 }
                 // Step 2: PUBREL -> PUBCOMP. MQTT 5 does not resend
                 // PUBREL on the active connection (MQTT-4.4.0-1).
-                let comp = exchange_with_retry(&inner, id, retries, |_| {
-                    Packet::PubRel(SimpleAck::success(id))
-                })
+                let comp = exchange_with_retry(
+                    &inner,
+                    id,
+                    retries,
+                    |_| Packet::PubRel(SimpleAck::success(id)),
+                    || {},
+                )
                 .await?;
                 match comp {
                     Packet::PubComp(ack) => {
@@ -1603,8 +1651,302 @@ async fn reconnect_supervisor(shared: &Weak<ClientShared>) {
 #[cfg(test)]
 mod lifecycle_regressions {
     use super::*;
+    use std::future::Future;
+
     use crate::protocol::MqttVersion;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
+
+    #[tokio::test]
+    async fn qos_publish_cancelled_before_writer_does_not_consume_ids_or_fence() {
+        for version in [MqttVersion::V5, MqttVersion::V311] {
+            for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+                let client =
+                    MqttClient::new(ConnectOptions::new("127.0.0.1", 1, "prewrite", version));
+                let (socket, _peer) = tokio::io::duplex(64);
+                let (_reader, writer) =
+                    tokio::io::split(Box::new(socket) as Box<dyn tls::Transport>);
+                let inner = Arc::new(Inner::new(
+                    version,
+                    writer,
+                    client.shared.delivery.clone(),
+                    Duration::from_secs(30),
+                ));
+                client.shared.outbound_qos.lock_safe().generation =
+                    inner.incoming_generation.clone();
+                *client.shared.inner.lock().await = Some(inner.clone());
+                let lock = inner.writer.lock().await;
+                for _ in 0..=u16::MAX {
+                    let mut publish = Box::pin(client.publish("t".into(), vec![1], qos, false));
+                    tokio::select! { biased; result = &mut publish => panic!("{version:?} {qos:?} completed while writer locked: {result:?}"), _ = tokio::task::yield_now() => {} }
+                    drop(publish);
+                    assert!(
+                        inner.is_connected(),
+                        "{version:?} {qos:?} fenced a known-unsent publish"
+                    );
+                }
+                let state = client.shared.outbound_qos.lock_safe();
+                assert_eq!(state.in_flight, 0);
+                assert!(!state.uncertain);
+                drop(state);
+                // 65,536 cancelled publishes must not consume a single
+                // identifier, so the full wrap window stays allocatable.
+                let leases: Vec<_> = (0..u16::MAX)
+                    .map(|_| inner.reserve_packet_id().unwrap())
+                    .collect();
+                assert_eq!(leases.len(), usize::from(u16::MAX));
+                assert!(matches!(
+                    inner.reserve_packet_id(),
+                    Err(MqttError::Session(_))
+                ));
+                drop(lock);
+            }
+        }
+    }
+
+    /// Poll a publish future until the peer yields one whole packet.
+    ///
+    /// Panics if the future finishes first: the tests below only use it while
+    /// an acknowledgement is still outstanding.
+    async fn next_peer_packet<F>(
+        publish: &mut F,
+        peer: &mut tokio::io::DuplexStream,
+        bytes: &mut BytesMut,
+        version: MqttVersion,
+    ) -> Packet
+    where
+        F: Future<Output = MqttResult<()>> + Unpin,
+    {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut *publish => panic!("publish finished before the peer packet: {result:?}"),
+                read = peer.read_buf(bytes) => assert!(read.unwrap() > 0, "peer closed"),
+            }
+            if let Some(packet) = Packet::decode(bytes, version).unwrap() {
+                return packet;
+            }
+        }
+    }
+
+    /// A connection whose write half is `writer` and whose listener is unused.
+    async fn attach(
+        client: &MqttClient,
+        version: MqttVersion,
+        writer: WriteHalf<Box<dyn tls::Transport>>,
+    ) -> Arc<Inner> {
+        let inner = Arc::new(Inner::new(
+            version,
+            writer,
+            client.shared.delivery.clone(),
+            Duration::from_secs(30),
+        ));
+        client.shared.outbound_qos.lock_safe().generation = inner.incoming_generation.clone();
+        *client.shared.inner.lock().await = Some(inner.clone());
+        inner
+    }
+
+    /// `(in_flight, uncertain)` without holding the outbound lock across an
+    /// await point.
+    fn outbound_state(client: &MqttClient) -> (usize, bool) {
+        let state = client.shared.outbound_qos.lock_safe();
+        (state.in_flight, state.uncertain)
+    }
+
+    #[tokio::test]
+    async fn cancelled_qos_publish_mid_write_fences_and_keeps_uncertainty() {
+        for version in [MqttVersion::V5, MqttVersion::V311] {
+            for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+                let client =
+                    MqttClient::new(ConnectOptions::new("127.0.0.1", 1, "midwrite", version));
+                let (socket, mut peer) = tokio::io::duplex(64);
+                let (reader, writer) =
+                    tokio::io::split(Box::new(socket) as Box<dyn tls::Transport>);
+                // The read half must not keep the peer's end open, or the
+                // test cannot observe the closed transport below.
+                drop(reader);
+                let inner = attach(&client, version, writer).await;
+                let mut publish = Box::pin(client.publish("t".into(), vec![0; 4096], qos, false));
+                let mut fragment = [0; 8];
+                tokio::select! {
+                    biased;
+                    result = &mut publish => {
+                        panic!("{version:?} {qos:?} completed without an acknowledgement: {result:?}")
+                    }
+                    read = peer.read(&mut fragment) => assert!(read.unwrap() > 0),
+                }
+                assert!(
+                    inner.writer.try_lock().is_err(),
+                    "{version:?} {qos:?}: the write must still be blocked mid-frame"
+                );
+                drop(publish);
+                assert!(
+                    !inner.is_connected(),
+                    "{version:?} {qos:?}: a cancelled in-progress write must fence"
+                );
+                let (in_flight, uncertain) = outbound_state(&client);
+                assert_eq!(in_flight, 0, "{version:?} {qos:?}: admission leaked");
+                if version.is_v5() {
+                    assert!(
+                        uncertain,
+                        "{qos:?}: a possibly transmitted publish stays uncertain"
+                    );
+                }
+                let mut rest = Vec::new();
+                tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut rest))
+                    .await
+                    .expect("transport must close")
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_qos1_publish_after_complete_write_keeps_id_on_live_connection() {
+        let version = MqttVersion::V311;
+        let client = MqttClient::new(ConnectOptions::new("127.0.0.1", 1, "sent-publish", version));
+        let (socket, mut peer) = tokio::io::duplex(1 << 16);
+        let (_reader, writer) = tokio::io::split(Box::new(socket) as Box<dyn tls::Transport>);
+        let inner = attach(&client, version, writer).await;
+        let mut publish = Box::pin(client.publish("t".into(), vec![1], QoS::AtLeastOnce, false));
+        let mut bytes = BytesMut::new();
+        let Some(Packet::Publish(sent)) =
+            Some(next_peer_packet(&mut publish, &mut peer, &mut bytes, version).await)
+        else {
+            panic!("PUBLISH expected")
+        };
+        let sent_id = sent.packet_id.expect("QoS 1 carries a packet id");
+        // The whole PUBLISH reached the peer; only the PUBACK is outstanding.
+        drop(publish);
+        assert!(
+            inner.is_connected(),
+            "a completed write is not a half-written frame"
+        );
+        // The identifier may still receive a late PUBACK, so it is never
+        // recycled on this connection.
+        let leases: Vec<_> = (0..u16::MAX - 1)
+            .map(|_| inner.reserve_packet_id().unwrap())
+            .collect();
+        assert!(leases.iter().all(|lease| lease.id() != sent_id));
+        assert!(matches!(
+            inner.reserve_packet_id(),
+            Err(MqttError::Session(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_pubrel_keeps_the_qos2_id_and_uncertainty() {
+        for version in [MqttVersion::V5, MqttVersion::V311] {
+            let client = MqttClient::new(ConnectOptions::new("127.0.0.1", 1, "pubrel", version));
+            let (socket, mut peer) = tokio::io::duplex(1 << 16);
+            let (_reader, writer) = tokio::io::split(Box::new(socket) as Box<dyn tls::Transport>);
+            let inner = attach(&client, version, writer).await;
+            let mut publish =
+                Box::pin(client.publish("t".into(), vec![1], QoS::ExactlyOnce, false));
+            let mut bytes = BytesMut::new();
+            let Some(Packet::Publish(sent)) =
+                Some(next_peer_packet(&mut publish, &mut peer, &mut bytes, version).await)
+            else {
+                panic!("PUBLISH expected")
+            };
+            let id = sent.packet_id.expect("QoS 2 carries a packet id");
+            // Hold the writer so PUBREL cannot begin: the cancellation point
+            // is the wait for the writer, after PUBLISH was fully sent.
+            let lock = inner.writer.lock().await;
+            crate::client::inner::resolve_pending(
+                &inner,
+                id,
+                Packet::PubRec(SimpleAck::success(id)),
+            );
+            tokio::select! {
+                biased;
+                result = &mut publish => panic!("PUBCOMP cannot arrive yet: {result:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            drop(publish);
+            let (in_flight, uncertain) = outbound_state(&client);
+            assert_eq!(in_flight, 0, "{version:?}: admission leaked");
+            if version.is_v5() {
+                assert!(uncertain, "an incomplete QoS 2 exchange stays uncertain");
+            } else {
+                assert!(
+                    inner.is_connected(),
+                    "no PUBREL byte could be written, so nothing was fenced"
+                );
+                drop(lock);
+                let leases: Vec<_> = (0..u16::MAX - 1)
+                    .map(|_| inner.reserve_packet_id().unwrap())
+                    .collect();
+                assert!(leases.iter().all(|lease| lease.id() != id));
+                assert!(matches!(
+                    inner.reserve_packet_id(),
+                    Err(MqttError::Session(_))
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledged_qos_publishes_complete_and_release_their_ids() {
+        for version in [MqttVersion::V5, MqttVersion::V311] {
+            for qos in [QoS::AtLeastOnce, QoS::ExactlyOnce] {
+                let client = MqttClient::new(ConnectOptions::new("127.0.0.1", 1, "acked", version));
+                let (socket, mut peer) = tokio::io::duplex(1 << 16);
+                let (_reader, writer) =
+                    tokio::io::split(Box::new(socket) as Box<dyn tls::Transport>);
+                let inner = attach(&client, version, writer).await;
+                let mut publish = Box::pin(client.publish("t".into(), vec![1], qos, false));
+                let mut bytes = BytesMut::new();
+                let Some(Packet::Publish(sent)) =
+                    Some(next_peer_packet(&mut publish, &mut peer, &mut bytes, version).await)
+                else {
+                    panic!("PUBLISH expected")
+                };
+                let id = sent.packet_id.expect("QoS 1/2 carries a packet id");
+                if qos == QoS::ExactlyOnce {
+                    crate::client::inner::resolve_pending(
+                        &inner,
+                        id,
+                        Packet::PubRec(SimpleAck::success(id)),
+                    );
+                    let Some(Packet::PubRel(rel)) =
+                        Some(next_peer_packet(&mut publish, &mut peer, &mut bytes, version).await)
+                    else {
+                        panic!("PUBREL expected")
+                    };
+                    assert_eq!(rel.packet_id, id);
+                    crate::client::inner::resolve_pending(
+                        &inner,
+                        id,
+                        Packet::PubComp(SimpleAck::success(id)),
+                    );
+                } else {
+                    crate::client::inner::resolve_pending(
+                        &inner,
+                        id,
+                        Packet::PubAck(SimpleAck::success(id)),
+                    );
+                }
+                tokio::time::timeout(Duration::from_secs(1), publish)
+                    .await
+                    .expect("publish must complete")
+                    .expect("publish must succeed");
+                assert!(inner.is_connected(), "{version:?} {qos:?} completed");
+                let (in_flight, uncertain) = outbound_state(&client);
+                assert_eq!(in_flight, 0);
+                assert!(!uncertain, "{version:?} {qos:?} is fully acknowledged");
+                // A completed exchange releases its identifier: all 65,535
+                // usable ids are still allocatable, the next one is not.
+                let leases: Vec<_> = (0..u16::MAX)
+                    .map(|_| inner.reserve_packet_id().unwrap())
+                    .collect();
+                assert_eq!(leases.len(), usize::from(u16::MAX));
+                assert!(matches!(
+                    inner.reserve_packet_id(),
+                    Err(MqttError::Session(_))
+                ));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn publish_packet_id_exhaustion_is_explicit_and_keeps_connection_live() {

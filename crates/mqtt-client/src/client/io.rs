@@ -21,8 +21,8 @@ use crate::protocol::packet::Packet;
 use crate::protocol::properties::Properties;
 
 use super::inner::{
-    Inner, PacketId, deliver, finish_disconnected, forget_pending, register_pending,
-    report_disconnected, resolve_pending, wait_for,
+    Inner, deliver, finish_disconnected, forget_pending, register_pending, report_disconnected,
+    resolve_pending, wait_for,
 };
 use super::tls::Transport;
 use super::types::{ConnectOptions, MqttMessage};
@@ -97,13 +97,13 @@ impl Drop for InProgressWrite<'_> {
 }
 
 pub(super) async fn send_packet(inner: &Arc<Inner>, packet: &Packet) -> MqttResult<()> {
-    send_packet_with_lease(inner, packet, None).await
+    send_packet_with_start(inner, packet, || {}).await
 }
 
-async fn send_packet_with_lease(
+async fn send_packet_with_start(
     inner: &Arc<Inner>,
     packet: &Packet,
-    lease: Option<&mut PacketId>,
+    on_start: impl FnOnce(),
 ) -> MqttResult<()> {
     let encoded = packet
         .encode(inner.version)
@@ -117,9 +117,9 @@ async fn send_packet_with_lease(
         writer: Some(writer),
         armed: true,
     };
-    if let Some(lease) = lease {
-        lease.mark_uncertain();
-    }
+    // No cancellation point exists between marking the exchange uncertain
+    // and polling its first write. Encoding and mutex wait are known-unsent.
+    on_start();
     let writer = guard
         .writer
         .as_mut()
@@ -169,7 +169,7 @@ pub(super) async fn exchange(
     let id = lease.id();
     let request = build(id);
     let rx = register_pending(inner, id);
-    if let Err(e) = send_packet_with_lease(inner, &request, Some(&mut lease)).await {
+    if let Err(e) = send_packet_with_start(inner, &request, || lease.mark_uncertain()).await {
         forget_pending(inner, id);
         return Err(e);
     }
@@ -193,12 +193,13 @@ pub(super) async fn exchange_with_retry(
     id: u16,
     max_retries: u32,
     build: impl Fn(bool) -> Packet,
+    mut on_start: impl FnMut(),
 ) -> MqttResult<Packet> {
     let mut dup = false;
     let mut attempts = 0;
     loop {
         let rx = register_pending(inner, id);
-        if let Err(e) = send_packet(inner, &build(dup)).await {
+        if let Err(e) = send_packet_with_start(inner, &build(dup), &mut on_start).await {
             forget_pending(inner, id);
             return Err(e);
         }
@@ -592,17 +593,23 @@ mod tests {
         ));
         let first = inner.clone();
         let publish = tokio::spawn(async move {
-            exchange_with_retry(&first, 7, 0, |_| {
-                Packet::Publish(PublishPacket {
-                    dup: false,
-                    qos: QoS::AtLeastOnce,
-                    retain: false,
-                    topic: "first".into(),
-                    packet_id: Some(7),
-                    payload: Bytes::from_static(b"x"),
-                    properties: Properties::new(),
-                })
-            })
+            exchange_with_retry(
+                &first,
+                7,
+                0,
+                |_| {
+                    Packet::Publish(PublishPacket {
+                        dup: false,
+                        qos: QoS::AtLeastOnce,
+                        retain: false,
+                        topic: "first".into(),
+                        packet_id: Some(7),
+                        payload: Bytes::from_static(b"x"),
+                        properties: Properties::new(),
+                    })
+                },
+                || {},
+            )
             .await
         });
         let mut buf = BytesMut::new();
