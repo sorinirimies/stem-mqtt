@@ -98,8 +98,8 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace --exclude stem_mqtt_nif --all-features --all-targets
 
-  # Darling cannot unwind intentional callback panics reliably. Keep these
-  # exact cases mandatory on a standard native macOS runner as well.
+  # Darling cannot reliably unwind intentional panics or run the Will restart
+  # case. Keep the exact excluded cases mandatory on a native macOS runner.
   test-macos-panic:
     name: test (native macOS callback panics)
     runs-on: macos-latest
@@ -119,6 +119,19 @@ jobs:
           grep -Fx 'panicking_verifier_is_refused: test' panic-tests.txt
           grep -Fx 'exchange_factory_refusal_panic_and_static_conflict_fail_closed: test' panic-tests.txt
           cargo test --locked -p stem-mqtt-client --test robustness_panic -- --test-threads=1
+      - name: Verify and run mutex-poison and Will restart regressions
+        run: |
+          set -o pipefail
+          owner='qos2_session::tests::owner_ids_fail_closed_when_counter_mutex_is_poisoned'
+          will='admitted_will_callback_may_complete_after_broker_restart'
+          cargo test --locked -p stem-mqtt-client-blocking --all-features --lib -- --list > "$RUNNER_TEMP/owner-tests.txt"
+          grep -Fx "$owner: test" "$RUNNER_TEMP/owner-tests.txt"
+          cargo test --locked -p stem-mqtt-client-blocking --all-features --lib -- --exact "$owner" | tee "$RUNNER_TEMP/owner-result.txt"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/owner-result.txt"
+          cargo test --locked -p stem-mqtt-broker --all-features --test wire -- --list > "$RUNNER_TEMP/will-tests.txt"
+          grep -Fx "$will: test" "$RUNNER_TEMP/will-tests.txt"
+          cargo test --locked -p stem-mqtt-broker --all-features --test wire -- --exact "$will" | tee "$RUNNER_TEMP/will-result.txt"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/will-result.txt"
 
   # macOS stand-in for routine runs: x86_64 macOS test binaries under Darling.
   test-darling:

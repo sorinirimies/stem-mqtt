@@ -8,6 +8,7 @@ mod codec;
 mod config;
 mod control_codec;
 mod enhanced_auth;
+mod foreign_qos2;
 mod observation;
 mod operation;
 mod policy;
@@ -26,6 +27,10 @@ pub use control_codec::{
     DecodedControl, WireAck, WireControl, WireReason, codec_decode_control, codec_encode_control,
 };
 pub use enhanced_auth::{BrokerAuthOutcome, BrokerAuthRequest, ClientAuthPhase, ClientAuthRequest};
+pub use foreign_qos2::{
+    ExperimentalQos2Session, ForeignQos2Discarded, ForeignQos2Event, ForeignQos2Unprocessed,
+    ForeignQos2Unsettled, ForeignQos2Write,
+};
 pub use observation::{BrokerEvent, Observation};
 pub use operation::{ClientOperation, OperationResult};
 pub use policy::TopicRule;

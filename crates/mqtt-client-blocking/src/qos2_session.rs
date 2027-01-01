@@ -9,16 +9,36 @@
 
 use crate::MqttVersion;
 use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_IN_FLIGHT: usize = 4096;
 const MAX_LOGICAL_BYTES: usize = 16 * 1024 * 1024;
 
+// IDs are process-local capabilities, not durable or transferable tokens.
+// This counter is never reset or wrapped during the life of this loaded module.
+static NEXT_OWNER: Mutex<u64> = Mutex::new(0);
+
+fn next_owner(counter: &Mutex<u64>) -> Result<u64, SessionError> {
+    let mut previous = counter.lock().map_err(|_| SessionError::OwnerUnavailable)?;
+    let next = previous
+        .checked_add(1)
+        .ok_or(SessionError::OwnerExhausted)?;
+    *previous = next;
+    Ok(next)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Lease(u64);
+pub(crate) struct Lease(u64, u64);
+
+impl Lease {
+    pub(crate) fn owns(self, ticket: Ticket) -> bool {
+        self.1 == ticket.1
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Ticket(u64);
+pub(crate) struct Ticket(u64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
@@ -35,6 +55,8 @@ enum Transport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionError {
     InvalidLimits,
+    OwnerExhausted,
+    OwnerUnavailable,
     WrongLeaseOrState,
     GenerationExhausted,
     TicketExhausted,
@@ -268,6 +290,7 @@ pub(crate) enum ReleaseOutcome {
 /// Experimental outbound/inbound QoS2 session model. No application should use this
 /// until it is integrated with real transport fencing and independently reviewed.
 pub(crate) struct SessionClient {
+    owner: u64,
     version: MqttVersion,
     max_in_flight: usize,
     max_bytes: usize,
@@ -278,6 +301,7 @@ pub(crate) struct SessionClient {
     next_pubrec_order: u64,
     generation: u64,
     transport: Transport,
+    last_retired: Option<Lease>,
     known_session: bool,
     expiry_seconds: u32,
     connect_expiry_seconds: u32,
@@ -305,7 +329,9 @@ impl SessionClient {
         {
             return Err(SessionError::InvalidLimits);
         }
+        let owner = next_owner(&NEXT_OWNER)?;
         Ok(Self {
+            owner,
             version,
             max_in_flight,
             max_bytes,
@@ -316,6 +342,7 @@ impl SessionClient {
             next_pubrec_order: 0,
             generation: 0,
             transport: Transport::Detached,
+            last_retired: None,
             known_session: false,
             expiry_seconds: 0,
             connect_expiry_seconds: 0,
@@ -361,6 +388,12 @@ impl SessionClient {
         }
         self.expire_session_at(now);
         if self.lost
+            || (!self.known_session
+                && (!self.inbound.is_empty()
+                    || self
+                        .outbound
+                        .iter()
+                        .any(|entry| entry.publish_order.is_some())))
             || (clean_start
                 && (!self.inbound.is_empty()
                     || self.outbound.iter().any(|e| e.publish_order.is_some())))
@@ -371,7 +404,7 @@ impl SessionClient {
             .generation
             .checked_add(1)
             .ok_or(SessionError::GenerationExhausted)?;
-        let lease = Lease(generation);
+        let lease = Lease(generation, self.owner);
         self.generation = generation;
         self.transport = Transport::Connecting {
             lease,
@@ -557,12 +590,37 @@ impl SessionClient {
         }
         self.expire_session_at(now);
         self.transport = Transport::Detached;
+        self.last_retired = Some(lease);
         self.active_write = None;
         self.replay_pending.clear();
         // PUBREC/PUBCOMP are responses, not reconnect retransmissions. The
         // peer repeats its PUBLISH/PUBREL; retain the exchange and delivery.
         self.inbound_acks.clear();
         Ok(())
+    }
+
+    /// Reconcile an event received before retirement after the external I/O
+    /// barrier. No packet may be written while this temporary view is active.
+    /// ACKs generated here cannot be sent on the retired socket; the peer
+    /// must retransmit and trigger fresh ACKs after a confirmed session resume.
+    pub(crate) fn reconcile_retired<T>(
+        &mut self,
+        lease: Lease,
+        process: impl FnOnce(&mut Self) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        if self.transport != Transport::Detached || self.last_retired != Some(lease) {
+            return Err(SessionError::WrongLeaseOrState);
+        }
+        struct Guard<'a>(&'a mut SessionClient);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.transport = Transport::Detached;
+                self.0.inbound_acks.clear();
+            }
+        }
+        self.transport = Transport::Active(lease);
+        let guard = Guard(self);
+        process(guard.0)
     }
 
     /// Record a prospective MQTT 5 DISCONNECT, including an omitted expiry
@@ -652,6 +710,7 @@ impl SessionClient {
             self.next_ticket
                 .checked_add(1)
                 .ok_or(SessionError::TicketExhausted)?,
+            self.owner,
         );
         self.outbound.push_back(Outbound {
             id,
@@ -668,6 +727,57 @@ impl SessionClient {
         self.next_ticket = ticket.0;
         self.logical_bytes = bytes;
         Ok(Admission { id, ticket })
+    }
+
+    /// Return the next model-ordered outbound action without authorizing I/O.
+    /// Callers must still use `begin_write` and respect pending inbound ACKs.
+    pub(crate) fn next_outbound(&self, lease: Lease) -> Result<Option<ReplayItem>, SessionError> {
+        self.require_active(lease)?;
+        if self.active_write.is_some() {
+            return Err(SessionError::WriteInProgress);
+        }
+        if let Some(key) = self.replay_pending.front() {
+            return Ok(Some(match key.kind {
+                WriteKind::Publish => ReplayItem::Publish {
+                    id: key.id,
+                    ticket: key.ticket,
+                    dup: self
+                        .outbound
+                        .iter()
+                        .find(|entry| entry.id == key.id && entry.ticket == key.ticket)
+                        .is_some_and(|entry| entry.publish_order.is_some()),
+                },
+                WriteKind::PubRel => ReplayItem::PubRel {
+                    id: key.id,
+                    ticket: key.ticket,
+                },
+                WriteKind::PubRec | WriteKind::PubComp => {
+                    unreachable!("replay only contains outbound actions")
+                }
+            }));
+        }
+        if let Some(entry) = self
+            .outbound
+            .iter()
+            .filter(|entry| {
+                entry.stage == Stage::PubRelReady && entry.last_pubrel_lease != Some(lease)
+            })
+            .min_by_key(|entry| entry.pubrec_order.expect("PUBREL has PUBREC order"))
+        {
+            return Ok(Some(ReplayItem::PubRel {
+                id: entry.id,
+                ticket: entry.ticket,
+            }));
+        }
+        Ok(self
+            .outbound
+            .iter()
+            .find(|entry| entry.stage == Stage::PublishReady && entry.publish_order.is_none())
+            .map(|entry| ReplayItem::Publish {
+                id: entry.id,
+                ticket: entry.ticket,
+                dup: false,
+            }))
     }
 
     /// Authorize exactly one foreign write. This is the uncertainty boundary:
@@ -966,7 +1076,7 @@ impl SessionClient {
             return self.inbound_fail(SessionError::Capacity);
         }
         match self.next_ticket.checked_add(1) {
-            Some(next) => Ok(Ticket(next)),
+            Some(next) => Ok(Ticket(next, self.owner)),
             None => self.inbound_fail(SessionError::TicketExhausted),
         }
     }
@@ -1036,11 +1146,11 @@ impl SessionClient {
             return self.inbound_fail(SessionError::Capacity);
         }
         let exchange = match self.next_ticket.checked_add(1) {
-            Some(n) => Ticket(n),
+            Some(n) => Ticket(n, self.owner),
             None => return self.inbound_fail(SessionError::TicketExhausted),
         };
         let ack = match self.next_ticket.checked_add(2) {
-            Some(n) => Ticket(n),
+            Some(n) => Ticket(n, self.owner),
             None => return self.inbound_fail(SessionError::TicketExhausted),
         };
         self.next_ticket = ack.0;
@@ -1237,6 +1347,151 @@ impl SessionClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_ids_are_unique_concurrently_and_fail_closed_at_exhaustion() {
+        let counter = Mutex::new(0);
+        let ids = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..128)
+                            .map(|_| next_owner(&counter).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(ids.len(), 1024);
+        let exhausted = Mutex::new(u64::MAX - 1);
+        assert_eq!(next_owner(&exhausted), Ok(u64::MAX));
+        assert_eq!(next_owner(&exhausted), Err(SessionError::OwnerExhausted));
+        assert_eq!(next_owner(&exhausted), Err(SessionError::OwnerExhausted));
+    }
+
+    #[test]
+    fn owner_ids_fail_closed_when_counter_mutex_is_poisoned() {
+        let poisoned = Mutex::new(0);
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _guard = poisoned.lock().unwrap();
+                    panic!("poison test");
+                })
+                .join();
+        });
+        assert_eq!(next_owner(&poisoned), Err(SessionError::OwnerUnavailable));
+    }
+
+    #[test]
+    fn next_outbound_follows_publish_and_pubrec_order_and_reconciles_replay() {
+        let (mut client, first) = connected(MqttVersion::V311);
+        let a = client.publish(first, "a".into(), vec![]).unwrap();
+        let b = client.publish(first, "b".into(), vec![]).unwrap();
+        assert_eq!(
+            client.next_outbound(first),
+            Ok(Some(ReplayItem::Publish {
+                id: a.id,
+                ticket: a.ticket,
+                dup: false
+            }))
+        );
+        client
+            .begin_write(first, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        assert_eq!(
+            client.next_outbound(first),
+            Err(SessionError::WriteInProgress)
+        );
+        client
+            .write_complete(first, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        assert_eq!(
+            client.next_outbound(first),
+            Ok(Some(ReplayItem::Publish {
+                id: b.id,
+                ticket: b.ticket,
+                dup: false
+            }))
+        );
+        client
+            .begin_write(first, b.id, b.ticket, WriteKind::Publish)
+            .unwrap();
+        client
+            .write_complete(first, b.id, b.ticket, WriteKind::Publish)
+            .unwrap();
+        client.begin_retirement(first).unwrap();
+        client.retirement_complete(first).unwrap();
+        let second = client.begin_transport(false).unwrap();
+        client.accept_connack(second, true).unwrap();
+        assert_eq!(
+            client.next_outbound(second),
+            Ok(Some(ReplayItem::Publish {
+                id: a.id,
+                ticket: a.ticket,
+                dup: true
+            }))
+        );
+        assert!(matches!(
+            client.pubrec(second, b.id, 0),
+            Ok(PubRecOutcome::PubRelReady { .. })
+        ));
+        assert_eq!(
+            client.next_outbound(second),
+            Ok(Some(ReplayItem::Publish {
+                id: a.id,
+                ticket: a.ticket,
+                dup: true
+            }))
+        );
+        client
+            .begin_write(second, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        client
+            .write_complete(second, a.id, a.ticket, WriteKind::Publish)
+            .unwrap();
+        assert_eq!(
+            client.next_outbound(second),
+            Ok(Some(ReplayItem::PubRel {
+                id: b.id,
+                ticket: b.ticket
+            }))
+        );
+        client
+            .begin_write(second, b.id, b.ticket, WriteKind::PubRel)
+            .unwrap();
+        client
+            .write_complete(second, b.id, b.ticket, WriteKind::PubRel)
+            .unwrap();
+        assert_eq!(client.next_outbound(second), Ok(None));
+    }
+
+    #[test]
+    fn session_leases_and_exchange_tickets_are_bound_to_their_owner() {
+        let (mut a, a_lease) = connected(MqttVersion::V311);
+        let (mut b, b_lease) = connected(MqttVersion::V311);
+        let a_item = a.publish(a_lease, "a".into(), vec![]).unwrap();
+        let b_item = b.publish(b_lease, "b".into(), vec![]).unwrap();
+        assert_eq!(a_item.id, b_item.id);
+        assert_ne!(a_lease, b_lease);
+        assert_ne!(a_item.ticket, b_item.ticket);
+        assert_eq!(
+            b.begin_retirement(a_lease),
+            Err(SessionError::WrongLeaseOrState)
+        );
+        assert_eq!(
+            b.begin_write(b_lease, b_item.id, a_item.ticket, WriteKind::Publish),
+            Err(SessionError::UnknownPacket)
+        );
+        assert!(
+            b.begin_write(b_lease, b_item.id, b_item.ticket, WriteKind::Publish)
+                .is_ok()
+        );
+    }
 
     fn connected(version: MqttVersion) -> (SessionClient, Lease) {
         let mut client = SessionClient::new(version, 4, 32).unwrap();

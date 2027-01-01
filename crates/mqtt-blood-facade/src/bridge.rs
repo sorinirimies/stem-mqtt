@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,21 @@ const MAX_INBOX_MESSAGES: u32 = 256;
 const MAX_COMMAND_PAYLOAD: usize = 65_536;
 const MAX_TEXT: usize = 4096;
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
+// IDs are process-local to this loaded copy; never recycle them between bridges.
+static WRITE_IDS: AtomicU64 = AtomicU64::new(0);
+
+fn next_write_id(ids: &AtomicU64) -> io::Result<u64> {
+    let mut previous = ids.load(Ordering::Relaxed);
+    loop {
+        let next = previous
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("bridge write IDs exhausted"))?;
+        match ids.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(next),
+            Err(observed) => previous = observed,
+        }
+    }
+}
 
 fn err(message: impl std::fmt::Display) -> FacadeError {
     FacadeError::Client(message.to_string())
@@ -74,7 +89,7 @@ pub fn bridge_options(client_id: String, mqtt5: bool) -> BridgeOptions {
     }
 }
 /// A pending, one-consumer outbound write. Request IDs are scoped to this
-/// bridge, predictable and non-reused; they are not authentication tokens.
+/// loaded library copy, predictable and non-reused; they are not authentication tokens.
 #[derive(Clone, uniffi::Record)]
 pub struct BridgeWrite {
     pub id: u64,
@@ -147,7 +162,6 @@ struct State {
     input: VecDeque<u8>,
     eof: bool,
     pending: Option<PendingWrite>,
-    next_id: u64,
 }
 struct Shared {
     state: Mutex<State>,
@@ -262,14 +276,10 @@ impl Write for QueueTransport {
         if state.pending.is_some() {
             return Err(io::Error::other("unexpected concurrent bridge write"));
         }
-        let id = state
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("bridge write IDs exhausted"))?;
+        let id = next_write_id(&WRITE_IDS)?;
         let deadline = Instant::now()
             .checked_add(self.shared.write_timeout)
             .ok_or_else(|| io::Error::other("invalid write timeout"))?;
-        state.next_id = id;
         state.pending = Some(PendingWrite {
             id,
             bytes: bytes[..bytes.len().min(MAX_WRITE)].to_vec(),
@@ -801,6 +811,63 @@ mod tests {
                 write_timeout: Duration::from_secs(1),
             }),
         }
+    }
+
+    #[test]
+    fn write_ids_are_unique_under_concurrency_and_fail_closed_at_exhaustion() {
+        let ids = AtomicU64::new(0);
+        let allocated = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..128)
+                            .map(|_| next_write_id(&ids).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(allocated.len(), 1024);
+        let ids = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_write_id(&ids).unwrap(), u64::MAX);
+        assert!(next_write_id(&ids).is_err());
+        assert!(next_write_id(&ids).is_err());
+    }
+
+    #[test]
+    fn different_bridges_reject_each_others_write_completion() {
+        let a = BridgeClient::new(bridge_options("a".into(), false)).unwrap();
+        let b = BridgeClient::new(bridge_options("b".into(), false)).unwrap();
+        a.start_connect().unwrap();
+        b.start_connect().unwrap();
+        let take = |bridge: &BridgeClient| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(write) = bridge.take_write().unwrap() {
+                    break write;
+                }
+                assert!(Instant::now() < deadline, "worker did not produce CONNECT");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let wa = take(&a);
+        let wb = take(&b);
+        assert!(
+            !b.complete_write(wa.id, wb.bytes.len() as u32, false)
+                .unwrap()
+        );
+        assert!(
+            b.complete_write(wb.id, wb.bytes.len() as u32, false)
+                .unwrap()
+        );
+        assert!(
+            a.complete_write(wa.id, wa.bytes.len() as u32, false)
+                .unwrap()
+        );
     }
 
     #[test]

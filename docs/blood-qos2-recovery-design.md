@@ -62,6 +62,61 @@ count/byte exhaustion, disconnect/reconnect with Session Present both true and
 false, session reset, real MQTT 3.1.1/5 brokers, and the actual Blood FFI. None
 of these tests alone establishes a crash-durability or total-memory guarantee.
 
+## Foreign I/O retirement barrier prototype
+
+`crates/mqtt-client-blocking/src/foreign_session_transport.rs` is a private,
+unwired control-thread prototype. It couples the existing QoS 2 model's lease
+lifecycle to one registered foreign read and one registered foreign write.
+Each receives a non-reused operation ticket. Starting retirement fences new
+operations, and a completion after fencing is explicitly marked retired and
+must not be applied to session state. Retirement remains blocked until both
+registered operations have completed; only an explicit caller acknowledgement
+permits a new generation. Stale and duplicate tickets cannot release a newer
+operation. QoS 2 frame-write authorizations are paired with the external write
+ticket; failed or partial writes fence the generation and late completions do
+not confirm the model. Decoded peer events have a separate count and logical
+byte budget and remain in wire order while a write completion is outstanding;
+the driver must explicitly retry processing after confirmation. Unprocessed
+received events survive retirement, must be reconciled in order after the I/O
+barrier, and block reattachment until resolved. If an event cannot be processed,
+the caller can explicitly recover it, but must then discard uncertain state
+before attaching again. Overflow and late retired read completions force an
+explicit uncertain reset, rather than silently replaying after losing data.
+Held messages can be recovered and uncertain outbound exchanges explicitly
+discarded only after retirement; discarding cannot undo remote effects.
+Inbound deliveries remain budgeted by the existing model, separately from the
+event queue. Tests cover ambiguous outbound replay, duplicate inbound packets,
+capacity denial, session loss, ticket and generation exhaustion, cross-owner
+lease/ticket misuse, and stale completions. Session leases and exchange tickets
+carry a process-local owner identity from a mutex-protected monotonic,
+non-wrapping allocator; exhaustion or mutex poisoning fails closed. These private identities are not persistent or
+transferable across processes or loaded-library instances. A scripted loopback
+TCP peer exercises a foreign-owned socket's outbound reconnect, a PUBREC
+arriving before write notification, and the QoS 2 handshake for both MQTT versions.
+
+A narrow input stage accepts read-ticket-fenced bytes, caps its byte buffer at
+256 KiB, and frames a restricted QoS 2 subset in order. Unsupported packet
+kinds and properties are rejected; fragmented, pipelined and malformed input
+are tested. Undecoded bytes at retirement force an explicit uncertain reset.
+The stage encodes bounded QoS 2 frames after obtaining session write tickets;
+encoding failure fences the generation. A feature-gated callback-free driver
+adds CONNECT/CONNACK, pinned caller-supplied identity labels, ordered output
+selection and operation correlation. `ExperimentalQos2Session` exposes this
+subset through UniFFI. It is not a full client and omits subscription, QoS 0/1,
+keepalive, credentials, Will, retain and MQTT 5 message properties.
+
+This driver **does not own, close, or cancel the foreign socket** and cannot
+verify the caller's acknowledgement. It does not provide complete protocol
+validation, authenticate a peer or start a worker. Rust and Blood 0.0.29 tests
+exercise QoS 2 resume against the real broker and Blood-owned sockets for both
+protocol versions. These are scoped interoperability tests, not proof of
+production readiness. Queue limits count logical content, not total allocation,
+copies, or foreign-owned buffers.
+A caller that acknowledges while an old foreign write can still execute
+can corrupt either stream; close-and-join is an explicit caller assertion and
+independent review of the driver and foreign API contract remains mandatory.
+The legacy `BridgeClient` QoS 2 guard is unchanged.
+
 ## Official-source check and first stage
 
 On this development run, the official OASIS Standard HTML sources were fetched

@@ -138,6 +138,64 @@ not validate inputs, and filter syntax does not independently validate shared
 subscription groups. Typed packet coverage does not provide strict validation,
 complete Rust codec feature/API parity or complete MQTT validation.
 
+### Experimental foreign-owned QoS 2 session
+
+`ExperimentalQos2Session` is a separate, narrow callback-free driver for a
+Blood-owned byte stream. It supports QoS 2 PUBLISH/PUBREC/PUBREL/PUBCOMP and
+persistent-session resumption with MQTT 3.1.1 or 5.0. It is experimental and
+is not a full client: there are no subscriptions, QoS 0/1 operations,
+keepalive, credentials, Will, retain, or MQTT 5 message properties. It sends a
+zero keepalive and rejects unsupported packets and properties. The `peer_label`
+is a caller-supplied identity assertion, not broker authentication; the caller
+must validate the actual endpoint, TLS certificate and transport itself.
+
+1. Construct the session with `max_in_flight` in 1–4096 and `max_bytes` in
+   1–16,777,216, then `attach(clean_start, expiry)` and `start_connect`. Send the
+   entire returned frame in order and call `complete_write` with `true` only
+   after all bytes are accepted. Report any partial or failed write as `false`.
+2. Check the `input_remaining` capacity snapshot and read no more unless the
+   caller can retain excess. After issuing CONNECT and before each foreign
+   read, call `begin_read`; after it ends, pass the exact bytes and token to
+   `complete_read`. A response may arrive before the CONNECT write completes.
+   Call `poll` until it reports the connection, then `publish`, repeatedly
+   service `next_write`, and `poll` for
+   operation outcomes. Always pair the original generation and tokens with
+   their own I/O; no token is an authentication credential.
+3. On EOF, timeout, cancellation, failure or deliberate reconnect, call
+   `begin_retirement`, **close the old transport and join every foreign read and
+   write**, and report all outstanding completions. Only then call
+   `acknowledge_retired`. It is a caller assertion: Rust cannot verify socket
+   closure or prevent previously returned bytes being written later. A late
+   read or unprocessed/invalid bytes may require an explicit uncertain reset.
+   If CONNECT was issued but its CONNACK was not reconciled, a reset is always
+   required: a later Session Present could refer to a different broker session.
+4. Drain `poll_retired` in order. Then choose one path:
+   - **Resume:** If reconciliation succeeds and no reset is required, reattach
+     with the same identity and clean start disabled. Resume exchanges only
+     when the broker confirms Session Present. Do not call the recovery or
+     discard methods on this path.
+   - **Reset:** If required or deliberately abandoning the session, transfer
+     unreconciled events with `recover_unprocessed`. Drain all held inbound
+     messages with `recover_unsettled`. Taking even one message permanently
+     prevents resumption. Then call `discard_uncertain`; it returns **all**
+     abandoned outbound operations, including never-attempted ones.
+     `may_have_been_sent` flags possible remote effects, not confirmed delivery.
+     Use clean start or a fresh client identity as appropriate. The broker must
+     confirm a fresh session (Session Present false) after reset.
+
+Up to 16 sessions are admitted per loaded facade library. `max_bytes` is an
+independent limit on each of three logical budgets: outbound messages, held or
+queued inbound messages, and queued peer events (each charges topic plus
+payload bytes). `max_in_flight` likewise applies separately to these groups,
+not as a single shared total. Wire input and individual output frames each
+have a separate 256 KiB cap. Oversized PUBLISH frames are rejected before
+admission. Allocator overhead, FFI copies, returned vectors, foreign buffers,
+TLS and kernel buffers are outside those limits. State is in memory only, not
+crash-durable. The Blood 0.0.29 Linux x86-64 test exercises a real broker and
+Blood-owned sockets across QoS 2 resume for both protocol versions; it does not
+establish full interoperability, arbitrary-thread FFI safety or production
+readiness. Independent integration review remains required.
+
 ### Experimental callback-free blocking transport bridge
 
 `BridgeClient` adapts the Rust blocking client to bytes supplied by the Blood
@@ -156,9 +214,10 @@ bytes actually accepted. A failed, zero-length or oversized completion makes
 the bridge transport terminal (the bridge may then require message draining).
 A timed-out or failed write can already have changed the external
 transport: **never retry unknown-effect bytes on a new session**. Close the
-external transport and discard stale completions. Request IDs are predictable,
-scoped to one bridge, non-reused and not authentication tokens. `take_write`
-returns `None` after closure; check `poll_result` for the terminal result.
+external transport and discard stale completions. Request IDs are predictable
+and non-reused across bridges within one loaded library copy; they are not
+authentication tokens or transferable across processes or library copies.
+`take_write` returns `None` after closure; check `poll_result` for the terminal result.
 
 A bridge owns one dedicated Rust OS thread, not a Tokio worker or foreign
 callback. Up to 16 workers are admitted per loaded copy of the library, with
