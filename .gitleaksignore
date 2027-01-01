@@ -1,0 +1,2 @@
+# RFC 6455 section 1.3 public sample WebSocket nonce, not a credential.
+5e74c5156833fc231420842b5ca84aa1aa01f0fc:tests/bindings/blood/facade/lib_tests.blood:generic-api-key:564
