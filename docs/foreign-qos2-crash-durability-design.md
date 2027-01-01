@@ -47,11 +47,18 @@ frames are budgeted independently, so retained wire memory is bounded by twice
 the 256 KiB frame limit while one full frame can always be assembled and one
 full frame can wait for application acknowledgement. A retirement blocked by
 journal backpressure can be retried but never detaches early. An MQTT 5
-PUBLISH whose PUBREC was never observed is retransmitted with DUP only after
-the peer confirms the session is present; a negative PUBREC the peer sent but
-this process never read cannot be recovered, because MQTT 5 permits the peer to
-treat the retransmission as a new PUBLISH. The reported outcome is therefore
-the answer to the retransmission, never an invented success. The append-only
+PUBLISH whose PUBREC was never observed is fenced on retirement and recovery
+rather than retransmitted: a negative PUBREC the peer sent but this process
+never read is indistinguishable from a lost successful one, MQTT 5 lets the
+peer treat a retransmission as a new PUBLISH, and `Session Present` does not
+prove a rejected exchange was retained. The exchange becomes an explicit
+`UnknownEffect` with `may_have_been_sent`, its packet identifier stays
+unavailable for the session, and only an application acknowledgement and reset
+allow new work. A PUBREL after an observed PUBREC stays unambiguous and is
+retransmitted. Input that can never be completed because the buffer is full is
+fenced instead of waiting forever, and a staged retransmission of an exchange
+the driver already holds is discarded so it cannot block that exchange's
+acknowledgement. The append-only
 adapter reserves room for cleanup and offers a
 validated read-only export for full legacy journals; it has no compaction and
 will eventually backpressure new work. These measures remain under review.

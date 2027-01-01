@@ -225,6 +225,10 @@ pub(crate) struct DurableModel {
     next_publish_order: u64,
     next_pubrec_order: u64,
     active_write: Option<ActiveWrite>,
+    /// Packet identifiers abandoned with a possible peer-side effect. Reusing
+    /// one could be mistaken for the old exchange, so it stays unavailable
+    /// until the application resets into a fresh session.
+    quarantined_packets: Vec<u16>,
     outbound: VecDeque<Outbound>,
     inbound: VecDeque<Inbound>,
     inbound_acks: VecDeque<PendingAck>,
@@ -263,6 +267,7 @@ impl DurableModel {
             next_publish_order: 0,
             next_pubrec_order: 0,
             active_write: None,
+            quarantined_packets: Vec::new(),
             outbound: VecDeque::new(),
             inbound: VecDeque::new(),
             inbound_acks: VecDeque::new(),
@@ -392,9 +397,45 @@ impl DurableModel {
             .map(|entry| entry.packet)
             .collect()
     }
+    /// True when `packet` is already tracked and a staged copy carries the same
+    /// message, so the staged frame is a retransmission that may be discarded
+    /// without losing peer data. A staged frame for an unknown packet is the
+    /// only copy of that message and is never discarded.
+    pub(crate) fn staged_copy_is_redundant(
+        &self,
+        packet: u16,
+        topic: &str,
+        payload: &[u8],
+    ) -> bool {
+        let Some(entry) = self.inbound.iter().find(|entry| entry.packet == packet) else {
+            return false;
+        };
+        match &entry.message {
+            Some((held_topic, held_payload)) => {
+                held_topic == topic && held_payload.as_slice() == payload
+            }
+            None => self
+                .deliveries
+                .get(&entry.delivery)
+                .is_some_and(|delivery| delivery.topic == topic && delivery.payload == payload),
+        }
+    }
+    /// An attempted MQTT 5 PUBLISH whose PUBREC was never durably observed may
+    /// have been terminally rejected by the peer, which is then entitled to
+    /// discard the exchange and treat a retransmission as a new PUBLISH.
+    pub(crate) fn unacknowledged_attempted_publish(&self) -> bool {
+        self.version == Version::V5
+            && self.outbound.iter().any(|entry| {
+                entry.publish_order.is_some()
+                    && matches!(entry.stage, OutStage::PublishReady | OutStage::AwaitPubRec)
+            })
+    }
     pub(crate) fn next_packet_id(&self) -> Result<u16, ModelError> {
         (1..=u16::MAX)
-            .find(|id| !self.outbound.iter().any(|entry| entry.packet == *id))
+            .find(|id| {
+                !self.quarantined_packets.contains(id)
+                    && !self.outbound.iter().any(|entry| entry.packet == *id)
+            })
             .ok_or(ModelError::Capacity)
     }
     pub(crate) fn incoming_delivery_id(&self, packet: u16) -> Result<u64, ModelError> {
@@ -594,6 +635,16 @@ impl DurableModel {
                     }
                     self.known_session = false;
                 }
+                // A resumed MQTT 5 session does not prove the peer retained an
+                // exchange it may have rejected: an unread negative PUBREC is
+                // indistinguishable from a lost successful one. Replaying such
+                // a PUBLISH could turn a rejection into a publication, so the
+                // generation is fenced and the application must report the
+                // unknown effect explicitly. Replaying a PUBREL after an
+                // observed PUBREC stays unambiguous and remains enabled.
+                if self.unacknowledged_attempted_publish() {
+                    self.fenced = true;
+                }
                 self.connection = Connection::Detached;
                 self.active_write = None;
                 self.inbound_acks.clear();
@@ -609,6 +660,7 @@ impl DurableModel {
                     || *operation <= self.last_operation
                     || *packet == 0
                     || !mqtt_proto::topic::is_valid_topic_name(topic)
+                    || self.quarantined_packets.contains(packet)
                     || self.outbound.iter().any(|e| e.packet == *packet)
                 {
                     return Err(ModelError::Invalid);
@@ -993,6 +1045,9 @@ impl DurableModel {
                     .position(|e| e.packet == *packet)
                     .ok_or(ModelError::Unknown)?;
                 let entry = self.outbound.remove(position).ok_or(ModelError::Unknown)?;
+                if !self.quarantined_packets.contains(&entry.packet) {
+                    self.quarantined_packets.push(entry.packet);
+                }
                 self.outcomes.insert(
                     entry.operation,
                     Outcome::UnknownEffect {

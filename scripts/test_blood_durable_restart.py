@@ -164,6 +164,11 @@ def main():
                 time.sleep(0.1)
                 if cut == "pending-read":
                     run_worker(args.worker, env, "verify-uncertain", marker)
+                elif v5:
+                    # An MQTT 5 PUBLISH that was written while its PUBREC was
+                    # never read may have been rejected, so recovery fences the
+                    # exchange instead of retransmitting it.
+                    run_worker(args.worker, env, "verify-unknown", marker)
                 else:
                     run_worker(args.worker, env, "resume", marker)
                     run_worker(args.worker, env, "verify", marker)

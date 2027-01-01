@@ -235,15 +235,18 @@ subject to independent protocol, storage and FFI review.
   consumed no bytes; EOF and failure require retirement. Bound reads using
   `input_remaining`. Deferred input and retired reads are never silently
   treated as reconciled. A crash with an unresolved read fences recovery,
-  including a potentially lost negative PUBREC. An MQTT 5 PUBLISH that was
-  written but whose PUBREC was never observed is not fenced: it can only be
-  retransmitted with DUP after the peer confirms the session is present, and
-  the durable outcome is the peer's answer to that retransmission. If the peer
-  had already terminated the exchange with a negative PUBREC, MQTT 5 lets it
-  treat the retransmission as a new PUBLISH, so a rejection that was never
-  read cannot be reported; that earlier answer is lost, not the later outcome.
-  A lost session (`Session Present` false), an unresolved read or a rejected
-  retransmission is never resumed blindly.
+  including a potentially lost negative PUBREC. MQTT 5 can also terminate a
+  written PUBLISH with a negative PUBREC that discards the exchange, so
+  **any MQTT 5 PUBLISH that was written while its PUBREC was never durably
+  observed is fenced on retirement and recovery**, even without an
+  outstanding read: `Session Present` does not prove the peer retained a
+  rejected exchange, and retransmitting it could turn a rejection into a
+  publication. Recovery then reports the operation through `abandon_operation`
+  as `UnknownEffect` with `may_have_been_sent`; acknowledge it and reset before
+  new work. The abandoned packet identifier is never reused in that session.
+  A lost session (`Session Present` false) or an unresolved read is likewise
+  never resumed blindly. Replaying a PUBREL after an observed PUBREC stays
+  unambiguous and is retransmitted normally.
 * `publish` takes a caller-selected, strictly increasing nonzero operation ID.
   `snapshot` returns stable unacknowledged operation outcomes, delivery IDs,
   held inbound messages, unresolved outbound operations, and operation/delivery
@@ -277,7 +280,11 @@ subject to independent protocol, storage and FFI review.
   so one full permitted frame can always be assembled and, separately, one
   full permitted frame can wait for application acknowledgement: retained
   wire memory is bounded by 256 KiB + 256 KiB, excluding the journal, FFI,
-  allocator, TLS and kernel buffers. MQTT 5 advertises both a Receive Maximum
+  allocator, TLS and kernel buffers. If a frame can never be completed (the
+  buffer is full and its declared length still exceeds the bytes present) the
+  driver durably fences input instead of waiting forever, and a staged
+  retransmission of an exchange the driver already holds is discarded so it
+  cannot block the acknowledgement that releases that exchange. MQTT 5 advertises both a Receive Maximum
   and a Maximum Packet Size of 256 KiB; a peer that outruns application
   acknowledgement is fenced with a durable input-loss report rather than
   silently dropped, and callers apply backpressure by not reading beyond

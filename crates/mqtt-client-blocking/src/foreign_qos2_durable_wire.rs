@@ -341,6 +341,11 @@ impl DurableWire {
                 break;
             }
             if self.input.len() - offset < total {
+                if self.input.len() >= MAX_WIRE {
+                    // No byte can still arrive for this frame, so waiting for
+                    // it would stall every pending acknowledgement forever.
+                    return self.bad_input();
+                }
                 return Ok(false);
             }
             let first = self.input[offset];
@@ -591,6 +596,44 @@ impl DurableWire {
         Ok(())
     }
 
+    /// Drop staged frames that merely retransmit an exchange the model already
+    /// tracks: the peer data is retained elsewhere, and keeping them would let
+    /// a fresh admission FIFO block the acknowledgement that releases that
+    /// exchange. Returns true when the packet still has a non-redundant staged
+    /// copy, which must be admitted before the peer may be answered.
+    fn discard_redundant_staged(&mut self, packet: u16) -> Result<bool, WireError> {
+        if !self.deferred.iter().any(|entry| entry.packet == packet) {
+            return Ok(false);
+        }
+        let redundant = {
+            let state = self.store.state()?;
+            self.deferred
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.packet == packet
+                        && state.staged_copy_is_redundant(packet, &entry.topic, &entry.payload)
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        if redundant.is_empty() {
+            return Ok(true);
+        }
+        let mut kept = VecDeque::new();
+        let mut bytes = 0usize;
+        for (index, entry) in std::mem::take(&mut self.deferred).into_iter().enumerate() {
+            if redundant.contains(&index) {
+                continue;
+            }
+            bytes += entry.wire_len;
+            kept.push_back(entry);
+        }
+        self.deferred = kept;
+        self.deferred_bytes = bytes;
+        Ok(self.deferred.iter().any(|entry| entry.packet == packet))
+    }
+
     fn try_deferred(&mut self) -> Result<bool, WireError> {
         let Some(publish) = self.deferred.front() else {
             return Ok(false);
@@ -690,6 +733,14 @@ impl DurableWire {
         }
         let packet_type = self.input[0] >> 4;
         let body = &self.input[header..total];
+        // A PUBREL whose staged duplicate still has to be admitted must not be
+        // answered as an unknown packet ID. Evaluated below, after the body
+        // borrow ends, because reconciling staging mutates the driver.
+        let staged_pubrel = if packet_type == 6 && body.len() >= 2 {
+            Some(u16::from_be_bytes([body[0], body[1]]))
+        } else {
+            None
+        };
         if self.phase == Phase::AwaitConnack {
             if self.input[0] != 0x20 || body.first().is_none_or(|flags| flags & 0xfe != 0) {
                 return self.bad_input();
@@ -712,14 +763,6 @@ impl DurableWire {
                     return self.bad_input();
                 }
             }
-            if packet_type == 6 && body.len() >= 2 {
-                let id = u16::from_be_bytes([body[0], body[1]]);
-                if self.deferred.iter().any(|entry| entry.packet == id) {
-                    // Do not mistake a PUBREL for a not-yet-admitted deferred
-                    // PUBLISH as an unknown packet ID.
-                    return Ok(None);
-                }
-            }
             if matches!(packet_type, 5..=7) {
                 let exact = if self.version.is_v5() {
                     body.len() == 2 || body.len() == 3 || (body.len() == 4 && body[3] == 0)
@@ -732,6 +775,11 @@ impl DurableWire {
             }
         } else {
             return Err(WireError::State);
+        }
+        if let Some(id) = staged_pubrel
+            && self.discard_redundant_staged(id)?
+        {
+            return Ok(None);
         }
         let packet = match Packet::decode_with_limit(&mut self.input, self.version, MAX_WIRE) {
             Ok(Some(packet)) => packet,
@@ -976,31 +1024,54 @@ mod tests {
             .unwrap()
     }
 
+    fn publish_and_crash_after_pubrec(w: &mut DurableWire, generation: u64) {
+        let w = &mut *w;
+        w.publish(generation, 1, "sensor".into(), b"on".to_vec())
+            .unwrap();
+        let first = w.next_write(generation).unwrap().unwrap();
+        assert!(
+            matches!(decode(&first.bytes, w.version), Packet::Publish(p) if !p.dup && p.packet_id == Some(1))
+        );
+        w.complete_write(generation, first.id, true).unwrap();
+        assert!(matches!(
+            feed(w, generation, Packet::PubRec(SimpleAck::success(1))),
+            WireEvent::Progress
+        ));
+    }
+
     #[test]
     fn wire_replays_publish_and_pubrel_after_restart_and_persists_outcome() {
         for version in [Version::V311, Version::V5] {
             let dir = Dir::new();
             let mut w = create(&dir, version);
             let generation = connect(&mut w, false);
-            w.publish(generation, 1, "sensor".into(), b"on".to_vec())
-                .unwrap();
-            let first = w.next_write(generation).unwrap().unwrap();
-            assert!(
-                matches!(decode(&first.bytes, w.version), Packet::Publish(p) if !p.dup && p.packet_id == Some(1))
-            );
+            if version == Version::V5 {
+                // Only an observed PUBREC makes the retransmission
+                // unambiguous; the PUBLISH itself was already settled.
+                publish_and_crash_after_pubrec(&mut w, generation);
+            } else {
+                w.publish(generation, 1, "sensor".into(), b"on".to_vec())
+                    .unwrap();
+                let first = w.next_write(generation).unwrap().unwrap();
+                assert!(
+                    matches!(decode(&first.bytes, w.version), Packet::Publish(p) if !p.dup && p.packet_id == Some(1))
+                );
+            }
             // Bytes may have escaped before any completion notification.
             drop(w);
             let mut w = recover(&dir, version);
             let generation = connect(&mut w, true);
-            let retry = w.next_write(generation).unwrap().unwrap();
-            assert!(
-                matches!(decode(&retry.bytes, w.version), Packet::Publish(p) if p.dup && p.packet_id == Some(1) && p.topic == "sensor" && p.payload.as_ref() == b"on")
-            );
-            w.complete_write(generation, retry.id, true).unwrap();
-            assert!(matches!(
-                feed(&mut w, generation, Packet::PubRec(SimpleAck::success(1))),
-                WireEvent::Progress
-            ));
+            if version == Version::V311 {
+                let retry = w.next_write(generation).unwrap().unwrap();
+                assert!(
+                    matches!(decode(&retry.bytes, w.version), Packet::Publish(p) if p.dup && p.packet_id == Some(1) && p.topic == "sensor" && p.payload.as_ref() == b"on")
+                );
+                w.complete_write(generation, retry.id, true).unwrap();
+                assert!(matches!(
+                    feed(&mut w, generation, Packet::PubRec(SimpleAck::success(1))),
+                    WireEvent::Progress
+                ));
+            }
             let rel = w.next_write(generation).unwrap().unwrap();
             assert!(matches!(decode(&rel.bytes, w.version), Packet::PubRel(a) if a.packet_id == 1));
             drop(w);
@@ -1269,6 +1340,128 @@ mod tests {
     }
 
     #[test]
+    fn full_raw_buffer_with_partial_frame_fences_instead_of_stalling() {
+        for version in [Version::V311, Version::V5] {
+            let dir = Dir::new();
+            let mut w = create(&dir, version);
+            let generation = connect(&mut w, false);
+            // A pending inbound acknowledgement makes next_write run the
+            // ordering scan over the bytes already consumed.
+            assert!(matches!(
+                feed(&mut w, generation, incoming_publish(1)),
+                WireEvent::Progress
+            ));
+            // A complete frame the scan skips, then a truncated frame whose
+            // declared body can never arrive, filling the raw budget exactly.
+            let truncated = {
+                let full = Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::ExactlyOnce,
+                    retain: false,
+                    topic: "in".into(),
+                    packet_id: Some(3),
+                    payload: vec![3u8; 4096].into(),
+                    properties: Properties::new(),
+                })
+                .encode(w.version)
+                .unwrap();
+                full[..8].to_vec()
+            };
+            let target = MAX_WIRE - truncated.len();
+            let mut payload = 0usize;
+            let complete = loop {
+                let encoded = Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::ExactlyOnce,
+                    retain: false,
+                    topic: "in".into(),
+                    packet_id: Some(4),
+                    payload: vec![4u8; payload].into(),
+                    properties: Properties::new(),
+                })
+                .encode(w.version)
+                .unwrap();
+                let base = encoded.len() - payload;
+                if base + payload == target {
+                    break encoded;
+                }
+                payload = target - base;
+            };
+            let mut bytes = complete;
+            bytes.extend_from_slice(&truncated);
+            assert_eq!(bytes.len(), MAX_WIRE);
+            let read = w.begin_read(generation).unwrap();
+            w.complete_read(generation, read, &bytes).unwrap();
+            assert_eq!(w.input_remaining(generation).unwrap(), 0);
+            // Waiting for the missing body would stall every pending
+            // acknowledgement forever, so the driver fails closed instead.
+            assert!(matches!(w.next_write(generation), Err(WireError::Wire)));
+            assert!(w.state().unwrap().input_uncertain());
+            assert!(w.state().unwrap().is_fenced());
+        }
+    }
+
+    #[test]
+    fn staged_duplicate_never_blocks_the_acknowledgement_that_releases_it() {
+        let dir = Dir::new();
+        let mut cfg = config(Version::V311);
+        cfg.max_in_flight = 2;
+        let mut w = DurableWire::new(DurableStore::create_new(&dir.file(), cfg).unwrap()).unwrap();
+        let generation = connect(&mut w, false);
+        // Two held messages fill the retention budget, so later arrivals stage.
+        for id in [5u16, 6] {
+            assert!(matches!(
+                feed(&mut w, generation, incoming_publish(id)),
+                WireEvent::Progress
+            ));
+            let rec = w.next_write(generation).unwrap().unwrap();
+            w.complete_write(generation, rec.id, true).unwrap();
+        }
+        assert!(matches!(
+            feed(&mut w, generation, incoming_publish(7)),
+            WireEvent::Progress
+        ));
+        assert_eq!(w.deferred.len(), 1);
+        // A retransmission of an exchange we already hold stages as well.
+        let duplicate = Packet::Publish(PublishPacket {
+            dup: true,
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            topic: "in".into(),
+            packet_id: Some(5),
+            payload: vec![5u8].into(),
+            properties: Properties::new(),
+        });
+        assert!(matches!(
+            feed(&mut w, generation, duplicate),
+            WireEvent::Progress
+        ));
+        assert_eq!(w.deferred.len(), 2);
+        // The PUBREL that releases packet 5 must not wait behind the staging.
+        assert!(matches!(
+            feed(&mut w, generation, Packet::PubRel(SimpleAck::success(5))),
+            WireEvent::Progress
+        ));
+        let comp = w.next_write(generation).unwrap().unwrap();
+        assert!(matches!(decode(&comp.bytes, w.version), Packet::PubComp(a) if a.packet_id == 5));
+        w.complete_write(generation, comp.id, true).unwrap();
+        let deliveries = w.state().unwrap().deliveries();
+        assert_eq!(deliveries.len(), 1);
+        let delivery = *deliveries.keys().next().unwrap();
+        assert_eq!(deliveries[&delivery].payload, vec![5]);
+        // The redundant staged copy is gone; the fresh message is still queued.
+        assert_eq!(w.deferred.len(), 1);
+        assert_eq!(w.deferred.front().unwrap().packet, 7);
+        w.acknowledge_delivery(delivery).unwrap();
+        assert!(matches!(
+            w.poll(generation).unwrap(),
+            Some(WireEvent::Progress)
+        ));
+        assert!(w.deferred.is_empty());
+        assert_eq!(w.state().unwrap().held_inbound_packets(), vec![6, 7]);
+    }
+
+    #[test]
     fn staged_publish_and_raw_input_use_separate_budgets() {
         for version in [Version::V311, Version::V5] {
             let dir = Dir::new();
@@ -1388,15 +1581,15 @@ mod tests {
         assert!(w.state().unwrap().input_uncertain());
     }
 
-    /// An MQTT 5 peer may terminate a written PUBLISH with a negative PUBREC,
-    /// and the driver can never distinguish that from a lost successful
-    /// acknowledgement when no read was registered. The retired exchange is
-    /// therefore only retransmitted with DUP on a session the peer confirms as
-    /// present, and the outcome reported to the application is the peer's
-    /// answer to that retransmission; a rejection is never reported as a
-    /// publication.
+    /// An MQTT 5 peer may terminate a written PUBLISH with a negative PUBREC and
+    /// then discard the exchange. When no read was registered the driver cannot
+    /// distinguish that from a lost successful acknowledgement, and a resumed
+    /// session does not prove the peer retained a rejected exchange. The
+    /// generation is therefore fenced: the PUBLISH is never retransmitted, even
+    /// if the peer would now accept it, and the application must report the
+    /// unknown effect explicitly before it resets.
     #[test]
-    fn unobserved_negative_pubrec_can_only_replay_on_a_confirmed_session() {
+    fn unobserved_negative_pubrec_is_fenced_and_never_retransmitted() {
         let dir = Dir::new();
         let mut w = create(&dir, Version::V5);
         let generation = connect(&mut w, false);
@@ -1407,35 +1600,43 @@ mod tests {
             decode(&publish.bytes, w.version),
             Packet::Publish(p) if !p.dup && p.packet_id == Some(1)
         ));
-        // The peer's answer, including any negative PUBREC, is never read.
+        // The peer rejected this PUBLISH with 0x87 and its answer was never
+        // read. Bytes may also have escaped before any completion notification.
         drop(w);
 
         let mut w = recover(&dir, Version::V5);
-        let generation = connect(&mut w, true);
+        let state = w.state().unwrap();
+        assert!(state.is_fenced());
+        assert!(!state.input_pending());
+        assert_eq!(state.unsettled_outbound(), vec![(1, 1)]);
+        // A peer that would accept a retransmission must still not receive one:
+        // the fenced owner refuses to start any session until it is resolved.
+        assert!(matches!(
+            w.start_connect(false, Some(u32::MAX)),
+            Err(WireError::Model(ModelError::State))
+        ));
+        w.abandon_outbound(1).unwrap();
+        assert_eq!(
+            w.state().unwrap().outcomes().get(&1),
+            Some(&Outcome::UnknownEffect {
+                reason: None,
+                may_have_been_sent: true
+            })
+        );
+        w.acknowledge_outcome(1).unwrap();
+        // Recovery already fenced the owner; only the reset remains.
+        w.reset_uncertain().unwrap();
+        assert!(!w.state().unwrap().is_fenced());
+
+        // Only after an explicit reset can a fresh session carry new work.
+        let generation = connect(&mut w, false);
+        w.publish(generation, 2, "out".into(), b"v".to_vec())
+            .unwrap();
         let retry = w.next_write(generation).unwrap().unwrap();
         assert!(matches!(
             decode(&retry.bytes, w.version),
-            Packet::Publish(p) if p.dup && p.packet_id == Some(1)
+            Packet::Publish(p) if !p.dup && p.packet_id == Some(2)
         ));
-        w.complete_write(generation, retry.id, true).unwrap();
-        assert!(matches!(
-            feed(
-                &mut w,
-                generation,
-                Packet::PubRec(SimpleAck {
-                    packet_id: 1,
-                    reason_code: 0x87,
-                    properties: Properties::new(),
-                })
-            ),
-            WireEvent::Progress
-        ));
-        assert!(w.next_write(generation).unwrap().is_none());
-        assert_eq!(
-            w.state().unwrap().outcomes().get(&1),
-            Some(&Outcome::Rejected { reason: 0x87 })
-        );
-        assert!(w.state().unwrap().unsettled_outbound().is_empty());
     }
 
     #[test]
@@ -1638,6 +1839,12 @@ mod tests {
                 .unwrap();
             let publish = w.next_write(generation).unwrap().unwrap();
             w.complete_write(generation, publish.id, true).unwrap();
+            // Settle the PUBREC so this test isolates lost-session handling from
+            // the conservative MQTT 5 unobserved-PUBREC fence.
+            assert!(matches!(
+                feed(&mut w, generation, Packet::PubRec(SimpleAck::success(1))),
+                WireEvent::Progress
+            ));
             w.begin_retirement(generation).unwrap();
             w.acknowledge_retired(generation).unwrap();
             let (generation, connect) = w
@@ -1794,6 +2001,31 @@ mod tests {
             w.reset_uncertain().unwrap();
             return;
         }
+        if stage == "verify-fenced" {
+            // A written MQTT 5 PUBLISH whose PUBREC was never recorded may have
+            // been rejected, so recovery must not retransmit it.
+            assert!(w.state().unwrap().is_fenced());
+            assert_eq!(w.state().unwrap().unsettled_outbound(), vec![(17, 1)]);
+            let expiry = w.version.is_v5().then_some(u32::MAX);
+            assert!(w.start_connect(false, expiry).is_err());
+            w.abandon_outbound(1).unwrap();
+            assert_eq!(
+                w.state().unwrap().outcomes().get(&17),
+                Some(&Outcome::UnknownEffect {
+                    reason: None,
+                    may_have_been_sent: true
+                })
+            );
+            w.acknowledge_outcome(17).unwrap();
+            w.reset_uncertain().unwrap();
+            assert!(!w.state().unwrap().is_fenced());
+            assert_ne!(
+                w.state().unwrap().next_packet_id().unwrap(),
+                1,
+                "an abandoned packet identifier must not be reused"
+            );
+            return;
+        }
         if stage == "verify" {
             assert_eq!(
                 w.state().unwrap().outcomes().get(&17),
@@ -1930,6 +2162,12 @@ mod tests {
             drop(stream);
             // Old process has exited and the old socket has been dropped before
             // the next worker asserts foreign-I/O quiescence.
+            if version == Version::V5 {
+                // The peer may have rejected this PUBLISH; the driver must not
+                // retransmit it, so the application resolves the unknown effect.
+                assert!(spawn("verify-fenced").wait().unwrap().success());
+                continue;
+            }
             let mut second = spawn("resume");
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -2100,6 +2338,10 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(100));
                     if read_in_flight {
                         assert!(spawn("verify-input-uncertain").wait().unwrap().success());
+                    } else if version == Version::V5 {
+                        // The written PUBLISH may have been rejected and its
+                        // PUBREC never read, so MQTT 5 recovery is fenced.
+                        assert!(spawn("verify-fenced").wait().unwrap().success());
                     } else {
                         assert!(spawn("resume").wait().unwrap().success());
                         assert!(spawn("verify").wait().unwrap().success());

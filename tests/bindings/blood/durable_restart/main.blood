@@ -93,6 +93,16 @@ priv fn work() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Fs, stem_
     } else if mode == "verify-acked" {
         let state = stem_mqtt.f_DurableQos2Session_snapshot(session)?
         assert(state.f_outcomes.len() == 0 && state.f_last_operation_id == 42u64)
+    } else if mode == "verify-unknown" {
+        let state = stem_mqtt.f_DurableQos2Session_snapshot(session)?
+        assert(state.f_fenced && state.f_pending_operations.len() == 1)
+        stem_mqtt.f_DurableQos2Session_abandon_operation(session, 42u64)?
+        let after = stem_mqtt.f_DurableQos2Session_snapshot(session)?
+        assert(after.f_outcomes.len() == 1 && after.f_outcomes.view_of()[0].f_kind is .V_UnknownEffect)
+        stem_mqtt.f_DurableQos2Session_acknowledge_outcome(session, 42u64)?
+        stem_mqtt.f_DurableQos2Session_reset_uncertain(session)?
+        let reset = stem_mqtt.f_DurableQos2Session_snapshot(session)?
+        assert(!reset.f_fenced && reset.f_outcomes.len() == 0)
     } else if mode == "verify-uncertain" {
         let state = stem_mqtt.f_DurableQos2Session_snapshot(session)?
         assert(state.f_fenced && state.f_input_uncertain && state.f_pending_operations.len() == 1)

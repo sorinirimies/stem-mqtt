@@ -1433,6 +1433,37 @@ mod tests {
                 if cut == 1 {
                     assert!(store.state().unwrap().is_fenced(), "CONNECT cut {cut}");
                 }
+                // MQTT 5: a PUBLISH that was written while its PUBREC was never
+                // recorded may have been terminally rejected, so recovery
+                // fences it instead of retransmitting. Cuts 4 and 5 are exactly
+                // the "attempted, no PUBREC" window.
+                if version == Version::V5 && (4..=5).contains(&cut) {
+                    assert!(store.state().unwrap().is_fenced(), "cut {cut}");
+                    assert_eq!(
+                        store.state().unwrap().unsettled_outbound(),
+                        vec![(100, 7)],
+                        "cut {cut}"
+                    );
+                    assert!(matches!(
+                        store.commit(Record::Connect {
+                            clean: false,
+                            expiry: Some(u32::MAX),
+                        }),
+                        Err(StoreError::Transition(_))
+                    ));
+                    store.commit(Record::AbandonOutbound { packet: 7 }).unwrap();
+                    assert_eq!(
+                        store.state().unwrap().outcomes().get(&100),
+                        Some(&Outcome::UnknownEffect {
+                            reason: None,
+                            may_have_been_sent: true
+                        })
+                    );
+                    store.commit(Record::AckOutcome { operation: 100 }).unwrap();
+                    store.commit(Record::Reset).unwrap();
+                    assert!(!store.state().unwrap().is_fenced());
+                    continue;
+                }
                 if (3..=8).contains(&cut) {
                     store
                         .commit(Record::Connect {
