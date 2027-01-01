@@ -1,5 +1,5 @@
 use std/assert
-use ../ci/darling_tests.nu [test_executables summarize skip_args binary_skipped run_one isolate_tests run_isolated workspace_smoke_args]
+use ../ci/darling_tests.nu [test_executables summarize skip_args binary_skipped run_one isolate_tests single_attempt_isolation run_isolated workspace_smoke_args]
 use ../ci/darling_update.nu observed_results
 use runner.nu run-tests
 
@@ -131,11 +131,19 @@ def "test darling tests: run_one kills a hung launcher and its children, no 24 m
 def "test darling tests: only the observed flaky suites use isolation" [] {
     let base = '/w/target/x86_64-apple-darwin/debug/build'
     assert (isolate_tests $"($base)/stem-mqtt-broker/0123456789abcdef/out/wire-0123456789abcdef")
+    assert (isolate_tests $"($base)/stem-mqtt-broker/0123456789abcdef/out/integration-0123456789abcdef")
+    assert (isolate_tests $"($base)/stem-mqtt-client/0123456789abcdef/out/mqtt_client-0123456789abcdef")
     assert (isolate_tests $"($base)/stem-mqtt-client-blocking/0123456789abcdef/out/mqtt_client_blocking-0123456789abcdef")
     assert (isolate_tests $"($base)/stem-mqtt-client-blocking/0123456789abcdef/out/tls-0123456789abcdef")
     assert (isolate_tests $"($base)/stem-mqtt-client/0123456789abcdef/out/robustness_auth-0123456789abcdef")
     assert (not (isolate_tests $"($base)/stem-mqtt-broker/0123456789abcdef/out/tls-0123456789abcdef"))
+    assert (not (isolate_tests $"($base)/stem-mqtt-broker/0123456789abcdef/out/mqtt_client-0123456789abcdef"))
+    assert (not (isolate_tests $"($base)/stem-mqtt-client/0123456789abcdef/out/integration-0123456789abcdef"))
     assert (not (isolate_tests $"($base)/stem-mqtt-client/0123456789abcdef/out/robustness_exchange-0123456789abcdef"))
+    assert (single_attempt_isolation $"($base)/stem-mqtt-broker/0123456789abcdef/out/integration-0123456789abcdef")
+    assert (single_attempt_isolation $"($base)/stem-mqtt-client/0123456789abcdef/out/mqtt_client-0123456789abcdef")
+    assert (not (single_attempt_isolation $"($base)/stem-mqtt-broker/0123456789abcdef/out/wire-0123456789abcdef"))
+    assert (not (single_attempt_isolation $"($base)/stem-mqtt-client/0123456789abcdef/out/robustness_auth-0123456789abcdef"))
 }
 
 # Use an actual native libtest fixture to exercise discovery, exact selection,
@@ -180,29 +188,74 @@ def "test darling tests: isolated execution reports a failed test and continues"
 def "test darling tests: ci runner selects isolation and reports failure to updater" [] {
     let dir = (mktemp -d -t darling-isolate-cli-XXXXXX)
     let bins = $dir | path join bin
-    let target = $dir | path join stem-mqtt-client 0123456789abcdef out
-    mkdir $bins $target
+    mkdir $bins
     let source = $dir | path join fixture.rs
-    let exe = $target | path join robustness_auth-0123456789abcdef
+    let fixture = $dir | path join fixture
     let darling = $bins | path join darling
     "#[test] fn alpha() { panic!(\"intentional\"); }\n#[test] fn beta() {}\n" | save $source
-    ^rustc --test $source -o $exe
+    ^rustc --test $source -o $fixture
     assert equal $env.LAST_EXIT_CODE 0
     '#!/bin/sh
 exec "$@"
 ' | save $darling
     chmod +x $darling
     let script = $env.FILE_PWD | path join ../ci/darling_tests.nu
-    let result = (with-env {PATH: ($env.PATH | prepend $bins)} {
-        ^nu $script run $exe --no-skips --show-output --attempts 1 --timeout-secs 5 | complete
-    })
-    let observed = observed_results $result.stdout
+    for suite in [
+        {crate: stem-mqtt-client, name: robustness_auth}
+        {crate: stem-mqtt-client, name: mqtt_client}
+        {crate: stem-mqtt-broker, name: integration}
+    ] {
+        let target = $dir | path join $suite.crate 0123456789abcdef out
+        mkdir $target
+        let exe = $target | path join $"($suite.name)-0123456789abcdef"
+        cp $fixture $exe
+        let result = (with-env {PATH: ($env.PATH | prepend $bins)} {
+            ^nu $script run $exe --no-skips --show-output --attempts 1 --timeout-secs 5 | complete
+        })
+        let observed = observed_results $result.stdout
+        assert equal $result.exit_code 1
+        assert ($result.stdout | str contains 'discovered 2 tests for isolated execution')
+        assert equal (($observed.binaries | where code == 1) | length) 1
+        assert equal (($observed.tests | where name == alpha | where status == FAILED) | length) 1
+        assert equal (($observed.tests | where name == beta | where status == ok) | length) 1
+    }
     rm -rf $dir
-    assert equal $result.exit_code 1
-    assert ($result.stdout | str contains 'discovered 2 tests for isolated execution')
-    assert equal (($observed.binaries | where code == 1) | length) 1
-    assert equal (($observed.tests | where name == alpha | where status == FAILED) | length) 1
-    assert equal (($observed.tests | where name == beta | where status == ok) | length) 1
+}
+
+# A first-attempt failure must not be hidden by per-case retries in either
+# newly isolated suite, even when the caller passes the existing retry limit.
+def "test darling tests: newly isolated suites fail on the first failure" [] {
+    let dir = (mktemp -d -t darling-isolate-strict-XXXXXX)
+    let bins = $dir | path join bin
+    mkdir $bins
+    let darling = $bins | path join darling
+    '#!/bin/sh
+exec "$@"
+' | save $darling
+    chmod +x $darling
+    let script = $env.FILE_PWD | path join ../ci/darling_tests.nu
+    for suite in [{crate: stem-mqtt-client, name: mqtt_client} {crate: stem-mqtt-broker, name: integration}] {
+        let target = $dir | path join $suite.crate 0123456789abcdef out
+        mkdir $target
+        let exe = $target | path join $"($suite.name)-0123456789abcdef"
+        '#!/bin/sh
+base=$(dirname "$0")
+case " $* " in
+  *" --list "*) printf "alpha: test\n\n1 test, 0 benchmarks\n" ;;
+  *)
+    if [ ! -e "$base/attempted" ]; then touch "$base/attempted"; echo "first failure" >&2; exit 1; fi
+    printf "running 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n" ;;
+esac
+' | save $exe
+        chmod +x $exe
+        let result = (with-env {PATH: ($env.PATH | prepend $bins)} {
+            ^nu $script run $exe --no-skips --attempts 3 --timeout-secs 5 | complete
+        })
+        assert equal $result.exit_code 1
+        assert ($result.stdout | str contains 'FAIL alpha after 1 attempts')
+        assert ($result.stderr | str contains 'first failure')
+    }
+    rm -rf $dir
 }
 
 def "test darling tests: isolated retries are visible and keep final results" [] {
