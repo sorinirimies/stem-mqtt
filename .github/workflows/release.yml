@@ -319,6 +319,7 @@ jobs:
           cp target/x86_64-unknown-linux-gnu/release/libmqtt_blood_facade.so blood-release/
           (cd blood-release && sha256sum libmqtt_blood_facade.so > libmqtt_blood_facade.so.sha256)
           git rev-parse HEAD > blood-release/blood-facade-source.txt
+          bash scripts/ci/blood_glibc_requirement.sh blood-release/libmqtt_blood_facade.so > blood-release/blood-facade-glibc.txt
       - name: Smoke test the exact release library with real Blood consumers
         run: |
           set -euo pipefail
@@ -332,6 +333,7 @@ jobs:
             blood-release/libmqtt_blood_facade.so
             blood-release/libmqtt_blood_facade.so.sha256
             blood-release/blood-facade-source.txt
+            blood-release/blood-facade-glibc.txt
           if-no-files-found: error
           retention-days: 30
 

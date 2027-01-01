@@ -39,8 +39,11 @@ be deleted — read the job logs of the first release.
 The release workflow builds a Linux x86-64 Blood facade from the validated
 release source SHA, runs independent Blood Path and Git consumers against that
 release-profile library, and attaches `libmqtt_blood_facade.so`, its SHA-256
-file, and `blood-facade-source.txt` to the GitHub release. The source revision
-and checksum are checked again after artifact download, before release upload.
+file, `blood-facade-source.txt`, and `blood-facade-glibc.txt` to the GitHub release.
+The glibc manifest is the highest GLIBC symbol or known ABI requirement of the ELF, not
+a guarantee of compatibility with any particular distribution. The source
+revision, checksum and glibc manifest are checked again after artifact download,
+before release upload.
 The checksum detects corruption, not substitution of both asset and checksum.
 Older Blood assets and Hex NIFs are retained by release pruning.
 

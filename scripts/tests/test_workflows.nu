@@ -290,6 +290,46 @@ def "test workflows: release wheels and Blood facade are required and verified" 
     assert equal $verify 'bash scripts/ci/verify_release_assets.sh artifacts'
 }
 
+# The required filenames must track every actual workflow build matrix entry.
+def "test workflows: release verifier covers each produced matrix asset" [] {
+    let root = root
+    let jobs = (open ($root | path join .github workflows release.yml)).jobs
+    let version = "1.2.3"
+    let broker = ($jobs.build-broker.strategy.matrix.include | each {|row|
+        let ext = if $row.suffix == ".exe" { "zip" } else { "tar.gz" }
+        $"mqtt-broker-($version)-($row.target).($ext)"
+    })
+    let client = ($jobs.build-client.strategy.matrix.include | each {|row|
+        let ext = if $row.ext == "dll" { "zip" } else { "tar.gz" }
+        $"mqtt-client-($version)-($row.target).($ext)"
+    })
+    let nif = ($jobs.build-nif.strategy.matrix.include | each {|row|
+        $"($row.final)-v($version)-nif-2.15-($row.target).($row.ext).tar.gz"
+    })
+    let bindings = ($jobs.bindings.strategy.matrix.language | each {|lang| $"bindings-($lang).zip" })
+    let packages = [kotlin-publish-inputs.tar.gz $"stem-mqtt-kotlin-($version).jar" $"stem-mqtt-android-($version).aar" $"StemMqttSwift-($version).zip"]
+    let actual = (with-env {RELEASE_VERSION: $version} { ^bash ($root | path join scripts ci verify_release_assets.sh) --list-non-python | lines | sort })
+    assert equal $actual ([$broker $client $nif $bindings $packages] | flatten | sort)
+    let broker_package = ($jobs.build-broker.steps | where {|step| ($step.name? | default "") == "Package" } | first | get run)
+    let client_package = ($jobs.build-client.steps | where {|step| ($step.name? | default "") == "Package" } | first | get run)
+    let nif_package = ($jobs.build-nif.steps | where {|step| ($step.name? | default "") == "Package" } | first | get run)
+    let binding_package = ($jobs.bindings.steps | where {|step| ($step.name? | default "") == "Validate and zip bindings" } | first | get run)
+    let kotlin_package = ($jobs.build-kotlin.steps | where {|step| ($step.name? | default "") == "Validate and stage publication inputs" } | first | get run)
+    assert ($broker_package | str contains 'out="mqtt-broker-${{ needs.validate.outputs.version }}-${{ matrix.target }}"')
+    assert ($client_package | str contains 'out="mqtt-client-${{ needs.validate.outputs.version }}-${{ matrix.target }}"')
+    assert ($nif_package | str contains 'name="${{ matrix.final }}-v${{ needs.validate.outputs.version }}-nif-2.15-${{ matrix.target }}.${{ matrix.ext }}"')
+    assert ($binding_package | str contains 'zip -qr "bindings-${{ matrix.language }}.zip"')
+    for name in ['kotlin-publish-inputs.tar.gz' 'stem-mqtt-kotlin-${{ needs.validate.outputs.version }}.jar' 'stem-mqtt-android-${{ needs.validate.outputs.version }}.aar'] {
+        assert ($kotlin_package | str contains $name)
+    }
+    let swift = (open --raw ($root | path join packaging swift build_xcframework.sh))
+    assert ($swift | str contains 'StemMqttSwift-${version}.zip')
+    let build = ($jobs.build-blood-native.steps | each {|step| $step.run? | default "" } | str join "\n")
+    assert ($build | str contains 'blood_glibc_requirement.sh blood-release/libmqtt_blood_facade.so > blood-release/blood-facade-glibc.txt')
+    let upload = ($jobs.build-blood-native.steps | where {|step| ($step.uses? | default "") starts-with "actions/upload-artifact" } | first)
+    assert ($upload.with.path | str contains 'blood-release/blood-facade-glibc.txt')
+}
+
 # Only the newest release keeps its binaries, on both hosts, right after the release
 # is created (notes and tags stay).
 def "test workflows: releases prune older binaries" [] {

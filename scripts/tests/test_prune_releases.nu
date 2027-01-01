@@ -46,7 +46,7 @@ def "test prune releases: precompiled NIFs stay on every release" [] {
 def "test prune releases: matching Blood assets survive on older releases" [] {
     let gh = [
         { tagName: "v2", assets: [{ name: "a.zip" }] }
-        { tagName: "v1", assets: [{ name: "a.zip" } { name: "libmqtt_blood_facade.so" } { name: "libmqtt_blood_facade.so.sha256" } { name: "blood-facade-source.txt" }] }
+        { tagName: "v1", assets: [{ name: "a.zip" } { name: "libmqtt_blood_facade.so" } { name: "libmqtt_blood_facade.so.sha256" } { name: "blood-facade-source.txt" } { name: "blood-facade-glibc.txt" }] }
     ]
     assert equal (doomed (from_gh $gh) "v2" | get name) ["a.zip"]
 }
