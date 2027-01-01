@@ -30,11 +30,20 @@ not an actual-fork test. These preliminary measures require independent review.
 They do not provide durable MQTT recovery, application acknowledgement,
 rollback protection or a production storage guarantee. A separate private
 `foreign_qos2_durable_model.rs` reducer and
-`foreign_qos2_durable_store.rs` adapter now experiment with syncing typed
+`foreign_qos2_durable_store.rs` adapter experiment with syncing typed
 transitions and retaining delivery/outcome records until explicit model-level
-acknowledgements. They are not wired to MQTT transport, application APIs or
-Blood; scripted child-process restart tests are not broker interoperability or
-crash-durability proof.
+acknowledgements. A private `foreign_qos2_durable_wire.rs` prototype drives a
+restricted MQTT wire subset using caller-owned transport; none of these modules
+is exposed to application APIs or Blood. Private tests include scripted and
+project-broker process-restart cases, but do not establish power-loss safety,
+complete interoperability or production crash durability. A read intent is
+committed before foreign input is issued, and unresolved input after restart
+requires explicit uncertainty handling. The wire prototype serializes writes
+behind outstanding foreign reads; its bounded MQTT 3.1.1 excess-input staging
+fences instead of dropping packets when full. MQTT 5 advertises a receive
+maximum. The append-only adapter reserves room for cleanup and offers a
+validated read-only export for full legacy journals; it has no compaction and
+will eventually backpressure new work. These measures remain under review.
 
 ## Objective and limits
 
@@ -87,10 +96,12 @@ is committed durably. In particular:
   allowing the next dependent write. A completed disk record whose return was
   lost can represent an operation that did not actually run; its recovery
   semantics must therefore be conservative, never a false success.
-* Storage errors, resource exhaustion, corrupt or unrecognized state, and
-  uncertain commit outcomes fence new I/O and prevent acknowledgement of
-  success. Do not recover by silently starting a new empty session. Explicit
-  reset must preserve or return unresolved inbound and outbound effects.
+* Storage I/O errors, corrupt or unrecognized state, and uncertain commit
+  outcomes fence new I/O and prevent acknowledgement of success. Known
+  capacity backpressure must occur before admission or output and leave enough
+  reserved room for explicit cleanup. Do not recover by silently starting a
+  new empty session. Explicit reset must preserve or return unresolved inbound
+  and outbound effects.
 
 Neither generation numbers, owner-bound I/O tickets, `Instant`, raw socket
 handles, nor pointers are portable across a process restart. A restored session

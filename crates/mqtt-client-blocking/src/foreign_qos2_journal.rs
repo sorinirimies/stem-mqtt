@@ -236,8 +236,66 @@ impl Journal {
         Ok(())
     }
 
+    pub(crate) fn has_reserve(
+        &self,
+        reserve_records: u64,
+        reserve_bytes: u64,
+    ) -> Result<bool, JournalError> {
+        self.ensure_owner()?;
+        Ok(self
+            .sequence
+            .checked_add(reserve_records)
+            .is_some_and(|n| n <= MAX_RECORDS)
+            && self
+                .length
+                .checked_add(reserve_bytes)
+                .is_some_and(|n| n <= MAX_JOURNAL))
+    }
+
+    /// Check space for one record plus caller-computed terminalization reserve.
+    /// A refusal occurs before any write and does not poison the journal.
+    pub(crate) fn can_append_with_reserve(
+        &self,
+        data_len: usize,
+        reserve_records: u64,
+        reserve_bytes: u64,
+    ) -> Result<bool, JournalError> {
+        self.ensure_owner()?;
+        if data_len > MAX_RECORD {
+            return Ok(false);
+        }
+        let count = self
+            .sequence
+            .checked_add(1)
+            .and_then(|n| n.checked_add(reserve_records));
+        let bytes = self
+            .length
+            .checked_add(FRAME_OVERHEAD)
+            .and_then(|n| n.checked_add(data_len as u64))
+            .and_then(|n| n.checked_add(reserve_bytes));
+        Ok(count.is_some_and(|n| n <= MAX_RECORDS) && bytes.is_some_and(|n| n <= MAX_JOURNAL))
+    }
+
     pub(crate) fn append(&mut self, data: &[u8]) -> Result<u64, JournalError> {
         self.append_with_sync(data, File::sync_all)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_without_sync_for_fixture(
+        &mut self,
+        data: &[u8],
+    ) -> Result<u64, JournalError> {
+        self.append_with_sync(data, |_| Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_remaining(&self) -> (u64, u64) {
+        (MAX_RECORDS - self.sequence, MAX_JOURNAL - self.length)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_fixture(&self) -> io::Result<()> {
+        self.file.sync_all()
     }
 
     #[cfg(test)]

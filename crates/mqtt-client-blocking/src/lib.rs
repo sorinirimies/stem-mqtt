@@ -40,6 +40,11 @@ pub mod foreign_qos2;
 #[allow(dead_code)]
 mod foreign_qos2_durable_model;
 
+// Private wire adapter experiment; no public or Blood API.
+#[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
+#[allow(dead_code)]
+mod foreign_qos2_durable_wire;
+
 // Private reducer/journal integration; not a network driver or public API.
 #[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
 #[allow(dead_code)]

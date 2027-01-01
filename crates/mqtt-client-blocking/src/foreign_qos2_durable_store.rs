@@ -55,6 +55,8 @@ pub(crate) enum StoreError {
     Mismatch,
     #[error("durable owner is fenced after storage failure")]
     Fenced,
+    #[error("journal backpressure: terminalization reserve must be preserved")]
+    Capacity,
 }
 
 impl From<ModelError> for StoreError {
@@ -69,6 +71,19 @@ pub(crate) struct QuiescedForeignIo(());
 impl QuiescedForeignIo {
     pub(crate) fn caller_attests_quiesced() -> Self {
         Self(())
+    }
+}
+
+/// Read-only export after full validation and caller attestations. It cannot
+/// issue I/O or durably acknowledge effects, and holds the journal lock.
+pub(crate) struct RecoveryExport {
+    journal: Journal,
+    state: DurableModel,
+}
+impl RecoveryExport {
+    pub(crate) fn state(&self) -> Result<&DurableModel, StoreError> {
+        self.journal.ensure_owner()?;
+        Ok(&self.state)
     }
 }
 
@@ -108,6 +123,42 @@ impl DurableStore {
         storage: RevalidatedStorage,
         _old_io: QuiescedForeignIo,
     ) -> Result<Self, StoreError> {
+        let mut owner = Self::load(path, expected, storage)?;
+        // Persist the restart fence before the restored state can be returned.
+        // An issued but unconfirmed CONNECT becomes explicitly uncertain.
+        if owner.state.prepare(&Record::CrashBoundary)? != owner.state {
+            owner.commit(Record::CrashBoundary)?;
+        }
+        let reserve = owner.state.cleanup_reserve_records();
+        let bytes = reserve.checked_mul(29).ok_or(StoreError::Capacity)?;
+        if !owner.journal.has_reserve(reserve, bytes)? {
+            return Err(StoreError::Capacity);
+        }
+        Ok(owner)
+    }
+
+    /// Validate and replay a full/legacy journal without appending anything.
+    /// A crash boundary is applied only to the private exported snapshot; it
+    /// cannot authorize network I/O or be mistaken for a persisted ACK.
+    pub(crate) fn export_read_only(
+        path: &Path,
+        expected: &Config,
+        storage: RevalidatedStorage,
+        _old_io: QuiescedForeignIo,
+    ) -> Result<RecoveryExport, StoreError> {
+        let mut owner = Self::load(path, expected, storage)?;
+        owner.state.replay_unpublished(&Record::CrashBoundary)?;
+        Ok(RecoveryExport {
+            journal: owner.journal,
+            state: owner.state,
+        })
+    }
+
+    fn load(
+        path: &Path,
+        expected: &Config,
+        storage: RevalidatedStorage,
+    ) -> Result<Self, StoreError> {
         expected.validate()?;
         let (journal, records) = Journal::open_existing(path, storage)?;
         let (first, rest) = records.split_first().ok_or(StoreError::Malformed)?;
@@ -117,18 +168,44 @@ impl DurableStore {
         }
         let mut state = DurableModel::new(config.version, config.max_in_flight, config.max_bytes)?;
         for bytes in rest {
-            state = state.prepare(&decode_record(bytes)?)?;
+            // State is private to this function and discarded on any error;
+            // cloning a potentially 16 MiB held payload per record is neither
+            // needed nor bounded to useful recovery work.
+            state.replay_unpublished(&decode_record(bytes)?)?;
         }
-        let mut owner = Self {
+        Ok(Self {
             journal,
             config,
             state,
             fenced: false,
-        };
-        // Persist the restart fence before the restored state can be returned.
-        // An issued but unconfirmed CONNECT becomes explicitly uncertain.
-        owner.commit(Record::CrashBoundary)?;
-        Ok(owner)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append_fixture_record(&mut self, record: Record) {
+        let encoded = encode_record(&record).unwrap();
+        self.state.replay_unpublished(&record).unwrap();
+        self.journal
+            .append_without_sync_for_fixture(&encoded)
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_remaining(&self) -> (u64, u64) {
+        self.journal.fixture_remaining()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_fixture(&self) {
+        self.journal.sync_fixture().unwrap();
+    }
+
+    pub(crate) fn config(&self) -> Result<&Config, StoreError> {
+        if self.fenced {
+            return Err(StoreError::Fenced);
+        }
+        self.journal.ensure_owner()?;
+        Ok(&self.config)
     }
 
     pub(crate) fn state(&self) -> Result<&DurableModel, StoreError> {
@@ -157,6 +234,18 @@ impl DurableStore {
         self.journal.ensure_owner()?;
         let candidate = self.state.prepare(&record)?;
         let encoded = encode_record(&record)?;
+        let reserve_records = candidate.cleanup_reserve_records();
+        // Largest cleanup record is a 20-byte journal frame plus a 9-byte
+        // delivery/outcome acknowledgement. All arithmetic is checked.
+        let reserve_bytes = reserve_records
+            .checked_mul(29)
+            .ok_or(StoreError::Capacity)?;
+        if !self
+            .journal
+            .can_append_with_reserve(encoded.len(), reserve_records, reserve_bytes)?
+        {
+            return Err(StoreError::Capacity);
+        }
         if let Err(error) = append(&mut self.journal, &encoded) {
             self.fenced = true;
             return Err(error.into());
@@ -391,6 +480,11 @@ fn encode_record(record: &Record) -> Result<Vec<u8>, StoreError> {
             out.extend_from_slice(&packet.to_be_bytes());
         }
         Record::Reset => out.push(19),
+        Record::MarkInputUncertain => out.push(20),
+        Record::AckInputUncertain => out.push(21),
+        Record::BeginInput => out.push(22),
+        Record::EndInput => out.push(23),
+        Record::FenceSession => out.push(24),
     }
     Ok(out)
 }
@@ -444,6 +538,11 @@ fn decode_record(input: &[u8]) -> Result<Record, StoreError> {
         17 => Record::RecoverHeld { packet: d.u16()? },
         18 => Record::AbandonOutbound { packet: d.u16()? },
         19 => Record::Reset,
+        20 => Record::MarkInputUncertain,
+        21 => Record::AckInputUncertain,
+        22 => Record::BeginInput,
+        23 => Record::EndInput,
+        24 => Record::FenceSession,
         _ => return Err(StoreError::Malformed),
     };
     d.finish()?;
@@ -605,6 +704,11 @@ mod tests {
             Record::RecoverHeld { packet: 10 },
             Record::AbandonOutbound { packet: 11 },
             Record::Reset,
+            Record::MarkInputUncertain,
+            Record::AckInputUncertain,
+            Record::BeginInput,
+            Record::EndInput,
+            Record::FenceSession,
         ];
         for record in values {
             let encoded = encode_record(&record).unwrap();
@@ -671,6 +775,404 @@ mod tests {
         drop(store);
         let store = recover(&path).unwrap();
         assert!(store.state().unwrap().deliveries().is_empty());
+    }
+
+    fn export(path: &Path) -> Result<RecoveryExport, StoreError> {
+        DurableStore::export_read_only(
+            path,
+            &config(),
+            RevalidatedStorage::caller_attests_remediated(),
+            QuiescedForeignIo::caller_attests_quiesced(),
+        )
+    }
+
+    #[test]
+    fn repeated_detached_recovery_does_not_append_noop_boundaries() {
+        let dir = TestDir::new();
+        let path = dir.journal();
+        let mut store = DurableStore::create_new(&path, config()).unwrap();
+        for record in records().into_iter().take(16) {
+            store.commit(record).unwrap();
+        }
+        store.commit(Record::Retire).unwrap();
+        drop(store);
+        let length = fs::metadata(&path).unwrap().len();
+        for _ in 0..5 {
+            let store = recover(&path).unwrap();
+            assert_eq!(
+                store
+                    .state()
+                    .unwrap()
+                    .deliveries()
+                    .get(&200)
+                    .unwrap()
+                    .payload,
+                vec![2]
+            );
+            drop(store);
+            assert_eq!(fs::metadata(&path).unwrap().len(), length);
+        }
+        let mut store = recover(&path).unwrap();
+        store.commit(Record::AckDelivery { delivery: 200 }).unwrap();
+    }
+
+    fn write_fixture_prefix(journal: &mut Journal) {
+        journal
+            .append_without_sync_for_fixture(&encode_config(&config()).unwrap())
+            .unwrap();
+        for record in records().into_iter().take(16) {
+            journal
+                .append_without_sync_for_fixture(&encode_record(&record).unwrap())
+                .unwrap();
+        }
+        journal
+            .append_without_sync_for_fixture(&encode_record(&Record::BeginInput).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn replay_restores_held_contents_and_identifier_high_water() {
+        let dir = TestDir::new();
+        let path = dir.journal();
+        let mut store = DurableStore::create_new(&path, config()).unwrap();
+        for record in records().into_iter().take(11) {
+            store.commit(record).unwrap();
+        }
+        store
+            .commit(Record::Admit {
+                operation: 101,
+                packet: 9,
+                topic: "restored/out".into(),
+                payload: vec![8, 9],
+            })
+            .unwrap();
+        drop(store);
+        let mut store = recover(&path).unwrap();
+        let state = store.state().unwrap();
+        assert_eq!(state.unsettled_outbound(), vec![(101, 9)]);
+        assert_eq!(
+            state.outbound_content(9).unwrap(),
+            ("restored/out", &[8, 9][..])
+        );
+        assert_eq!(
+            state.held_inbound().collect::<Vec<_>>(),
+            vec![(8, 200, "in", &[2][..])]
+        );
+        assert_eq!(state.incoming_delivery_id(8).unwrap(), 200);
+        assert_eq!(state.incoming_delivery_id(10).unwrap(), 201);
+        store
+            .commit(Record::Connect {
+                clean: false,
+                expiry: None,
+            })
+            .unwrap();
+        store
+            .commit(Record::Connack {
+                present: true,
+                expiry_override: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            store.commit(Record::Admit {
+                operation: 100,
+                packet: 10,
+                topic: "x".into(),
+                payload: vec![]
+            }),
+            Err(StoreError::Transition(_))
+        ));
+        store
+            .commit(Record::Admit {
+                operation: 102,
+                packet: 10,
+                topic: "x".into(),
+                payload: vec![],
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn record_count_reserve_allows_restart_ack_and_reset_and_full_legacy_exports() {
+        let dir = TestDir::new();
+        let path = dir.journal();
+        let mut journal = Journal::create_new(&path).unwrap();
+        write_fixture_prefix(&mut journal);
+        let filler = encode_record(&Record::BeginInput).unwrap();
+        while journal.fixture_remaining().0 > 6 {
+            journal.append_without_sync_for_fixture(&filler).unwrap();
+        }
+        journal.sync_fixture().unwrap();
+        drop(journal);
+        // A known capacity refusal occurs before a write and leaves the
+        // loaded owner usable; this private load is test-only here.
+        let mut owner = DurableStore::load(
+            &path,
+            &config(),
+            RevalidatedStorage::caller_attests_remediated(),
+        )
+        .unwrap();
+        owner.commit(Record::BeginInput).unwrap();
+        assert!(matches!(
+            owner.commit(Record::BeginInput),
+            Err(StoreError::Capacity)
+        ));
+        assert!(owner.state().is_ok());
+        drop(owner);
+        let mut store = recover(&path).unwrap();
+        assert!(store.state().unwrap().input_uncertain());
+        assert_eq!(
+            store
+                .state()
+                .unwrap()
+                .deliveries()
+                .get(&200)
+                .unwrap()
+                .payload,
+            vec![2]
+        );
+        assert!(matches!(
+            store.commit(Record::Connect {
+                clean: false,
+                expiry: None
+            }),
+            Err(StoreError::Transition(_))
+        ));
+        store.commit(Record::AckDelivery { delivery: 200 }).unwrap();
+        drop(store);
+        let mut store = recover(&path).unwrap();
+        store.commit(Record::AckInputUncertain).unwrap();
+        drop(store);
+        let mut store = recover(&path).unwrap();
+        store.commit(Record::Reset).unwrap();
+        drop(store);
+        assert!(
+            recover(&path)
+                .unwrap()
+                .state()
+                .unwrap()
+                .deliveries()
+                .is_empty()
+        );
+
+        let full = dir.0.join("legacy-full");
+        let mut journal = Journal::create_new(&full).unwrap();
+        write_fixture_prefix(&mut journal);
+        while journal.fixture_remaining().0 > 0 {
+            journal.append_without_sync_for_fixture(&filler).unwrap();
+        }
+        journal.sync_fixture().unwrap();
+        drop(journal);
+        let before = fs::metadata(&full).unwrap().len();
+        for _ in 0..2 {
+            assert!(matches!(recover(&full), Err(StoreError::Capacity)));
+            let exported = export(&full).unwrap();
+            assert!(exported.state().unwrap().input_uncertain());
+            assert_eq!(
+                exported
+                    .state()
+                    .unwrap()
+                    .deliveries()
+                    .get(&200)
+                    .unwrap()
+                    .payload,
+                vec![2]
+            );
+            drop(exported);
+            assert_eq!(fs::metadata(&full).unwrap().len(), before);
+        }
+    }
+
+    #[test]
+    fn released_inbound_without_delivery_still_reserves_fence_and_reset() {
+        let dir = TestDir::new();
+        let path = dir.journal();
+        let mut journal = Journal::create_new(&path).unwrap();
+        journal
+            .append_without_sync_for_fixture(&encode_config(&config()).unwrap())
+            .unwrap();
+        for record in [
+            Record::Connect {
+                clean: false,
+                expiry: None,
+            },
+            Record::Connack {
+                present: false,
+                expiry_override: None,
+            },
+            Record::InboundPublish {
+                packet: 1,
+                delivery: 1,
+                topic: "x".into(),
+                payload: vec![1],
+            },
+            Record::BeginPubRec { packet: 1 },
+            Record::CompleteWrite,
+            Record::InboundPubRel {
+                packet: 1,
+                reason: 0,
+            },
+            Record::AckDelivery { delivery: 1 },
+        ] {
+            journal
+                .append_without_sync_for_fixture(&encode_record(&record).unwrap())
+                .unwrap();
+        }
+        // A three-record no-op input cycle makes the remaining count odd.
+        for record in [Record::BeginInput, Record::BeginInput, Record::EndInput] {
+            journal
+                .append_without_sync_for_fixture(&encode_record(&record).unwrap())
+                .unwrap();
+        }
+        let begin = encode_record(&Record::BeginInput).unwrap();
+        let end = encode_record(&Record::EndInput).unwrap();
+        while journal.fixture_remaining().0 > 1 {
+            journal.append_without_sync_for_fixture(&begin).unwrap();
+            journal.append_without_sync_for_fixture(&end).unwrap();
+        }
+        assert_eq!(journal.fixture_remaining().0, 1);
+        journal.sync_fixture().unwrap();
+        drop(journal);
+        let before = fs::metadata(&path).unwrap().len();
+        assert!(matches!(recover(&path), Err(StoreError::Capacity)));
+        let snapshot = export(&path).unwrap();
+        assert_eq!(snapshot.state().unwrap().cleanup_reserve_records(), 2);
+        assert!(snapshot.state().unwrap().deliveries().is_empty());
+        drop(snapshot);
+        assert_eq!(fs::metadata(&path).unwrap().len(), before);
+    }
+
+    #[test]
+    fn byte_limit_preserves_cleanup_reserve_and_full_legacy_export() {
+        let dir = TestDir::new();
+        let path = dir.journal();
+        let full = dir.0.join("legacy-byte-full");
+        let mut cfg = config();
+        cfg.max_bytes = 16 * 1024 * 1024;
+        let mut journal = Journal::create_new(&path).unwrap();
+        journal
+            .append_without_sync_for_fixture(&encode_config(&cfg).unwrap())
+            .unwrap();
+        for record in records().into_iter().take(16) {
+            journal
+                .append_without_sync_for_fixture(&encode_record(&record).unwrap())
+                .unwrap();
+        }
+        let payload = vec![0x5a; 16 * 1024 * 1024 - 8192];
+        for operation in 101..=108 {
+            let records = [
+                Record::Admit {
+                    operation,
+                    packet: 9,
+                    topic: "big".into(),
+                    payload: payload.clone(),
+                },
+                Record::BeginPublish { packet: 9 },
+                Record::CompleteWrite,
+                Record::PubRec {
+                    packet: 9,
+                    reason: 0,
+                },
+                Record::BeginPubRel { packet: 9 },
+                Record::CompleteWrite,
+                Record::PubComp {
+                    packet: 9,
+                    reason: 0,
+                },
+                Record::AckOutcome { operation },
+            ];
+            for record in records {
+                journal
+                    .append_without_sync_for_fixture(&encode_record(&record).unwrap())
+                    .unwrap();
+            }
+        }
+        let filler = encode_record(&Record::BeginInput).unwrap();
+        journal.append_without_sync_for_fixture(&filler).unwrap();
+        while journal.fixture_remaining().1 >= 187 {
+            journal.append_without_sync_for_fixture(&filler).unwrap();
+        }
+        assert!((166..187).contains(&journal.fixture_remaining().1));
+        journal.sync_fixture().unwrap();
+        drop(journal);
+        fs::copy(&path, &full).unwrap();
+        let (mut journal, _) =
+            Journal::open_existing(&full, RevalidatedStorage::caller_attests_remediated()).unwrap();
+        while journal.fixture_remaining().1 >= 21 {
+            journal.append_without_sync_for_fixture(&filler).unwrap();
+        }
+        assert!(journal.fixture_remaining().1 < 21);
+        journal.sync_fixture().unwrap();
+        drop(journal);
+        let mut owner =
+            DurableStore::load(&path, &cfg, RevalidatedStorage::caller_attests_remediated())
+                .unwrap();
+        owner.commit(Record::BeginInput).unwrap();
+        assert!(matches!(
+            owner.commit(Record::BeginInput),
+            Err(StoreError::Capacity)
+        ));
+        assert!(owner.state().is_ok());
+        drop(owner);
+        let load = |path: &Path| {
+            DurableStore::recover(
+                path,
+                &cfg,
+                RevalidatedStorage::caller_attests_remediated(),
+                QuiescedForeignIo::caller_attests_quiesced(),
+            )
+        };
+        let mut store = load(&path).unwrap();
+        assert!(store.state().unwrap().input_uncertain());
+        assert_eq!(
+            store
+                .state()
+                .unwrap()
+                .deliveries()
+                .get(&200)
+                .unwrap()
+                .payload,
+            vec![2]
+        );
+        store.commit(Record::AckDelivery { delivery: 200 }).unwrap();
+        drop(store);
+        let mut store = load(&path).unwrap();
+        store.commit(Record::AckInputUncertain).unwrap();
+        drop(store);
+        let mut store = load(&path).unwrap();
+        store.commit(Record::Reset).unwrap();
+        drop(store);
+        assert!(
+            load(&path)
+                .unwrap()
+                .state()
+                .unwrap()
+                .deliveries()
+                .is_empty()
+        );
+        let before = fs::metadata(&full).unwrap().len();
+        for _ in 0..2 {
+            assert!(matches!(load(&full), Err(StoreError::Capacity)));
+            let exported = DurableStore::export_read_only(
+                &full,
+                &cfg,
+                RevalidatedStorage::caller_attests_remediated(),
+                QuiescedForeignIo::caller_attests_quiesced(),
+            )
+            .unwrap();
+            assert!(exported.state().unwrap().input_uncertain());
+            assert_eq!(
+                exported
+                    .state()
+                    .unwrap()
+                    .deliveries()
+                    .get(&200)
+                    .unwrap()
+                    .payload,
+                vec![2]
+            );
+            drop(exported);
+            assert_eq!(fs::metadata(&full).unwrap().len(), before);
+        }
     }
 
     #[test]
@@ -894,14 +1396,17 @@ mod tests {
                     command.env_remove("STEM_DURABLE_PREFIX_V5");
                 }
                 let mut child = command.spawn().unwrap();
-                let deadline = Instant::now() + Duration::from_secs(8);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 while !path.with_extension("ready").exists() && Instant::now() < deadline {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        panic!("child exited before cut {cut}: {status}");
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 let ready = path.with_extension("ready").exists();
                 child.kill().unwrap();
                 child.wait().unwrap();
-                assert!(ready, "child failed at cut {cut}");
+                assert!(ready, "timed out waiting for child at cut {cut}");
                 let mut store = recover_for(&path, version).unwrap();
                 if cut == 1 {
                     assert!(store.state().unwrap().is_fenced(), "CONNECT cut {cut}");

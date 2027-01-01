@@ -75,6 +75,16 @@ pub(crate) enum Record {
     AckOutcome {
         operation: u64,
     },
+    /// Register foreign input before any external read may consume bytes.
+    BeginInput,
+    /// Clear input intent only after all consumed bytes are durably reconciled.
+    EndInput,
+    /// Explicitly fence an already-quiesced session for destructive recovery.
+    FenceSession,
+    /// Fence a generation whose foreign input may have been lost or corrupted.
+    MarkInputUncertain,
+    /// Acknowledge the reported possible input loss after external quiescence.
+    AckInputUncertain,
     /// Explicitly transfer a held message after uncertain session loss.
     RecoverHeld {
         packet: u16,
@@ -207,6 +217,8 @@ pub(crate) struct DurableModel {
     known_session: bool,
     persistent: bool,
     fenced: bool,
+    input_pending: bool,
+    input_uncertain: bool,
     generation: u64,
     last_operation: u64,
     last_delivery: u64,
@@ -243,6 +255,8 @@ impl DurableModel {
             known_session: false,
             persistent: false,
             fenced: false,
+            input_pending: false,
+            input_uncertain: false,
             generation: 0,
             last_operation: 0,
             last_delivery: 0,
@@ -266,14 +280,103 @@ impl DurableModel {
         Ok(candidate)
     }
 
+    /// Replay only into a fresh, unpublished owner. On any error the entire
+    /// owner must be discarded; `apply` can mutate before rejecting a record.
+    pub(crate) fn replay_unpublished(&mut self, record: &Record) -> Result<(), ModelError> {
+        self.apply(record)
+    }
+
+    /// Upper bound on records needed to fence, acknowledge all retained
+    /// effects, and reset without further admissions or network operations.
+    pub(crate) fn cleanup_reserve_records(&self) -> u64 {
+        let held = self
+            .inbound
+            .iter()
+            .filter(|entry| entry.message.is_some())
+            .count() as u64;
+        let work = 2 * self.outbound.len() as u64
+            + 2 * held
+            + self.deliveries.len() as u64
+            + self.outcomes.len() as u64;
+        let dirty = work != 0
+            || !self.inbound.is_empty()
+            || self.fenced
+            || self.input_pending
+            || self.input_uncertain
+            || self.connection != Connection::Detached;
+        if !dirty {
+            return 0;
+        }
+        work + u64::from(self.connection != Connection::Detached || self.input_pending)
+            + u64::from(!self.fenced)
+            + u64::from(self.input_pending || self.input_uncertain)
+            + 1 // final reset
+    }
+
     pub(crate) fn is_fenced(&self) -> bool {
         self.fenced
+    }
+    pub(crate) fn input_uncertain(&self) -> bool {
+        self.input_uncertain
+    }
+    pub(crate) fn input_pending(&self) -> bool {
+        self.input_pending
     }
     pub(crate) fn deliveries(&self) -> &BTreeMap<u64, Delivery> {
         &self.deliveries
     }
     pub(crate) fn outcomes(&self) -> &BTreeMap<u64, Outcome> {
         &self.outcomes
+    }
+    pub(crate) fn unsettled_outbound(&self) -> Vec<(u64, u16)> {
+        self.outbound
+            .iter()
+            .map(|entry| (entry.operation, entry.packet))
+            .collect()
+    }
+    pub(crate) fn held_inbound(&self) -> impl Iterator<Item = (u16, u64, &str, &[u8])> {
+        self.inbound.iter().filter_map(|entry| {
+            entry.message.as_ref().map(|(topic, payload)| {
+                (
+                    entry.packet,
+                    entry.delivery,
+                    topic.as_str(),
+                    payload.as_slice(),
+                )
+            })
+        })
+    }
+    pub(crate) fn held_inbound_packets(&self) -> Vec<u16> {
+        self.inbound
+            .iter()
+            .filter(|entry| !entry.released)
+            .map(|entry| entry.packet)
+            .collect()
+    }
+    pub(crate) fn next_packet_id(&self) -> Result<u16, ModelError> {
+        (1..=u16::MAX)
+            .find(|id| !self.outbound.iter().any(|entry| entry.packet == *id))
+            .ok_or(ModelError::Capacity)
+    }
+    pub(crate) fn incoming_delivery_id(&self, packet: u16) -> Result<u64, ModelError> {
+        if let Some(entry) = self
+            .inbound
+            .iter()
+            .find(|entry| entry.packet == packet && !entry.released)
+        {
+            return Ok(entry.delivery);
+        }
+        self.last_delivery
+            .checked_add(1)
+            .ok_or(ModelError::Exhausted)
+    }
+    pub(crate) fn outbound_content(&self, packet: u16) -> Result<(&str, &[u8]), ModelError> {
+        let entry = self
+            .outbound
+            .iter()
+            .find(|entry| entry.packet == packet)
+            .ok_or(ModelError::Unknown)?;
+        Ok((&entry.topic, &entry.payload))
     }
 
     fn require_active(&self) -> Result<(), ModelError> {
@@ -319,6 +422,16 @@ impl DurableModel {
             }
         }
         Ok((count, bytes))
+    }
+
+    pub(crate) fn inbound_ack_previously_attempted(&self, ack: PendingAck) -> bool {
+        self.inbound
+            .iter()
+            .find(|entry| Some(entry.delivery) == ack.owner)
+            .is_some_and(|entry| match ack.kind {
+                AckKind::PubRec => entry.pubrec_attempted,
+                AckKind::PubComp => entry.pubcomp_attempted,
+            })
     }
 
     pub(crate) fn next_inbound_ack(&self) -> Result<Option<PendingAck>, ModelError> {
@@ -408,6 +521,11 @@ impl DurableModel {
                 }
                 if !present && self.known_session && self.broker_unresolved() {
                     self.fenced = true;
+                    // A read may already have consumed bytes following this
+                    // CONNACK. Do not silently erase that uncertainty if the
+                    // process dies before the transport is joined.
+                    self.input_uncertain = true;
+                    self.input_pending = false;
                     self.connection = Connection::Detached;
                     return Ok(());
                 }
@@ -422,6 +540,11 @@ impl DurableModel {
             Record::Retire | Record::CrashBoundary => {
                 if matches!(record, Record::Retire) && self.connection == Connection::Detached {
                     return Err(ModelError::State);
+                }
+                if self.input_pending {
+                    self.input_pending = false;
+                    self.input_uncertain = true;
+                    self.fenced = true;
                 }
                 if matches!(self.connection, Connection::Connecting { .. }) {
                     self.fenced = true;
@@ -756,6 +879,42 @@ impl DurableModel {
             Record::AckOutcome { operation } => {
                 self.outcomes.remove(operation).ok_or(ModelError::Unknown)?;
             }
+            Record::BeginInput => {
+                if self.fenced || self.connection == Connection::Detached {
+                    return Err(ModelError::State);
+                }
+                self.input_pending = true;
+            }
+            Record::EndInput => {
+                if self.fenced || self.connection == Connection::Detached || !self.input_pending {
+                    return Err(ModelError::State);
+                }
+                self.input_pending = false;
+            }
+            Record::FenceSession => {
+                if self.fenced || self.connection != Connection::Detached || self.input_pending {
+                    return Err(ModelError::State);
+                }
+                self.fenced = true;
+            }
+            Record::MarkInputUncertain => {
+                if self.connection == Connection::Detached && !self.input_pending {
+                    return Err(ModelError::State);
+                }
+                self.input_pending = false;
+                self.input_uncertain = true;
+                self.fenced = true;
+                self.connection = Connection::Detached;
+                self.active_write = None;
+                self.inbound_acks.clear();
+            }
+            Record::AckInputUncertain => {
+                if !self.fenced || self.connection != Connection::Detached || !self.input_uncertain
+                {
+                    return Err(ModelError::State);
+                }
+                self.input_uncertain = false;
+            }
             Record::RecoverHeld { packet } => {
                 if !self.fenced || self.connection != Connection::Detached {
                     return Err(ModelError::State);
@@ -809,6 +968,7 @@ impl DurableModel {
                     || !self.outbound.is_empty()
                     || !self.deliveries.is_empty()
                     || !self.outcomes.is_empty()
+                    || self.input_uncertain
                     || self.inbound.iter().any(|entry| entry.message.is_some())
                 {
                     return Err(ModelError::State);
@@ -1181,6 +1341,48 @@ mod tests {
             &mut records,
             Record::AckOutcome { operation: 1 },
         );
+        apply(&mut state, &mut records, Record::Reset);
+        assert!(!state.is_fenced());
+        assert_eq!(state, replay(Version::V311, &records));
+    }
+
+    #[test]
+    fn input_intent_fences_unreconciled_reads_across_restart() {
+        for version in [Version::V311, Version::V5] {
+            let (mut state, mut records) = connected(version);
+            apply(&mut state, &mut records, Record::BeginInput);
+            assert!(state.input_pending());
+            apply(&mut state, &mut records, Record::CrashBoundary);
+            assert!(state.is_fenced() && state.input_uncertain());
+            assert!(!state.input_pending());
+            assert!(
+                state
+                    .prepare(&Record::Connect {
+                        clean: false,
+                        expiry: (version == Version::V5).then_some(u32::MAX)
+                    })
+                    .is_err()
+            );
+            assert_eq!(state, replay(version, &records));
+            let (mut state, mut records) = connected(version);
+            apply(&mut state, &mut records, Record::BeginInput);
+            apply(&mut state, &mut records, Record::EndInput);
+            apply(&mut state, &mut records, Record::CrashBoundary);
+            assert!(!state.is_fenced() && !state.input_uncertain());
+            assert_eq!(state, replay(version, &records));
+        }
+    }
+
+    #[test]
+    fn uncertain_input_requires_explicit_ack_before_reset_after_restart() {
+        let (mut state, mut records) = connected(Version::V311);
+        apply(&mut state, &mut records, Record::MarkInputUncertain);
+        apply(&mut state, &mut records, Record::CrashBoundary);
+        assert!(state.is_fenced() && state.input_uncertain());
+        assert!(state.prepare(&Record::Reset).is_err());
+        apply(&mut state, &mut records, Record::AckInputUncertain);
+        assert!(!state.input_uncertain());
+        assert!(state.is_fenced());
         apply(&mut state, &mut records, Record::Reset);
         assert!(!state.is_fenced());
         assert_eq!(state, replay(Version::V311, &records));
