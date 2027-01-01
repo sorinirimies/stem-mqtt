@@ -226,8 +226,28 @@ impl Journal {
         Ok(())
     }
 
+    pub(crate) fn ensure_owner(&self) -> Result<(), JournalError> {
+        if self.opener_pid != std::process::id() {
+            return Err(JournalError::Forked);
+        }
+        if self.poisoned {
+            return Err(JournalError::Poisoned);
+        }
+        Ok(())
+    }
+
     pub(crate) fn append(&mut self, data: &[u8]) -> Result<u64, JournalError> {
         self.append_with_sync(data, File::sync_all)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_inherited_owner(&mut self) {
+        self.opener_pid = std::process::id().wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_sync_failure(&mut self, data: &[u8]) -> Result<u64, JournalError> {
+        self.append_with_sync(data, |_| Err(io::Error::other("injected sync failure")))
     }
 
     fn append_with_sync(
@@ -244,12 +264,7 @@ impl Journal {
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
         sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<u64, JournalError> {
-        if self.opener_pid != std::process::id() {
-            return Err(JournalError::Forked);
-        }
-        if self.poisoned {
-            return Err(JournalError::Poisoned);
-        }
+        self.ensure_owner()?;
         if let Err(error) = Self::validate_metadata(&self.file) {
             self.poisoned = true;
             return Err(error);

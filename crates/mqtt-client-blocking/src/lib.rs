@@ -40,6 +40,11 @@ pub mod foreign_qos2;
 #[allow(dead_code)]
 mod foreign_qos2_durable_model;
 
+// Private reducer/journal integration; not a network driver or public API.
+#[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
+#[allow(dead_code)]
+mod foreign_qos2_durable_store;
+
 // Private storage experiment; not wired to any session or foreign API.
 #[cfg(all(feature = "foreign-qos2", target_os = "linux"))]
 #[allow(dead_code)]

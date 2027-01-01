@@ -28,7 +28,13 @@ they retain the shared open-file-description lock, and copied PID-fenced
 journal state may not be used. The current PID test simulates a mismatch; it is
 not an actual-fork test. These preliminary measures require independent review.
 They do not provide durable MQTT recovery, application acknowledgement,
-rollback protection or a production storage guarantee.
+rollback protection or a production storage guarantee. A separate private
+`foreign_qos2_durable_model.rs` reducer and
+`foreign_qos2_durable_store.rs` adapter now experiment with syncing typed
+transitions and retaining delivery/outcome records until explicit model-level
+acknowledgements. They are not wired to MQTT transport, application APIs or
+Blood; scripted child-process restart tests are not broker interoperability or
+crash-durability proof.
 
 ## Objective and limits
 
@@ -42,8 +48,11 @@ caller-supplied peer label does not authenticate a broker.
 
 Application delivery is **at least once until application acknowledgement**:
 a crash after delivery but before the acknowledgement is durably committed can
-redeliver. Exactly-once external side effects require the application to make
-its effect and acknowledgement part of one atomic transaction, or to make the
+redeliver. If an acknowledgement commit fails or its return is lost, its
+outcome is uncertain: after remediation the message may be present or already
+acknowledged, depending on which bytes survived. Exactly-once external side
+effects require the application to make its effect and acknowledgement part
+of one atomic transaction, or to make the
 effect idempotent using the stable delivery ID. An acknowledgement does not
 undo an effect, prove broker behavior, or make unrelated application storage
 transactional.
