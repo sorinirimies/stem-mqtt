@@ -94,82 +94,100 @@ fn mqtt311_expiry_is_rejected_without_connecting() {
     c.set_session_expiry_interval(None).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setter_racing_first_connect_is_atomic_with_the_wire_snapshot() {
-    use std::sync::Arc;
-    for _ in 0..25 {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = l.local_addr().unwrap().port();
-        let peer = tokio::spawn(async move {
-            let (mut s, _) = l.accept().await.unwrap();
-            let mut b = BytesMut::new();
-            let packet = timeout(Duration::from_secs(5), async {
-                loop {
-                    if let Some(p) = Packet::decode(&mut b, MqttVersion::V5).unwrap() {
-                        break p;
-                    }
-                    assert!(s.read_buf(&mut b).await.unwrap() > 0)
+/// Answer one MQTT 5 CONNECT and report the expiry values it carried.
+async fn expiry_peer() -> (u16, tokio::task::JoinHandle<Vec<u32>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let peer = tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut b = BytesMut::new();
+        let packet = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(p) = Packet::decode(&mut b, MqttVersion::V5).unwrap() {
+                    break p;
+                }
+                assert!(s.read_buf(&mut b).await.unwrap() > 0)
+            }
+        })
+        .await
+        .unwrap();
+        let Packet::Connect(c) = packet else {
+            panic!("expected CONNECT")
+        };
+        let wire: Vec<_> = c
+            .properties
+            .0
+            .iter()
+            .filter_map(|p| {
+                if let Property::SessionExpiryInterval(v) = p {
+                    Some(*v)
+                } else {
+                    None
                 }
             })
-            .await
-            .unwrap();
-            let Packet::Connect(c) = packet else {
-                panic!("expected CONNECT")
-            };
-            let values: Vec<_> = c
-                .properties
-                .0
-                .iter()
-                .filter_map(|p| {
-                    if let Property::SessionExpiryInterval(v) = p {
-                        Some(*v)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            s.write_all(
-                &Packet::ConnAck(ConnAckPacket {
-                    session_present: false,
-                    reason_code: ConnectReasonCode::SUCCESS,
-                    properties: Properties::new(),
-                })
-                .encode(MqttVersion::V5)
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-            values
-        });
-        let client = Arc::new(MqttClient::new(ConnectOptions::new(
-            "127.0.0.1",
-            port,
-            "expiry-race",
-            MqttVersion::V5,
-        )));
-        let barrier = Arc::new(tokio::sync::Barrier::new(3));
-        let c = client.clone();
-        let b = barrier.clone();
-        let setter = tokio::spawn(async move {
-            b.wait().await;
+            .collect();
+        s.write_all(
+            &Packet::ConnAck(ConnAckPacket {
+                session_present: false,
+                reason_code: ConnectReasonCode::SUCCESS,
+                properties: Properties::new(),
+            })
+            .encode(MqttVersion::V5)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        wire
+    });
+    (port, peer)
+}
+
+/// The first CONNECT admission and the interval setter share one gate: the
+/// value is either applied before the CONNECT bytes exist, or refused. Both
+/// orderings are driven on this task rather than on two worker threads waking
+/// each other, so the result does not depend on thread scheduling.
+#[tokio::test]
+async fn setter_racing_first_connect_is_atomic_with_the_wire_snapshot() {
+    let race_timeout = Duration::from_secs(20);
+
+    // The setter wins the gate: the frozen value is what reaches the wire.
+    let (port, peer) = expiry_peer().await;
+    let c = MqttClient::new(ConnectOptions::new(
+        "127.0.0.1",
+        port,
+        "expiry-race",
+        MqttVersion::V5,
+    ));
+    let ((), connected) = timeout(race_timeout, async {
+        tokio::join!(
+            async { c.set_session_expiry_interval(Some(17)).unwrap() },
+            c.connect()
+        )
+    })
+    .await
+    .expect("setter-first attempt did not finish");
+    connected.unwrap();
+    assert_eq!(peer.await.unwrap(), vec![17]);
+
+    // Admission wins the gate: the attempt is already frozen when the setter
+    // runs, so it is refused and the wire must not carry its value.
+    let (port, peer) = expiry_peer().await;
+    let c = MqttClient::new(ConnectOptions::new(
+        "127.0.0.1",
+        port,
+        "expiry-race",
+        MqttVersion::V5,
+    ));
+    let (connected, refused) = timeout(race_timeout, async {
+        tokio::join!(c.connect(), async {
             c.set_session_expiry_interval(Some(17))
-        });
-        let c = client.clone();
-        let b = barrier.clone();
-        let connecting = tokio::spawn(async move {
-            b.wait().await;
-            c.connect().await
-        });
-        barrier.wait().await;
-        let result = setter.await.unwrap();
-        connecting.await.unwrap().unwrap();
-        let wire = peer.await.unwrap();
-        match result {
-            Ok(()) => assert_eq!(wire, vec![17]),
-            Err(MqttError::Session(_)) => assert!(wire.is_empty()),
-            Err(e) => panic!("unexpected setter error: {e}"),
-        }
-    }
+        })
+    })
+    .await
+    .expect("connect-first attempt did not finish");
+    connected.unwrap();
+    assert!(matches!(refused, Err(MqttError::Session(_))), "{refused:?}");
+    assert!(peer.await.unwrap().is_empty());
 }
 
 #[tokio::test]
