@@ -23,11 +23,11 @@ use tokio::sync::{mpsc, oneshot};
 use crate::index::{IndexEntry, SubscriptionIndex};
 use crate::session::{
     LiveConn, MAX_INCOMING_QOS2, MAX_INCOMING_QOS2_BYTES, MAX_SUBSCRIPTIONS_PER_SESSION,
-    OutboundBudget, PendingRedelivery, Qos0Frames, QueuedMessage, Session, ShutdownReason,
-    Subscription,
+    OutboundBudget, PendingRedelivery, Qos0Frames, QueuedMessage, RedeliveryEntry,
+    ReservedOutbound, Session, ShutdownReason, Subscription,
 };
 
-/// How often [`SessionRegistry::retry_pending`] sweeps for unacked
+/// How often [`SessionRegistry::retry_pending`] sweeps MQTT 3.1.1 unacked
 /// outgoing QoS 1/2 packets to resend, unless overridden by
 /// [`crate::config::MqttBrokerConfig::redelivery_interval_secs`].
 pub const DEFAULT_REDELIVERY_INTERVAL: Duration = Duration::from_secs(5);
@@ -85,6 +85,18 @@ pub struct Attached {
     pub session_present: bool,
     /// Identifies this connection to [`SessionRegistry::detach`].
     pub conn_id: u64,
+}
+
+/// A prepared frame is revalidated against the session after capacity arrives.
+pub(crate) struct ReplayFrame {
+    pub packet: Packet,
+    pub id: Option<u16>,
+    pub order: u64,
+}
+
+pub(crate) enum ReplayStep {
+    Send(Box<ReplayFrame>),
+    Wait,
 }
 
 /// Registry of every client session the broker currently knows about,
@@ -171,6 +183,18 @@ impl SessionRegistry {
             return Err(AttachError::QuotaExceeded);
         }
 
+        // A 3.1.1 session may contain more in-flight state than the MQTT 5
+        // limits permit. Refuse a cross-version resume before eviction rather
+        // than silently bypassing the MQTT 5 resource bounds.
+        if req.version.is_v5()
+            && !req.clean_start
+            && existing
+                .as_ref()
+                .is_some_and(|s| !s.lock_safe().pending_fits_qos5())
+        {
+            return Err(AttachError::QuotaExceeded);
+        }
+
         // IDs fence late connection work. Never wrap and reuse one; on
         // exhaustion refuse before evicting an existing connection.
         // `sessions` is write-locked for the whole attach, so no other attach
@@ -215,6 +239,9 @@ impl SessionRegistry {
             guard.offline_since = None;
             guard.conn = Some(LiveConn {
                 id: conn_id,
+                ready: false,
+                delivery_failed: false,
+                wake: Arc::new(tokio::sync::Notify::new()),
                 sender: req.sender,
                 budget: req.budget,
                 shutdown: Some(req.shutdown),
@@ -295,30 +322,186 @@ impl SessionRegistry {
             .unwrap_or(false)
     }
 
-    /// Flush messages queued while the client was offline (they were
-    /// already QoS-adjusted when queued).
+    /// Mark a fresh benchmark fixture ready and flush its queued messages.
+    /// Real connections use the generation-fenced handshake path below.
     #[cfg(feature = "bench-internals")]
     pub fn flush_offline_queue(&self, client_id: &str) {
         self.with_session(client_id, |s| {
+            if let Some(conn) = s.conn.as_mut() {
+                conn.ready = true;
+            }
             for msg in std::mem::take(&mut s.queued) {
                 s.deliver(msg);
             }
         });
     }
 
-    /// Flush only while the same connection remains attached. A late
-    /// handshake must not flush a replacement connection's session.
-    pub(crate) fn flush_offline_queue_for(&self, client_id: &str, conn_id: u64) -> bool {
+    /// The wake handle belongs to one connection generation, not a client id.
+    pub(crate) fn replay_wake_for(
+        &self,
+        client_id: &str,
+        conn_id: u64,
+    ) -> Option<Arc<tokio::sync::Notify>> {
         self.with_session(client_id, |s| {
-            if s.conn.as_ref().map(|conn| conn.id) != Some(conn_id) {
+            s.conn
+                .as_ref()
+                .filter(|conn| conn.id == conn_id)
+                .map(|conn| conn.wake.clone())
+        })
+        .flatten()
+    }
+
+    /// Select one exchange or admit one queued item. This never waits for I/O.
+    /// A QoS 1/2 offline front stays queued when the in-flight window is full.
+    pub(crate) fn next_replay_for(&self, client_id: &str, conn_id: u64) -> Option<ReplayStep> {
+        self.with_session(client_id, |s| {
+            if s.conn
+                .as_ref()
+                .is_none_or(|conn| conn.id != conn_id || conn.delivery_failed)
+            {
+                return None;
+            }
+            loop {
+                let next = s
+                    .pending_redelivery
+                    .iter()
+                    .filter(|(_, entry)| entry.sent_generation != Some(conn_id))
+                    .min_by_key(|(_, entry)| entry.order)
+                    .map(|(id, entry)| (*id, entry.order, entry.kind.clone(), entry.enqueued));
+                if let Some((id, order, kind, enqueued)) = next {
+                    let packet = match kind {
+                        PendingRedelivery::Publish(message) => {
+                            Packet::Publish(message.to_publish(Some(id), enqueued))
+                        }
+                        PendingRedelivery::PubRel => Packet::PubRel(SimpleAck::success(id)),
+                    };
+                    return Some(ReplayStep::Send(Box::new(ReplayFrame {
+                        packet,
+                        id: Some(id),
+                        order,
+                    })));
+                }
+                let Some(message) = s.queued.front() else {
+                    if let Some(conn) = s.conn.as_mut() {
+                        conn.ready = true;
+                    }
+                    return Some(ReplayStep::Wait);
+                };
+                if message.qos == QoS::AtMostOnce {
+                    let message = s.queued.pop_front()?;
+                    return Some(ReplayStep::Send(Box::new(ReplayFrame {
+                        packet: Packet::Publish(message.to_publish(None, false)),
+                        id: None,
+                        order: 0,
+                    })));
+                }
+                if s.version.is_v5()
+                    && message.topic.len().saturating_add(message.payload.len())
+                        > crate::session::MAX_OUTGOING_QOS5_BYTES
+                {
+                    // No acknowledgement can make this single message fit.
+                    // Preserve the offline front and terminate this attempt.
+                    s.fail_delivery();
+                    return None;
+                }
+                if (s.version.is_v5() && !s.qos5_pending_has_capacity(message))
+                    || s.pending_redelivery.len() >= u16::MAX as usize
+                {
+                    return Some(ReplayStep::Wait);
+                }
+                let (Some(id), Some(order)) = (s.alloc_packet_id(), s.next_order()) else {
+                    s.fail_delivery();
+                    return None;
+                };
+                let message = s.queued.pop_front()?;
+                s.pending_redelivery.insert(
+                    id,
+                    RedeliveryEntry {
+                        kind: PendingRedelivery::Publish(message),
+                        attempts: 0,
+                        last_sent: Instant::now(),
+                        order,
+                        enqueued: false,
+                        sent_generation: None,
+                    },
+                );
+            }
+        })
+        .flatten()
+    }
+
+    /// Commit a previously prepared frame only if the connection and exchange
+    /// still match. Dropping an uncommitted reservation refunds its budget.
+    pub(crate) fn commit_replay_for(
+        &self,
+        client_id: &str,
+        conn_id: u64,
+        frame: &ReplayFrame,
+        reserved: ReservedOutbound,
+    ) -> bool {
+        self.with_session(client_id, |s| {
+            if s.conn
+                .as_ref()
+                .is_none_or(|conn| conn.id != conn_id || conn.delivery_failed)
+            {
                 return false;
             }
-            for msg in std::mem::take(&mut s.queued) {
-                s.deliver(msg);
+            if let Some(id) = frame.id {
+                let Some(entry) = s.pending_redelivery.get_mut(&id) else {
+                    return false;
+                };
+                if entry.order != frame.order || entry.sent_generation == Some(conn_id) {
+                    return false;
+                }
+                reserved.send();
+                entry.enqueued = true;
+                entry.sent_generation = Some(conn_id);
+                entry.attempts = 0;
+                entry.last_sent = Instant::now();
+            } else {
+                reserved.send();
             }
             true
         })
         .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn flush_offline_queue_for(
+        &self,
+        client_id: &str,
+        conn_id: u64,
+        _session_present: bool,
+    ) -> bool {
+        loop {
+            match self.next_replay_for(client_id, conn_id) {
+                None => return false,
+                Some(ReplayStep::Wait) => return true,
+                Some(ReplayStep::Send(frame)) => {
+                    let sent = self
+                        .with_session(client_id, |s| {
+                            if !s.send_packet(&frame.packet) {
+                                return false;
+                            }
+                            if let Some(id) = frame.id {
+                                let Some(entry) = s.pending_redelivery.get_mut(&id) else {
+                                    return false;
+                                };
+                                if entry.order != frame.order {
+                                    return false;
+                                }
+                                entry.enqueued = true;
+                                entry.sent_generation = Some(conn_id);
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !sent {
+                        return false;
+                    }
+                }
+            }
+        }
     }
 
     /// Hold an inbound QoS 2 PUBLISH until its PUBREL. Returns `false` when
@@ -365,17 +548,41 @@ impl SessionRegistry {
     /// caller should then reply with PUBREL.
     pub fn complete_outgoing_qos2(&self, client_id: &str, packet_id: u16) -> bool {
         self.with_session(client_id, |s| {
-            match s.pending_redelivery.get_mut(&packet_id) {
-                Some(entry) if matches!(entry.kind, PendingRedelivery::Publish(_)) => {
-                    entry.kind = PendingRedelivery::PubRel;
-                    entry.attempts = 0;
-                    entry.last_sent = Instant::now();
-                    true
-                }
-                _ => false,
+            let is_qos2_publish = matches!(
+                s.pending_redelivery.get(&packet_id).map(|entry| &entry.kind),
+                Some(PendingRedelivery::Publish(message)) if message.qos == QoS::ExactlyOnce
+            );
+            if !is_qos2_publish {
+                return false;
             }
+            let Some(order) = s.next_order() else {
+                s.fail_delivery();
+                return false;
+            };
+            let Some(entry) = s.pending_redelivery.get_mut(&packet_id) else {
+                return false;
+            };
+            entry.kind = PendingRedelivery::PubRel;
+            entry.attempts = 0;
+            entry.last_sent = Instant::now();
+            entry.order = order;
+            entry.sent_generation = None;
+            if let Some(conn) = &s.conn {
+                conn.wake.notify_one();
+            }
+            true
         })
         .unwrap_or(false)
+    }
+
+    /// Fence delivery on the particular connection whose outbound control
+    /// packet could not be queued, never on a replacement generation.
+    pub(crate) fn fail_delivery_for(&self, client_id: &str, conn_id: u64) {
+        self.with_session(client_id, |s| {
+            if s.conn.as_ref().map(|conn| conn.id) == Some(conn_id) {
+                s.fail_delivery();
+            }
+        });
     }
 
     /// Called on receiving a PUBACK (QoS 1) or PUBCOMP (QoS 2, final step)
@@ -384,12 +591,15 @@ impl SessionRegistry {
     pub fn clear_pending_redelivery(&self, client_id: &str, packet_id: u16) {
         self.with_session(client_id, |s| {
             s.pending_redelivery.remove(&packet_id);
+            if let Some(conn) = &s.conn {
+                conn.wake.notify_one();
+            }
         });
     }
 
-    /// Resend, with DUP=1, every outgoing QoS 1/2 packet that's been
-    /// awaiting its ack for longer than `min_age` — covers both a QoS 1/2
-    /// PUBLISH awaiting PUBACK/PUBREC and a QoS 2 PUBREL awaiting PUBCOMP.
+    /// Resend MQTT 3.1.1 outgoing QoS 1/2 packets awaiting an acknowledgement
+    /// for longer than `min_age`. PUBLISH carries DUP=1; PUBREL is unchanged.
+    /// MQTT 5 skips this sweep and replays only on session resume.
     /// Packets that have already been retried [`MAX_REDELIVERY_ATTEMPTS`]
     /// times are dropped instead (best-effort QoS beyond that point, to
     /// bound memory for a peer that's gone for good but whose session
@@ -401,7 +611,7 @@ impl SessionRegistry {
         let sessions = self.sessions.read_safe();
         for session in sessions.values() {
             let mut guard = session.lock_safe();
-            if !guard.is_connected() {
+            if !guard.delivery_ready() || guard.version.is_v5() {
                 continue;
             }
             let due: Vec<(u16, PendingRedelivery)> = guard
@@ -428,7 +638,13 @@ impl SessionRegistry {
                     }
                     PendingRedelivery::PubRel => Packet::PubRel(SimpleAck::success(packet_id)),
                 };
-                guard.send_packet(&packet);
+                let generation = guard.conn.as_ref().map(|conn| conn.id);
+                if guard.send_packet(&packet)
+                    && let Some(entry) = guard.pending_redelivery.get_mut(&packet_id)
+                {
+                    entry.enqueued = true;
+                    entry.sent_generation = generation;
+                }
             }
         }
     }
@@ -509,12 +725,20 @@ impl SessionRegistry {
     /// downgrading QoS to the subscription's granted maximum.
     pub fn send_retained(&self, client_id: &str, topic: String, payload: Bytes, qos: QoS) {
         self.with_session(client_id, |s| {
-            s.deliver(QueuedMessage {
+            let message = QueuedMessage {
                 topic,
                 payload,
                 qos,
                 retain: true,
-            })
+            };
+            if s.delivery_ready() {
+                s.deliver(message);
+            } else if s.conn.as_ref().is_some_and(|conn| !conn.delivery_failed) {
+                s.enqueue_offline(message);
+                if let Some(conn) = &s.conn {
+                    conn.wake.notify_one();
+                }
+            }
         });
     }
 
@@ -579,15 +803,23 @@ impl SessionRegistry {
 
             let qos = message.qos.min(sub.qos);
             let retain = message.retain && sub.retain_as_published;
-            if guard.is_connected() {
+            if guard.delivery_ready() {
                 guard.deliver_adjusted(message, qos, retain, &mut frames);
-            } else if !guard.clean_start {
+            } else if guard
+                .conn
+                .as_ref()
+                .is_some_and(|conn| !conn.delivery_failed)
+                || (!guard.is_connected() && !guard.clean_start)
+            {
                 guard.enqueue_offline(QueuedMessage {
                     topic: message.topic.clone(),
                     payload: message.payload.clone(),
                     qos,
                     retain,
                 });
+                if let Some(conn) = &guard.conn {
+                    conn.wake.notify_one();
+                }
             }
         }
     }
@@ -681,8 +913,8 @@ mod tests {
         assert!(old_outbound.send_packet(&Packet::PingResp));
         assert_eq!(old_peer.received(), 1);
         assert_eq!(new_peer.received(), 0);
-        assert!(!registry.flush_offline_queue_for("c", old.conn_id));
-        assert!(registry.flush_offline_queue_for("c", new.conn_id));
+        assert!(!registry.flush_offline_queue_for("c", old.conn_id, old.session_present));
+        assert!(registry.flush_offline_queue_for("c", new.conn_id, new.session_present));
         assert_eq!(new_peer.received(), 0);
     }
 
@@ -813,16 +1045,19 @@ mod tests {
     #[test]
     fn packet_ids_skip_in_flight_entries() {
         let mut s = Session::new("c".into(), MqttVersion::V5, true, 0);
-        let first = s.alloc_packet_id();
+        let first = s.alloc_packet_id().unwrap();
         s.pending_redelivery.insert(
             first.wrapping_add(1),
             RedeliveryEntry {
                 kind: PendingRedelivery::PubRel,
                 attempts: 0,
                 last_sent: Instant::now(),
+                order: 0,
+                enqueued: true,
+                sent_generation: Some(1),
             },
         );
-        let next = s.alloc_packet_id();
+        let next = s.alloc_packet_id().unwrap();
         assert_ne!(next, first.wrapping_add(1));
         assert_ne!(next, 0);
     }
@@ -837,7 +1072,8 @@ mod tests {
 
     fn connect(registry: &SessionRegistry, id: &str) -> Peer {
         let (req, peer) = request(id, true, 0);
-        registry.attach(req).unwrap();
+        let attached = registry.attach(req).unwrap();
+        assert!(registry.flush_offline_queue_for(id, attached.conn_id, attached.session_present));
         peer
     }
 
@@ -848,6 +1084,370 @@ mod tests {
             qos,
             retain: false,
         }
+    }
+
+    #[test]
+    fn mqtt5_sweeps_neither_resend_nor_expire_unacknowledged_entries() {
+        let registry = SessionRegistry::new();
+        let mut peer = connect(&registry, "c");
+        registry.add_subscription("c", "t", sub(QoS::AtLeastOnce, false));
+        registry.fan_out("p", &message("t", QoS::AtLeastOnce));
+        assert_eq!(peer.received(), 1);
+        for _ in 0..10 {
+            registry.retry_pending(Duration::ZERO);
+        }
+        assert_eq!(peer.received(), 0);
+        let id = registry
+            .with_session("c", |s| *s.pending_redelivery.keys().next().unwrap())
+            .unwrap();
+        registry.clear_pending_redelivery("c", id);
+        assert_eq!(
+            registry.with_session("c", |s| s.pending_redelivery.len()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn mqtt5_unsent_publish_replays_without_dup_after_outbound_queue_failure() {
+        let registry = SessionRegistry::new();
+        let (mut req, mut old_peer) = request("c", false, 0);
+        let (tx, rx) = mpsc::channel(1);
+        req.sender = tx;
+        old_peer.writer_rx = rx;
+        let old = registry.attach(req).unwrap();
+        assert!(registry.flush_offline_queue_for("c", old.conn_id, old.session_present));
+        registry.add_subscription("c", "t", sub(QoS::AtLeastOnce, false));
+        assert!(registry.send_to("c", &Packet::PingResp));
+        registry.fan_out("p", &message("t", QoS::AtLeastOnce));
+        assert_eq!(
+            old_peer.shutdown_rx.try_recv(),
+            Ok(ShutdownReason::DeliveryFailure)
+        );
+        assert_eq!(
+            registry.with_session("c", |s| s.pending_redelivery.len()),
+            Some(1)
+        );
+        registry.detach("c", old.conn_id, false);
+        let (req, mut peer) = request("c", false, 0);
+        let resumed = registry.attach(req).unwrap();
+        assert!(resumed.session_present);
+        assert!(registry.flush_offline_queue_for("c", resumed.conn_id, true));
+        let mut frame = bytes::BytesMut::from(&peer.writer_rx.try_recv().unwrap()[..]);
+        let Some(Packet::Publish(publish)) = Packet::decode(&mut frame, MqttVersion::V5).unwrap()
+        else {
+            panic!("expected PUBLISH")
+        };
+        assert!(!publish.dup, "never-enqueued PUBLISH is an initial send");
+    }
+
+    #[test]
+    fn mqtt5_resume_replays_pubrel_in_pubrec_order() {
+        let registry = SessionRegistry::new();
+        let (req, mut old_peer) = request("c", false, 0);
+        let old = registry.attach(req).unwrap();
+        assert!(registry.flush_offline_queue_for("c", old.conn_id, false));
+        registry.add_subscription("c", "t", sub(QoS::ExactlyOnce, false));
+        registry.fan_out("p", &message("t", QoS::ExactlyOnce));
+        registry.fan_out("p", &message("t", QoS::ExactlyOnce));
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut frame = bytes::BytesMut::from(&old_peer.writer_rx.try_recv().unwrap()[..]);
+            let Some(Packet::Publish(p)) = Packet::decode(&mut frame, MqttVersion::V5).unwrap()
+            else {
+                panic!("expected PUBLISH")
+            };
+            ids.push(p.packet_id.unwrap());
+        }
+        assert!(registry.complete_outgoing_qos2("c", ids[1]));
+        assert!(registry.complete_outgoing_qos2("c", ids[0]));
+        registry.detach("c", old.conn_id, false);
+        let (req, mut peer) = request("c", false, 0);
+        let new = registry.attach(req).unwrap();
+        assert!(registry.flush_offline_queue_for("c", new.conn_id, new.session_present));
+        for expected in [ids[1], ids[0]] {
+            let mut frame = bytes::BytesMut::from(&peer.writer_rx.try_recv().unwrap()[..]);
+            assert!(
+                matches!(Packet::decode(&mut frame, MqttVersion::V5).unwrap(), Some(Packet::PubRel(a)) if a.packet_id == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_failure_is_fenced_to_the_connection_generation() {
+        let registry = SessionRegistry::new();
+        let (req, _old_peer) = request("c", false, 0);
+        let old = registry.attach(req).unwrap();
+        let (req, mut peer) = request("c", false, 0);
+        let new = registry.attach(req).unwrap();
+        assert!(registry.flush_offline_queue_for("c", new.conn_id, true));
+        registry.fail_delivery_for("c", old.conn_id);
+        assert!(peer.shutdown_rx.try_recv().is_err());
+        assert_eq!(
+            registry.with_session("c", |s| s.delivery_ready()),
+            Some(true)
+        );
+        registry.fail_delivery_for("c", new.conn_id);
+        assert_eq!(
+            peer.shutdown_rx.try_recv(),
+            Ok(ShutdownReason::DeliveryFailure)
+        );
+        assert_eq!(
+            registry.with_session("c", |s| s.delivery_ready()),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_replay_waits_for_capacity_and_keeps_all_exchanges() {
+        let registry = SessionRegistry::new();
+        let (req, mut old_peer) = request("c", false, 0);
+        let old = registry.attach(req).unwrap();
+        assert!(registry.flush_offline_queue_for("c", old.conn_id, false));
+        registry.add_subscription("c", "t", sub(QoS::AtLeastOnce, false));
+        registry.fan_out("p", &message("t", QoS::AtLeastOnce));
+        registry.fan_out("p", &message("t", QoS::AtLeastOnce));
+        assert_eq!(old_peer.received(), 2);
+        registry.detach("c", old.conn_id, false);
+        let (mut req, mut peer) = request("c", false, 0);
+        let (tx, rx) = mpsc::channel(1);
+        req.sender = tx;
+        peer.writer_rx = rx;
+        let outbound = crate::session::ConnectionOutbound::new(
+            "c".into(),
+            req.sender.clone(),
+            req.budget.clone(),
+            req.version,
+        );
+        let budget = req.budget.clone();
+        let resumed = registry.attach(req).unwrap();
+        let Some(ReplayStep::Send(first)) = registry.next_replay_for("c", resumed.conn_id) else {
+            panic!("expected replay")
+        };
+        let reservation = outbound.reserve_packet(&first.packet).await.unwrap();
+        assert!(registry.commit_replay_for("c", resumed.conn_id, &first, reservation));
+        let Some(ReplayStep::Send(second)) = registry.next_replay_for("c", resumed.conn_id) else {
+            panic!("expected replay")
+        };
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                outbound.reserve_packet(&second.packet)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            registry.with_session("c", |s| s.pending_redelivery.len()),
+            Some(2)
+        );
+        let first_bytes = peer.writer_rx.try_recv().unwrap();
+        budget.release(first_bytes.len());
+        let reservation = outbound.reserve_packet(&second.packet).await.unwrap();
+        assert!(registry.commit_replay_for("c", resumed.conn_id, &second, reservation));
+        let second_bytes = peer.writer_rx.try_recv().unwrap();
+        budget.release(second_bytes.len());
+        for bytes in [first_bytes, second_bytes] {
+            let mut frame = bytes::BytesMut::from(&bytes[..]);
+            assert!(
+                matches!(Packet::decode(&mut frame, MqttVersion::V5).unwrap(), Some(Packet::Publish(p)) if p.dup)
+            );
+        }
+        assert!(matches!(
+            registry.next_replay_for("c", resumed.conn_id),
+            Some(ReplayStep::Wait)
+        ));
+    }
+
+    #[tokio::test]
+    async fn full_mqtt5_inflight_retains_offline_qos1_and_qos2_until_acks_free_capacity() {
+        let registry = SessionRegistry::new();
+        let (req, mut peer) = request("c", false, 0);
+        let outbound = crate::session::ConnectionOutbound::new(
+            "c".into(),
+            req.sender.clone(),
+            req.budget.clone(),
+            req.version,
+        );
+        let budget = req.budget.clone();
+        let attached = registry.attach(req).unwrap();
+        registry.with_session("c", |s| {
+            for i in 1..=crate::session::MAX_OUTGOING_QOS5 {
+                s.pending_redelivery.insert(
+                    i as u16,
+                    RedeliveryEntry {
+                        kind: PendingRedelivery::PubRel,
+                        attempts: 0,
+                        last_sent: Instant::now(),
+                        order: i as u64,
+                        enqueued: true,
+                        sent_generation: Some(attached.conn_id),
+                    },
+                );
+            }
+            s.enqueue_offline(message("queued/qos1", QoS::AtLeastOnce));
+            s.enqueue_offline(message("queued/qos2", QoS::ExactlyOnce));
+        });
+        assert!(matches!(
+            registry.next_replay_for("c", attached.conn_id),
+            Some(ReplayStep::Wait)
+        ));
+        assert_eq!(registry.with_session("c", |s| s.queued.len()), Some(2));
+        assert_eq!(
+            registry.with_session("c", |s| s.pending_redelivery.len()),
+            Some(crate::session::MAX_OUTGOING_QOS5)
+        );
+        let wake = registry.replay_wake_for("c", attached.conn_id).unwrap();
+        for (old_id, topic, qos, remaining) in [
+            (1, "queued/qos1", QoS::AtLeastOnce, 1),
+            (2, "queued/qos2", QoS::ExactlyOnce, 0),
+        ] {
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            registry.clear_pending_redelivery("c", old_id);
+            tokio::time::timeout(Duration::from_secs(1), notified)
+                .await
+                .unwrap();
+            let Some(ReplayStep::Send(frame)) = registry.next_replay_for("c", attached.conn_id)
+            else {
+                panic!("queued message did not progress")
+            };
+            assert!(
+                matches!(&frame.packet, Packet::Publish(p) if p.topic == topic && p.qos == qos && !p.dup)
+            );
+            let reservation = outbound.reserve_packet(&frame.packet).await.unwrap();
+            assert!(registry.commit_replay_for("c", attached.conn_id, &frame, reservation));
+            let bytes = peer.writer_rx.try_recv().unwrap();
+            budget.release(bytes.len());
+            assert_eq!(
+                registry.with_session("c", |s| s.queued.len()),
+                Some(remaining)
+            );
+            assert_eq!(
+                registry.with_session("c", |s| s.pending_redelivery.len()),
+                Some(crate::session::MAX_OUTGOING_QOS5)
+            );
+        }
+        assert!(matches!(
+            registry.next_replay_for("c", attached.conn_id),
+            Some(ReplayStep::Wait)
+        ));
+        assert_eq!(
+            registry.with_session("c", |s| s.delivery_ready()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn oversized_offline_front_is_retained_and_connection_fails_closed() {
+        let registry = SessionRegistry::new();
+        let (req, mut peer) = request("c", false, 0);
+        let attached = registry.attach(req).unwrap();
+        registry.with_session("c", |s| {
+            let mut item = message("t", QoS::AtLeastOnce);
+            item.payload = Bytes::from(vec![0; crate::session::MAX_OUTGOING_QOS5_BYTES]);
+            s.enqueue_offline(item);
+        });
+        assert!(registry.next_replay_for("c", attached.conn_id).is_none());
+        assert_eq!(registry.with_session("c", |s| s.queued.len()), Some(1));
+        assert_eq!(
+            peer.shutdown_rx.try_recv(),
+            Ok(ShutdownReason::DeliveryFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_replay_cannot_commit_after_session_takeover() {
+        let registry = SessionRegistry::new();
+        let (req, mut old_peer) = request("c", false, 0);
+        let outbound = crate::session::ConnectionOutbound::new(
+            "c".into(),
+            req.sender.clone(),
+            req.budget.clone(),
+            req.version,
+        );
+        let old = registry.attach(req).unwrap();
+        assert!(registry.flush_offline_queue_for("c", old.conn_id, false));
+        registry.add_subscription("c", "t", sub(QoS::AtLeastOnce, false));
+        registry.fan_out("p", &message("t", QoS::AtLeastOnce));
+        assert_eq!(old_peer.received(), 1);
+        registry.with_session("c", |s| {
+            s.pending_redelivery
+                .values_mut()
+                .next()
+                .unwrap()
+                .sent_generation = None
+        });
+        let Some(ReplayStep::Send(frame)) = registry.next_replay_for("c", old.conn_id) else {
+            panic!("expected replay")
+        };
+        let reservation = outbound.reserve_packet(&frame.packet).await.unwrap();
+        let (req, mut new_peer) = request("c", false, 0);
+        let new = registry.attach(req).unwrap();
+        assert!(!registry.commit_replay_for("c", old.conn_id, &frame, reservation));
+        assert_eq!(old_peer.received(), 0);
+        assert_eq!(new_peer.received(), 0);
+        assert!(matches!(
+            registry.next_replay_for("c", new.conn_id),
+            Some(ReplayStep::Send(_))
+        ));
+    }
+
+    #[test]
+    fn retained_delivery_during_replay_is_queued_then_drained() {
+        let registry = SessionRegistry::new();
+        let (req, mut peer) = request("c", false, 0);
+        let attached = registry.attach(req).unwrap();
+        registry.send_retained(
+            "c",
+            "retained".into(),
+            Bytes::from_static(b"x"),
+            QoS::AtLeastOnce,
+        );
+        assert_eq!(registry.with_session("c", |s| s.queued.len()), Some(1));
+        assert_eq!(peer.received(), 0);
+        assert!(registry.flush_offline_queue_for("c", attached.conn_id, false));
+        assert_eq!(peer.received(), 1);
+    }
+
+    #[test]
+    fn delivery_waits_until_connack_handshake_is_ready() {
+        let registry = SessionRegistry::new();
+        let (req, mut peer) = request("c", false, 0);
+        let attached = registry.attach(req).unwrap();
+        registry.add_subscription("c", "t", sub(QoS::AtLeastOnce, false));
+        registry.fan_out("p", &message("t", QoS::AtLeastOnce));
+        assert_eq!(peer.received(), 0);
+        assert_eq!(registry.with_session("c", |s| s.queued.len()), Some(1));
+        assert!(registry.flush_offline_queue_for("c", attached.conn_id, false));
+        assert_eq!(peer.received(), 1);
+    }
+
+    #[test]
+    fn oversized_legacy_session_cannot_resume_as_mqtt5_or_evict_existing_connection() {
+        let registry = SessionRegistry::new();
+        let (mut req, mut peer) = request("c", false, 0);
+        req.version = MqttVersion::V311;
+        let old = registry.attach(req).unwrap();
+        registry.with_session("c", |s| {
+            for i in 1..=crate::session::MAX_OUTGOING_QOS5 + 1 {
+                s.pending_redelivery.insert(
+                    i as u16,
+                    RedeliveryEntry {
+                        kind: PendingRedelivery::PubRel,
+                        attempts: 0,
+                        last_sent: Instant::now(),
+                        order: i as u64,
+                        enqueued: true,
+                        sent_generation: Some(1),
+                    },
+                );
+            }
+        });
+        let (req, _peer) = request("c", false, 0);
+        assert_eq!(registry.attach(req), Err(AttachError::QuotaExceeded));
+        assert!(registry.is_current("c", old.conn_id));
+        assert!(peer.shutdown_rx.try_recv().is_err());
     }
 
     #[test]

@@ -58,6 +58,42 @@ supported language.
   all exported across the UniFFI boundary.
 - [`src/bin/mqtt-broker.rs`](src/bin/mqtt-broker.rs) — standalone CLI binary.
 
+## Outgoing QoS delivery and limits
+
+For MQTT 5, an unacknowledged outgoing QoS 1/2 PUBLISH or PUBREL is not
+retransmitted on the active connection. A persistent session replays outstanding
+exchanges on resume, after CONNACK; previously queued PUBLISHes carry DUP=1.
+A PUBLISH that never entered the old connection's queue is sent with DUP=0.
+MQTT 3.1.1 retains its existing timed retry behavior, capped at five retries,
+and also replays outstanding entries on session resume.
+
+MQTT 5 permits up to 1,024 outstanding outgoing exchanges per session and
+16 MiB of logical PUBLISH topic and payload bytes in those exchanges. PUBREL
+entries count towards the exchange limit. The limit excludes encoded buffers,
+vector/map overhead, offline messages, socket buffers, other sessions, and
+caller-held data; it is not a total-memory bound. A resumed 3.1.1 session that
+already exceeds these limits is refused when it attempts to resume as MQTT 5.
+There is no timer that discards an outstanding MQTT 5 exchange while connected:
+it remains until acknowledgement or session discard.
+
+On an outbound queue failure, MQTT 5 closes the connection and retains an
+already-admitted exchange for a persistent-session reconnect. If the in-flight
+count/byte limit is reached, the newly attempted delivery is not admitted and
+is dropped; its publisher may already have been acknowledged. Replay waits
+incrementally for the configured outbound queue and byte budget without blocking
+the reader; a capacity wait exceeding 20 seconds closes the connection and
+retains admitted exchanges for another resume. If the in-flight window is full,
+offline QoS 1/2 messages remain queued until acknowledgements free capacity.
+If the configured offline queue is full during this drain, new deliveries are
+dropped instead of evicting its already-admitted front. A single queued message larger than the logical byte limit remains queued and
+closes each resume attempt because no acknowledgement can make it fit. A clean
+session, offline-session
+expiry, explicit broker shutdown, or process crash may discard state; there is
+no crash durability or unconditional delivery guarantee. Existing broker
+session-lifetime configuration is not complete per-client MQTT 5 session-expiry
+negotiation. These bounds and behavior are not a full MQTT conformance or
+security proof.
+
 ## Running the CLI binary
 
 ```sh
@@ -158,7 +194,7 @@ All of these are fields on `MqttBrokerConfig` (and CLI flags on `mqtt-broker`):
 | `max_packet_size` / `--max-packet-size` | 1 MiB | A client announcing a bigger packet is disconnected as soon as the header is read — before the body is buffered. |
 | `max_outbound_queue` / `--max-outbound-queue` | 4096 | Packets queued per client socket; a slow consumer past this has further deliveries dropped (QoS 1/2 are retried) instead of growing memory without bound. |
 | `max_clients` / `--max-clients` | unlimited | Checked atomically; a client taking over its own session doesn't count against it. |
-| `redelivery_interval_secs` | 5 | Resend (DUP=1) interval for unacked QoS 1/2 deliveries. |
+| `redelivery_interval_secs` | 5 | MQTT 3.1.1 timed resend interval for unacked QoS 1/2 deliveries; also controls the offline-expiry sweep. MQTT 5 retries only on session resume. |
 | `session_expiry_secs` | 0 (never) | Discard persistent (`clean_start = false`) sessions — with their subscriptions and queued messages — that stay offline this long, so clients that never return can't leak memory. |
 
 Behaviour worth knowing: `start()` is all-or-nothing and serialised; `stop()` closes live

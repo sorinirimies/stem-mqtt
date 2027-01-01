@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::broker::{BrokerState, HandshakePermit};
 use crate::config::{EnhancedAuthOutcome, EnhancedAuthStepV2, SharedEnhancedAuth};
-use crate::registry::{AttachError, AttachRequest, SubscribeOutcome};
+use crate::registry::{AttachError, AttachRequest, ReplayStep, SubscribeOutcome};
 use crate::session::{
     ConnectionOutbound, OutboundBudget, QueuedMessage, ShutdownReason, Subscription,
 };
@@ -365,11 +365,19 @@ pub(crate) async fn handle_connection<S>(
         return;
     }
 
-    if !state.sessions.flush_offline_queue_for(&client_id, conn_id) {
+    let Some(wake) = state.sessions.replay_wake_for(&client_id, conn_id) else {
         writer_task.abort();
-        state.detach_session(&client_id, conn_id, epoch, true);
+        state.detach_session(&client_id, conn_id, epoch, false);
         return;
-    }
+    };
+    let replay_task = AbortOnDrop(tokio::spawn(pump_replay(
+        state.clone(),
+        client_id.clone(),
+        conn_id,
+        epoch,
+        outbound.clone(),
+        wake,
+    )));
     state.events.notify_connected(&client_id);
     tracing::info!(%client_id, %peer, ?version, "client connected");
 
@@ -390,6 +398,9 @@ pub(crate) async fn handle_connection<S>(
                 match reason {
                     Ok(ShutdownReason::TakenOver) => {
                         disconnect_reason = "replaced by a new connection with the same client id".into();
+                    }
+                    Ok(ShutdownReason::DeliveryFailure) => {
+                        disconnect_reason = "outbound delivery capacity exceeded".into();
                     }
                     Ok(ShutdownReason::BrokerStopped) | Err(_) => {
                         graceful = true;
@@ -428,6 +439,9 @@ pub(crate) async fn handle_connection<S>(
                     Ok(ShutdownReason::TakenOver) => {
                         disconnect_reason = "replaced by a new connection with the same client id".into();
                     }
+                    Ok(ShutdownReason::DeliveryFailure) => {
+                        disconnect_reason = "outbound delivery capacity exceeded".into();
+                    }
                     Ok(ShutdownReason::BrokerStopped) | Err(_) => {
                         graceful = true;
                         disconnect_reason = "broker stopped".into();
@@ -456,6 +470,7 @@ pub(crate) async fn handle_connection<S>(
         }
     }
 
+    replay_task.0.abort();
     writer_task.abort();
     state.detach_session(&client_id, conn_id, epoch, graceful);
     state
@@ -923,6 +938,68 @@ impl ConnectionContext<'_> {
     }
 }
 
+/// A connection cancellation must not leave its replay worker detached.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Incrementally replay and flush without holding registry locks across await.
+/// ACK processing runs independently in the reader, and wakes this task when
+/// a bounded in-flight window gains capacity. A stalled writer gets a bounded
+/// reservation wait; disconnect/takeover aborts this task and refunds claims.
+async fn pump_replay(
+    state: Arc<BrokerState>,
+    client_id: String,
+    conn_id: u64,
+    epoch: u64,
+    outbound: ConnectionOutbound,
+    wake: Arc<tokio::sync::Notify>,
+) {
+    let ctx = ConnectionContext {
+        state: &state,
+        client_id: &client_id,
+        conn_id,
+        epoch,
+        outbound: &outbound,
+    };
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let Some(step) = ctx
+            .commit(|| state.sessions.next_replay_for(&client_id, conn_id))
+            .flatten()
+        else {
+            return;
+        };
+        match step {
+            ReplayStep::Wait => notified.await,
+            ReplayStep::Send(frame) => {
+                let reserved =
+                    tokio::time::timeout(CONNECT_TIMEOUT, outbound.reserve_packet(&frame.packet))
+                        .await;
+                let Ok(Some(reserved)) = reserved else {
+                    ctx.commit(|| state.sessions.fail_delivery_for(&client_id, conn_id));
+                    return;
+                };
+                if ctx
+                    .commit(|| {
+                        state
+                            .sessions
+                            .commit_replay_for(&client_id, conn_id, &frame, reserved)
+                    })
+                    .is_none()
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Process a packet for the exact connection that received it. A stale
 /// connection is closed rather than mutating its replacement's session.
 async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_bytes: usize) -> bool {
@@ -950,20 +1027,13 @@ async fn handle_packet(ctx: &ConnectionContext<'_>, packet: Packet, retained_byt
                     .clear_pending_redelivery(ctx.client_id, ack.packet_id);
             })
             .is_some(),
-        Packet::PubRec(ack) => {
-            let Some(complete) = ctx.commit(|| {
+        Packet::PubRec(ack) => ctx
+            .commit(|| {
                 ctx.state
                     .sessions
-                    .complete_outgoing_qos2(ctx.client_id, ack.packet_id)
-            }) else {
-                return false;
-            };
-            if complete {
-                ctx.outbound
-                    .send_packet(&Packet::PubRel(SimpleAck::success(ack.packet_id)));
-            }
-            true
-        }
+                    .complete_outgoing_qos2(ctx.client_id, ack.packet_id);
+            })
+            .is_some(),
         Packet::Subscribe(p) => {
             if let Some(ticket) = ctx.state.topic_policy_ticket(ctx.epoch) {
                 handle_subscribe_queued(ctx, p, ticket, retained_bytes).await
@@ -1346,6 +1416,107 @@ mod tests {
             ConnectReasonCode::NOT_AUTHORIZED,
         )
         .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_replay_writer_times_out_without_losing_admitted_exchange() {
+        let state = Arc::new(BrokerState::new(crate::MqttBrokerConfig::new(
+            "127.0.0.1",
+            0,
+        )));
+        {
+            let mut commit = state.commit.lock_safe();
+            commit.running = true;
+            commit.epoch = 1;
+        }
+        let (sender, _receiver) = mpsc::channel(1);
+        let budget = OutboundBudget::new(1024);
+        let outbound = ConnectionOutbound::new(
+            "stalled".into(),
+            sender.clone(),
+            budget.clone(),
+            MqttVersion::V5,
+        );
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
+        let attached = state
+            .sessions
+            .attach(AttachRequest {
+                client_id: "stalled".into(),
+                version: MqttVersion::V5,
+                clean_start: false,
+                will: None,
+                max_queued: 10,
+                max_clients: 0,
+                sender,
+                budget,
+                shutdown,
+            })
+            .unwrap();
+        state.sessions.add_subscription(
+            "stalled",
+            "t",
+            Subscription {
+                qos: QoS::AtLeastOnce,
+                no_local: false,
+                retain_as_published: false,
+            },
+        );
+        state.sessions.fan_out(
+            "p",
+            &QueuedMessage {
+                topic: "t".into(),
+                payload: Bytes::from_static(b"x"),
+                qos: QoS::AtLeastOnce,
+                retain: false,
+            },
+        );
+        assert!(outbound.send_packet(&Packet::PingResp));
+        let wake = state
+            .sessions
+            .replay_wake_for("stalled", attached.conn_id)
+            .unwrap();
+        let task = tokio::spawn(pump_replay(
+            state.clone(),
+            "stalled".into(),
+            attached.conn_id,
+            1,
+            outbound,
+            wake,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(CONNECT_TIMEOUT - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        task.await.unwrap();
+        assert_eq!(shutdown_rx.try_recv(), Ok(ShutdownReason::DeliveryFailure));
+        state.sessions.detach("stalled", attached.conn_id, false);
+        let (sender, _receiver) = mpsc::channel(1);
+        let (shutdown, _shutdown_rx) = oneshot::channel();
+        let resumed = state
+            .sessions
+            .attach(AttachRequest {
+                client_id: "stalled".into(),
+                version: MqttVersion::V5,
+                clean_start: false,
+                will: None,
+                max_queued: 10,
+                max_clients: 0,
+                sender,
+                budget: OutboundBudget::new(1024),
+                shutdown,
+            })
+            .unwrap();
+        assert!(resumed.session_present);
+        let Some(ReplayStep::Send(frame)) =
+            state.sessions.next_replay_for("stalled", resumed.conn_id)
+        else {
+            panic!("expected retained exchange")
+        };
+        assert!(matches!(frame.packet, Packet::Publish(p) if !p.dup && p.topic == "t"));
     }
 
     #[test]

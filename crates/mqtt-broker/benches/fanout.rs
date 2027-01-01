@@ -48,6 +48,7 @@ fn fixture(n: usize, filter: &str, sub_qos: QoS) -> Fixture {
                 shutdown,
             })
             .unwrap();
+        registry.flush_offline_queue(&id);
         registry.add_subscription(
             &id,
             filter,
