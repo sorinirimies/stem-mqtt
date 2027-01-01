@@ -1,5 +1,7 @@
-//! Client-side redelivery: `MqttClient::publish` must retry an unacked
-//! QoS 1/2 step (with DUP=1) instead of giving up on the first timeout.
+//! MQTT 3.1.1 client-side redelivery: `MqttClient::publish` retries an
+//! unacked QoS 1/2 step (with DUP=1). MQTT 5 forbids active-connection
+//! retransmissions; its separate timeout regressions live in
+//! `mqtt5_publish_timeout.rs`.
 //!
 //! This can't be exercised against the real `mqtt-broker` (it always acks
 //! correctly and promptly) — hence a minimal fake TCP peer here that
@@ -19,11 +21,16 @@ use tokio::time::{Duration, timeout};
 /// Reads one packet off `stream`, using `buf` as the (persistent, across
 /// calls) decode buffer.
 async fn read_packet(stream: &mut TcpStream, buf: &mut BytesMut) -> Packet {
+    read_packet_version(stream, buf, MqttVersion::V5).await
+}
+async fn read_packet_version(
+    stream: &mut TcpStream,
+    buf: &mut BytesMut,
+    version: MqttVersion,
+) -> Packet {
     timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(packet) =
-                Packet::decode(buf, MqttVersion::V5).expect("packet should decode")
-            {
+            if let Some(packet) = Packet::decode(buf, version).expect("packet should decode") {
                 return packet;
             }
             let n = stream.read_buf(buf).await.expect("read should succeed");
@@ -35,9 +42,10 @@ async fn read_packet(stream: &mut TcpStream, buf: &mut BytesMut) -> Packet {
 }
 
 async fn send_packet(stream: &mut TcpStream, packet: Packet) {
-    let bytes = packet
-        .encode(MqttVersion::V5)
-        .expect("packet should encode");
+    send_packet_version(stream, packet, MqttVersion::V5).await;
+}
+async fn send_packet_version(stream: &mut TcpStream, packet: Packet, version: MqttVersion) {
+    let bytes = packet.encode(version).expect("packet should encode");
     stream
         .write_all(&bytes)
         .await
@@ -53,29 +61,30 @@ async fn client_retries_unacked_qos1_publish_with_dup_flag() {
         let (mut stream, _peer) = listener.accept().await.unwrap();
         let mut buf = BytesMut::with_capacity(1024);
 
-        match read_packet(&mut stream, &mut buf).await {
+        match read_packet_version(&mut stream, &mut buf, MqttVersion::V311).await {
             Packet::Connect(_) => {}
             other => panic!("expected CONNECT, got {other:?}"),
         }
-        send_packet(
+        send_packet_version(
             &mut stream,
             Packet::ConnAck(ConnAckPacket {
                 session_present: false,
                 reason_code: mqtt_client::protocol::connect::ConnectReasonCode::SUCCESS,
                 properties: Properties::new(),
             }),
+            MqttVersion::V311,
         )
         .await;
 
         // First PUBLISH: must not have DUP set. Deliberately don't ack it.
-        let first = match read_packet(&mut stream, &mut buf).await {
+        let first = match read_packet_version(&mut stream, &mut buf, MqttVersion::V311).await {
             Packet::Publish(p) => p,
             other => panic!("expected PUBLISH, got {other:?}"),
         };
         assert!(!first.dup, "the initial publish must not have DUP set");
 
         // The redelivered PUBLISH: same packet id/payload, DUP=1 this time.
-        let second = match read_packet(&mut stream, &mut buf).await {
+        let second = match read_packet_version(&mut stream, &mut buf, MqttVersion::V311).await {
             Packet::Publish(p) => p,
             other => panic!("expected a redelivered PUBLISH, got {other:?}"),
         };
@@ -83,14 +92,16 @@ async fn client_retries_unacked_qos1_publish_with_dup_flag() {
         assert_eq!(second.packet_id, first.packet_id);
         assert_eq!(second.payload, first.payload);
 
-        send_packet(
+        send_packet_version(
             &mut stream,
             Packet::PubAck(SimpleAck::success(second.packet_id.unwrap())),
+            MqttVersion::V311,
         )
         .await;
     });
 
-    let mut options = ConnectOptions::new("127.0.0.1", port, "retry-test-client", MqttVersion::V5);
+    let mut options =
+        ConnectOptions::new("127.0.0.1", port, "retry-test-client", MqttVersion::V311);
     // Short per-attempt timeout so this test doesn't take 15s+ to run —
     // the client retries 3 times by default, so worst case is
     // 4x this value.

@@ -74,6 +74,9 @@ pub(super) async fn send_packet(inner: &Arc<Inner>, packet: &Packet) -> MqttResu
         .encode(inner.version)
         .map_err(|e| MqttError::Protocol(e.to_string()))?;
     let mut guard = inner.writer.lock().await;
+    if !inner.is_connected() {
+        return Err(MqttError::NotConnected);
+    }
     let Some(writer) = guard.as_mut() else {
         return Err(MqttError::NotConnected);
     };
@@ -95,7 +98,7 @@ pub(super) async fn send_packet(inner: &Arc<Inner>, packet: &Packet) -> MqttResu
 /// Send the packet built by `build(packet_id)` under a freshly allocated
 /// packet id and wait (with the connection's operation timeout) for the
 /// single acknowledgement that answers it. Used for SUBSCRIBE/UNSUBSCRIBE,
-/// which — unlike QoS 1/2 PUBLISH — are never retransmitted.
+/// which are not retransmitted by this client.
 pub(super) async fn exchange(
     inner: &Arc<Inner>,
     build: impl FnOnce(u16) -> Packet,
@@ -112,9 +115,8 @@ pub(super) async fn exchange(
 /// Like [`exchange`] for a fixed, caller-chosen `id`, but retransmitting
 /// when no ack arrives in time: `build(dup)` is re-sent (with `dup = true`
 /// from the second attempt on) up to `max_retries` extra times before
-/// giving up with [`MqttError::Timeout`]. This is the publisher-side
-/// redelivery MQTT's QoS 1/2 guarantees depend on — the broker never
-/// resends on our behalf.
+/// giving up with [`MqttError::Timeout`]. MQTT 5 callers must pass zero:
+/// MQTT-4.4.0-1 prohibits retransmission on the active connection.
 pub(super) async fn exchange_with_retry(
     inner: &Arc<Inner>,
     id: u16,
@@ -129,7 +131,25 @@ pub(super) async fn exchange_with_retry(
             forget_pending(inner, id);
             return Err(e);
         }
-        match wait_for(inner, id, rx).await {
+        // MQTT 5 must fence the connection before releasing the pending ID.
+        // Otherwise another task could reuse it between the timeout and the
+        // publish guard's drop while a late acknowledgement is still in flight.
+        let result = if inner.version.is_v5() {
+            match tokio::time::timeout(inner.operation_timeout, rx).await {
+                Ok(Ok(packet)) => Ok(packet),
+                Ok(Err(_)) => Err(MqttError::Session(
+                    "connection closed while waiting for ack".into(),
+                )),
+                Err(_) => {
+                    finish_disconnected(inner, "outbound QoS publish timed out".into());
+                    inner.shutdown_now();
+                    Err(MqttError::Timeout)
+                }
+            }
+        } else {
+            wait_for(inner, id, rx).await
+        };
+        match result {
             Err(MqttError::Timeout) if attempts < max_retries => {
                 attempts += 1;
                 dup = true;

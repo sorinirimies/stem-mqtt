@@ -57,11 +57,8 @@ use io::{
     read_one_packet, send_packet,
 };
 
-/// How many times [`MqttClient::publish`] resends an unacked QoS 1/2
-/// PUBLISH (with DUP=1) — or, for QoS 2, an unacked PUBREL — before giving
-/// up and returning [`MqttError::Timeout`]. The broker doesn't resend on
-/// our behalf; MQTT's "at least once"/"exactly once" delivery guarantees
-/// are the *publisher's* responsibility to enforce via redelivery.
+/// Maximum extra attempts for MQTT 3.1.1 QoS 1/2 publish steps.
+/// MQTT 5 forbids same-connection retransmission (MQTT-4.4.0-1).
 const MAX_PUBLISH_RETRIES: u32 = 3;
 
 /// How often the reconnect supervisor (see [`spawn_reconnect_supervisor`])
@@ -109,6 +106,7 @@ struct ClientShared {
     delivery: ListenerSlot,
     /// Bounded inbound QoS 2 state preserved only across a resumed session.
     incoming_qos2: Arc<Mutex<IncomingSession>>,
+    outbound_qos: Arc<Mutex<OutboundSession>>,
     /// Topic filters this client is currently subscribed to, tracked
     /// client-side (the broker doesn't tell us this) so the reconnect
     /// supervisor can replay them after re-establishing the connection.
@@ -151,6 +149,65 @@ impl ClientShared {
     }
 }
 
+/// Outbound exchanges cannot be replayed by this client after reconnect.
+#[derive(Default)]
+struct OutboundSession {
+    generation: Arc<()>,
+    in_flight: usize,
+    uncertain: bool,
+}
+
+/// Fence a connection if an MQTT 5 QoS publish does not reach a terminal ACK.
+struct OutboundPublish {
+    state: Arc<Mutex<OutboundSession>>,
+    inner: Arc<Inner>,
+    complete: bool,
+}
+impl OutboundPublish {
+    fn begin(shared: &ClientShared, inner: &Arc<Inner>) -> MqttResult<Self> {
+        // Serialize admission with reconnect admission. A publish that won
+        // this gate is counted before reconnect can inspect old work; one
+        // that loses must not write through an old, captured Inner.
+        let _generation = shared.connection_generation.lock_safe();
+        let mut state = shared.outbound_qos.lock_safe();
+        if shared.connecting.load(Ordering::Acquire)
+            || !inner.is_connected()
+            || !Arc::ptr_eq(&state.generation, &inner.incoming_generation)
+        {
+            return Err(MqttError::NotConnected);
+        }
+        state.in_flight += 1;
+        Ok(Self {
+            state: shared.outbound_qos.clone(),
+            inner: inner.clone(),
+            complete: false,
+        })
+    }
+    fn complete(&mut self) {
+        self.complete = true;
+    }
+}
+impl Drop for OutboundPublish {
+    fn drop(&mut self) {
+        {
+            let mut state = self.state.lock_safe();
+            if Arc::ptr_eq(&state.generation, &self.inner.incoming_generation) {
+                state.in_flight -= 1;
+                if !self.complete {
+                    state.uncertain = true;
+                }
+            }
+        }
+        if !self.complete {
+            inner::finish_disconnected(
+                &self.inner,
+                "outbound QoS publish outcome is uncertain".into(),
+            );
+            self.inner.shutdown_now();
+        }
+    }
+}
+
 /// A connected (or not-yet-connected) MQTT client instance.
 ///
 /// One `MqttClient` corresponds to one broker connection / MQTT session.
@@ -186,6 +243,7 @@ impl MqttClient {
                 next_auth_attempt: AtomicU64::new(0),
                 delivery: Arc::new(Delivery::default()),
                 incoming_qos2: Arc::new(Mutex::new(IncomingSession::default())),
+                outbound_qos: Arc::new(Mutex::new(OutboundSession::default())),
                 subscriptions: Mutex::new(HashMap::new()),
                 auth_hooks: Mutex::new(AuthHooks::default()),
                 auth_callback_slot: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -357,11 +415,14 @@ impl MqttClient {
     /// acknowledged the message (QoS 1: PUBACK; QoS 2: full four-part
     /// handshake). Resolves immediately for QoS 0.
     ///
-    /// For QoS 1/2, an unacked step is retried (with DUP=1) up to
-    /// `MAX_PUBLISH_RETRIES` (3) times before giving up with
-    /// [`MqttError::Timeout`] — the broker never resends on our behalf, so
-    /// enforcing "at least once"/"exactly once" delivery is the
-    /// publisher's job.
+    /// For MQTT 5, QoS 1/2 steps are not retransmitted on an active
+    /// connection. A timeout, cancellation, connection loss, or unexpected
+    /// acknowledgement leaves the publish outcome uncertain and retires the
+    /// connection. This client cannot replay outbound exchanges after a
+    /// reconnect: it refuses a resumed session while an exchange is uncertain.
+    /// A verified fresh session permits new operations but does not determine
+    /// whether the old publish was delivered. With MQTT 3.1.1 an unacked step
+    /// is retried up to three times before [`MqttError::Timeout`].
     ///
     /// A topic containing wildcards (`+`, `#`) or that is empty is
     /// rejected locally with [`MqttError::Protocol`] (a broker would drop
@@ -394,38 +455,61 @@ impl MqttClient {
             })
         };
 
+        let mut outbound = if inner.version.is_v5() && qos != QoS::AtMostOnce {
+            Some(OutboundPublish::begin(&self.shared, &inner)?)
+        } else {
+            None
+        };
+        let retries = if inner.version.is_v5() {
+            0
+        } else {
+            MAX_PUBLISH_RETRIES
+        };
         match qos {
             QoS::AtMostOnce => send_packet(&inner, &publish(None, false)).await,
             QoS::AtLeastOnce => {
                 let id = inner.alloc_packet_id();
-                let ack = exchange_with_retry(&inner, id, MAX_PUBLISH_RETRIES, |dup| {
-                    publish(Some(id), dup)
-                })
-                .await?;
+                let ack =
+                    exchange_with_retry(&inner, id, retries, |dup| publish(Some(id), dup)).await?;
                 match ack {
-                    Packet::PubAck(ack) => check_reason("PUBLISH", ack.reason_code),
+                    Packet::PubAck(ack) => {
+                        if let Some(guard) = &mut outbound {
+                            guard.complete();
+                        }
+                        check_reason("PUBLISH", ack.reason_code)
+                    }
                     other => Err(unexpected(&other)),
                 }
             }
             QoS::ExactlyOnce => {
                 let id = inner.alloc_packet_id();
                 // Step 1: PUBLISH -> PUBREC.
-                let rec = exchange_with_retry(&inner, id, MAX_PUBLISH_RETRIES, |dup| {
-                    publish(Some(id), dup)
-                })
-                .await?;
+                let rec =
+                    exchange_with_retry(&inner, id, retries, |dup| publish(Some(id), dup)).await?;
                 match rec {
-                    Packet::PubRec(ack) => check_reason("PUBLISH", ack.reason_code)?,
+                    Packet::PubRec(ack) => {
+                        if ack.reason_code >= REASON_FAILURE_THRESHOLD
+                            && let Some(guard) = &mut outbound
+                        {
+                            guard.complete();
+                        }
+                        check_reason("PUBLISH", ack.reason_code)?
+                    }
                     other => return Err(unexpected(&other)),
                 }
-                // Step 2: PUBREL -> PUBCOMP. PUBREL has no DUP flag
-                // (MQTT-5.0 §3.6.1) — it's resent as-is on timeout.
-                let comp = exchange_with_retry(&inner, id, MAX_PUBLISH_RETRIES, |_| {
+                // Step 2: PUBREL -> PUBCOMP. MQTT 5 does not resend
+                // PUBREL on the active connection (MQTT-4.4.0-1).
+                let comp = exchange_with_retry(&inner, id, retries, |_| {
                     Packet::PubRel(SimpleAck::success(id))
                 })
                 .await?;
                 match comp {
-                    Packet::PubComp(ack) => check_reason("PUBREL", ack.reason_code),
+                    Packet::PubComp(ack) => {
+                        if let Some(guard) = &mut outbound {
+                            guard.complete();
+                        }
+                        check_reason("PUBREL", ack.reason_code)
+                    }
                     other => Err(unexpected(&other)),
                 }
             }
@@ -746,6 +830,19 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
         }
     }
 
+    // Retire old I/O before a CONNECT can replace its broker session.
+    // Keep it reachable if this await is cancelled.
+    let retire_before_connect = {
+        let outbound = shared.outbound_qos.lock_safe();
+        shared.options.version.is_v5() && (outbound.uncertain || outbound.in_flight != 0)
+    };
+    if retire_before_connect {
+        let guard = shared.inner.lock().await;
+        if let Some(old) = guard.as_ref() {
+            old.shutdown().await;
+        }
+    }
+
     let queued_ticket = shared
         .options
         .auth_method
@@ -1020,8 +1117,22 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
         // authentication: retrying it could reset expiry and trigger Wills.
         // In contrast, a claimed fresh session cannot replace held state
         // until authentication and generation-checked activation succeed.
-        if connack.session_present && incoming_handshake.is_uncertain() {
-            let reason = "cannot resume: inbound QoS 2 session state is uncertain after an interrupted CONNECT; start a fresh session";
+        let unsafe_outbound = {
+            let state = shared.outbound_qos.lock_safe();
+            options.version.is_v5() && (state.uncertain || state.in_flight != 0)
+        };
+        let reason = if connack.session_present && incoming_handshake.is_uncertain() {
+            Some(
+                "cannot resume: inbound QoS 2 session state is uncertain after an interrupted CONNECT; start a fresh session",
+            )
+        } else if connack.session_present && unsafe_outbound {
+            Some(
+                "cannot resume: outbound QoS publish outcome is uncertain and replay is unavailable; start a fresh session",
+            )
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
             let listener = {
                 let current = shared.connection_generation.lock_safe();
                 if Arc::ptr_eq(&generation, &current)
@@ -1139,6 +1250,14 @@ async fn connect_once(shared: &Arc<ClientShared>, manual: bool) -> MqttResult<Co
                     session.uncertain = false;
                 }
                 session.generation = inner.incoming_generation.clone();
+                {
+                    let mut outbound = shared.outbound_qos.lock_safe();
+                    if !connack.session_present {
+                        outbound.in_flight = 0;
+                        outbound.uncertain = false;
+                    }
+                    outbound.generation = inner.incoming_generation.clone();
+                }
                 incoming_handshake.activated = true;
                 if manual {
                     shared.reconnect_terminal.store(false, Ordering::Release);

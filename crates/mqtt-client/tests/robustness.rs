@@ -537,37 +537,31 @@ async fn reconnect_supervisor_retries_then_stops_on_disconnect() {
 
 #[tokio::test]
 async fn qos2_handshake_with_wrong_ack_types_is_reported() {
-    let port = fake_broker(|mut s, mut b| async move {
-        // 1st PUBLISH: answer PUBACK instead of PUBREC.
-        let Packet::Publish(p) = read_packet(&mut s, &mut b).await else {
-            panic!("expected PUBLISH");
-        };
-        send(
-            &mut s,
-            Packet::PubAck(SimpleAck::success(p.packet_id.unwrap())),
-        )
+    // Each malformed in-flight QoS 2 exchange now retires the MQTT 5
+    // connection. Exercise both wrong ACK stages on separate connections.
+    for wrong_pubcomp in [false, true] {
+        let port = fake_broker(move |mut s, mut b| async move {
+            let Packet::Publish(p) = read_packet(&mut s, &mut b).await else {
+                panic!("expected PUBLISH");
+            };
+            let id = p.packet_id.unwrap();
+            if wrong_pubcomp {
+                send(&mut s, Packet::PubRec(SimpleAck::success(id))).await;
+                assert!(matches!(
+                    read_packet(&mut s, &mut b).await,
+                    Packet::PubRel(_)
+                ));
+            }
+            send(&mut s, Packet::PubAck(SimpleAck::success(id))).await;
+        })
         .await;
-        // 2nd PUBLISH: PUBREC is right, but answer PUBREL with PUBACK.
-        let Packet::Publish(p) = read_packet(&mut s, &mut b).await else {
-            panic!("expected PUBLISH");
-        };
-        let id = p.packet_id.unwrap();
-        send(&mut s, Packet::PubRec(SimpleAck::success(id))).await;
-        assert!(matches!(
-            read_packet(&mut s, &mut b).await,
-            Packet::PubRel(_)
-        ));
-        send(&mut s, Packet::PubAck(SimpleAck::success(id))).await;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    })
-    .await;
-    let client = connected_client(port, "q2wrong").await;
-    for _ in 0..2 {
+        let client = connected_client(port, "q2wrong").await;
         assert!(matches!(
             client
                 .publish("a".into(), b"x".to_vec(), QoS::ExactlyOnce, false)
                 .await,
             Err(MqttError::MalformedPacket(_))
         ));
+        assert!(!client.is_connected());
     }
 }

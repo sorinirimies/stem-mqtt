@@ -41,7 +41,7 @@ for every other supported language (Kotlin, Swift, Python, Go, C#, Java, Dart, N
   `Transport` trait so the rest of the client doesn't care whether it's
   plain TCP or TLS), `mod.rs` (the public `MqttClient` API:
   connect/publish/subscribe/unsubscribe/disconnect — including opt-in
-  auto-reconnect and QoS 1/2 redelivery).
+  auto-reconnect and MQTT 3.1.1 QoS 1/2 redelivery).
 - [`src/error.rs`](src/error.rs) — `MqttError` / `MqttResult`.
 
 ## Rust usage
@@ -86,8 +86,10 @@ impl MqttMessageListener for Printer {
 
 ## Robustness
 
-- **Never blocks forever:** every request has an operation timeout; QoS 1/2 steps are retransmitted
-  (DUP=1) up to 3 times; when the connection drops, in-flight requests fail immediately.
+- **Operation timeouts:** MQTT 3.1.1 QoS 1/2 steps retry up to three times. MQTT 5 does not
+  retransmit on a live connection: an uncertain QoS 1/2 outcome retires it. Outbound in-flight
+  work is not replayed; a resumed session is refused while its outcome is uncertain. A confirmed
+  fresh session permits new work but does not establish whether the old message was delivered.
 - **Half-open connections** are detected: no data from the broker for 1.5× the keep-alive interval
   declares the connection dead (reported once via `on_disconnected`).
 - **Packet-size limit:** `ConnectOptions::max_packet_size` rejects an oversized packet from its header.
@@ -172,11 +174,9 @@ cargo test -p stem-mqtt-client
 ```
 
 Protocol round-trip tests live alongside each codec module in [`stem-mqtt-proto`](../mqtt-proto) (`#[cfg(test)]`), with the robustness test, benchmark and fuzz targets. [`tests/compat_paths.rs`](tests/compat_paths.rs) checks that the paths the codec was exported under before the split still import.
-[`tests/redelivery.rs`](tests/redelivery.rs) covers client-side QoS 1/2
-redelivery and the keep-alive timing fix, against a minimal fake TCP peer
-(needed since the real broker always acks correctly/promptly, and
-`tokio::time::interval`'s immediate first tick can't be observed against a
-real broker either) — everything else connection-level (the QoS 1/2
-handshakes, Last-Will delivery, session resumption) is covered by
-`mqtt-broker`'s integration tests, which drive a real client against a real
-broker over a loopback socket.
+[`tests/redelivery.rs`](tests/redelivery.rs) covers MQTT 3.1.1 QoS 1 redelivery and
+keep-alive timing with a scripted TCP peer.
+[`tests/mqtt5_publish_timeout.rs`](tests/mqtt5_publish_timeout.rs) covers MQTT 5
+publish timeout fencing and the absence of same-connection retries. The broker
+integration tests cover ordinary QoS handshakes and connection behavior against
+a real broker; they are not a proof of all session-recovery paths.
