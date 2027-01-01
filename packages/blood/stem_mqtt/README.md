@@ -1,6 +1,6 @@
 # stem_mqtt — experimental Blood bindings
 
-MQTT 3.1.1 and 5.0 client, broker and codec backed by Rust. Tested on Linux x86-64 with Blood 0.0.29. The source package does not bundle the shared library.
+MQTT 3.1.1 and 5.0 client, broker and codec backed by Rust. Tested on Linux x86-64 with Blood 0.0.29 and 0.0.30. The source package does not bundle the shared library.
 
 [Consumer example](../../../tests/bindings/blood/consumer/lib_tests.blood) · [API guide](../../../crates/mqtt-blood-facade/README.md) · [Coverage and limitations](../../../docs/blood-bindings-status.md)
 

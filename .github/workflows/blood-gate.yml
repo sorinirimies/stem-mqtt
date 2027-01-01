@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   blood:
-    name: pinned generator / Blood 0.0.29
+    name: pinned generator / Blood 0.0.30
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -38,9 +38,9 @@ jobs:
           path: .ci-tools/uniffi-bindgen-blood
           persist-credentials: false
       - name: Install verified Blood compiler
-        run: nu scripts/ci/blood_setup.nu "$RUNNER_TEMP/blood-0.0.29"
+        run: nu scripts/ci/blood_setup.nu "$RUNNER_TEMP/blood-0.0.30"
       - name: Gate generated source and real consumers
         run: |
-          echo "$RUNNER_TEMP/blood-0.0.29" >> "$GITHUB_PATH"
-          export PATH="$RUNNER_TEMP/blood-0.0.29:$PATH"
+          echo "$RUNNER_TEMP/blood-0.0.30" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/blood-0.0.30:$PATH"
           nu scripts/ci/blood_gate.nu .ci-tools/uniffi-bindgen-blood

@@ -440,7 +440,14 @@ The facade never invokes a foreign Blood callback from a broker worker.
 
 ## Verification
 
-The strict release gate passed on Linux x86-64 with Blood **0.0.29**
+The Blood package gate passed on Linux x86-64 with Blood **0.0.30**
+(`#b47e811c`, store vintage `#0a10e4f8`) and the generator commit below:
+37 compiled and linked Blood facade tests and both local `.Path` and pinned
+`.Git` consumer tests (four each) passed, along with generated-source comparison,
+`blood check` and `blood lint`. Lint emitted advice for generated code. The
+`.Git` consumer uses a disposable local repository, not a public fetch.
+
+The strict release gate previously passed on Linux x86-64 with Blood **0.0.29**
 (`#60aab0c7`, store vintage `#0a10e4f8`) and `uniffi-bindgen-blood` 0.1.1
 at commit `4f6922aa6f6d74845334666ec45d5e20a2afb544`: 28 compiled and linked
 Blood facade tests and both local `.Path` and pinned `.Git` consumer tests

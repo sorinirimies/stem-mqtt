@@ -95,11 +95,11 @@ jobs:
       # is mandatory, not a best-effort or skipped Gitea-only lane.
       - name: Prepare pinned Blood gate tools
         run: |
-          nu scripts/ci/blood_setup.nu "$RUNNER_TEMP/blood-0.0.29"
+          nu scripts/ci/blood_setup.nu "$RUNNER_TEMP/blood-0.0.30"
           nu scripts/ci/blood_fetch_generator.nu "$RUNNER_TEMP/uniffi-bindgen-blood"
       - name: Gate Blood generated source and consumers
         run: |
-          export PATH="$RUNNER_TEMP/blood-0.0.29:$PATH"
+          export PATH="$RUNNER_TEMP/blood-0.0.30:$PATH"
           nu scripts/ci/blood_gate.nu "$RUNNER_TEMP/uniffi-bindgen-blood"
 
   # ── 2. Linux builds (native + aarch64 cross) ──────────────────────────────────

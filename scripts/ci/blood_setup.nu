@@ -1,8 +1,8 @@
 #!/usr/bin/env nu
 # Install only the pinned Linux x86-64 Blood fixture toolchain into a new path.
 # CI runs this explicitly; regular local development never downloads it.
-export const BLOOD_URL = "https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-x86_64.tar.gz"
-export const BLOOD_SHA256 = "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083"
+export const BLOOD_URL = "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz"
+export const BLOOD_SHA256 = "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
 
 export def verify_digest [actual: string] {
     if $actual != $BLOOD_SHA256 { error make {msg: $"Blood archive SHA-256 mismatch: expected ($BLOOD_SHA256), got ($actual)"} }
@@ -36,8 +36,8 @@ def main [output: path, --archive: path] {
         mkdir $extracted
         run-checked tar -- -xzf $input -C $extracted
         let version = (do { ^($extracted | path join blood) --version } | complete)
-        if $version.exit_code != 0 or not (($version.stdout | str trim) | str starts-with "blood 0.0.29 (") {
-            error make {msg: "verified Blood archive did not report version 0.0.29"}
+        if $version.exit_code != 0 or not (($version.stdout | str trim) | str starts-with "blood 0.0.30 (") {
+            error make {msg: "verified Blood archive did not report version 0.0.30"}
         }
         mv $extracted $output
         print $"Installed ($version.stdout | str trim) at ($output)"
