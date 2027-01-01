@@ -1107,6 +1107,33 @@ mod tests {
     }
 
     #[test]
+    fn cross_owner_session_tickets_cannot_authorize_tcp_writes() {
+        let (a_socket, _a_peer) = pair();
+        let (b_socket, _b_peer) = pair();
+        let mut a = TcpSessionTransport::new(MqttVersion::V311, 2, 100).unwrap();
+        let mut b = TcpSessionTransport::new(MqttVersion::V311, 2, 100).unwrap();
+        let a_lease = a.attach(a_socket, false, None).unwrap();
+        let b_lease = b.attach(b_socket, false, None).unwrap();
+        a.accept_connack(&a_lease, false, None).unwrap();
+        b.accept_connack(&b_lease, false, None).unwrap();
+        let a_item = a.publish(&a_lease, "a".into(), vec![]).unwrap();
+        let b_item = b.publish(&b_lease, "b".into(), vec![]).unwrap();
+        assert_eq!(a_item.id, b_item.id);
+        assert!(matches!(
+            b.begin_write(&a_lease, b_item.id, b_item.ticket, WriteKind::Publish),
+            Err(LeaseError::WrongLeaseOrState)
+        ));
+        assert!(matches!(
+            b.begin_write(&b_lease, b_item.id, a_item.ticket, WriteKind::Publish),
+            Err(LeaseError::Session(SessionError::UnknownPacket))
+        ));
+        assert!(
+            b.begin_write(&b_lease, b_item.id, b_item.ticket, WriteKind::Publish)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn registration_single_flight_and_drop_fence_the_socket() {
         let (socket, mut peer) = pair();
         let mut owner = TcpSessionTransport::new(MqttVersion::V311, 2, 100).unwrap();

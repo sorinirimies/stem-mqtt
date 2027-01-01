@@ -187,6 +187,10 @@ impl ForeignSessionTransport {
         exchange: Ticket,
         kind: WriteKind,
     ) -> Result<(IoTicket, SendAction), ForeignError> {
+        self.require_active(lease)?;
+        if !lease.session.owns(exchange) {
+            return Err(ForeignError::State);
+        }
         let io = self.begin_io(lease, Direction::Write)?;
         match self.session.begin_write(lease.session, id, exchange, kind) {
             Ok(action) => {
@@ -359,6 +363,69 @@ mod tests {
 
     fn owner() -> ForeignSessionTransport {
         ForeignSessionTransport::new(MqttVersion::V311, 8, 1024).unwrap()
+    }
+
+    #[test]
+    fn cross_owner_leases_and_tickets_are_rejected() {
+        let mut a = owner();
+        let mut b = owner();
+        let a_lease = a.attach(false, None).unwrap();
+        let b_lease = b.attach(false, None).unwrap();
+        a.accept_connack(a_lease, false, None).unwrap();
+        b.accept_connack(b_lease, false, None).unwrap();
+        let a_item = a.publish(a_lease, "a".into(), vec![]).unwrap();
+        let b_item = b.publish(b_lease, "b".into(), vec![]).unwrap();
+        let a_read = a.begin_read(a_lease).unwrap();
+        let b_read = b.begin_read(b_lease).unwrap();
+        assert_eq!(b.complete_read(a_read), Err(ForeignError::State));
+        assert_eq!(b.begin_retirement(a_lease), Err(ForeignError::State));
+        assert_eq!(
+            b.begin_session_write(b_lease, b_item.id, a_item.ticket, WriteKind::Publish),
+            Err(ForeignError::State)
+        );
+        assert_eq!(b.complete_read(b_read), Ok(Completion::Active));
+        assert_eq!(a.complete_read(a_read), Ok(Completion::Active));
+        let (a_write, _) = a
+            .begin_session_write(a_lease, a_item.id, a_item.ticket, WriteKind::Publish)
+            .unwrap();
+        let (b_write, _) = b
+            .begin_session_write(b_lease, b_item.id, b_item.ticket, WriteKind::Publish)
+            .unwrap();
+        assert_eq!(
+            b.complete_session_write(a_write, true),
+            Err(ForeignError::State)
+        );
+        assert_eq!(
+            b.complete_session_write(b_write, true),
+            Ok(Completion::Active)
+        );
+        assert_eq!(
+            a.complete_session_write(a_write, true),
+            Ok(Completion::Active)
+        );
+        a.receive_publish(a_lease, 7, "a".into(), vec![]).unwrap();
+        b.receive_publish(b_lease, 7, "b".into(), vec![]).unwrap();
+        let a_ack = a.next_inbound_ack(a_lease).unwrap().unwrap();
+        let b_ack = b.next_inbound_ack(b_lease).unwrap().unwrap();
+        assert_ne!(a_ack.ticket, b_ack.ticket);
+        assert_eq!(
+            b.begin_session_write(b_lease, b_ack.id, a_ack.ticket, b_ack.kind),
+            Err(ForeignError::State)
+        );
+        let (io, _) = b
+            .begin_session_write(b_lease, b_ack.id, b_ack.ticket, b_ack.kind)
+            .unwrap();
+        assert_eq!(b.complete_session_write(io, true), Ok(Completion::Active));
+        a.begin_retirement(a_lease).unwrap();
+        b.begin_retirement(b_lease).unwrap();
+        assert_eq!(b.acknowledge_retired(a_lease), Err(ForeignError::State));
+        a.acknowledge_retired(a_lease).unwrap();
+        b.acknowledge_retired(b_lease).unwrap();
+        drop(a);
+        let mut replacement = owner();
+        let replacement_lease = replacement.attach(false, None).unwrap();
+        assert_ne!(a_lease, replacement_lease);
+        assert_eq!(replacement.complete_read(a_read), Err(ForeignError::State));
     }
 
     #[test]

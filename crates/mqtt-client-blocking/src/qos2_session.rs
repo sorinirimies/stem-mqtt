@@ -9,16 +9,40 @@
 
 use crate::MqttVersion;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_IN_FLIGHT: usize = 4096;
 const MAX_LOGICAL_BYTES: usize = 16 * 1024 * 1024;
 
+// IDs are process-local capabilities, not durable or transferable tokens.
+// This counter is never reset or wrapped during the life of this loaded module.
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(0);
+
+fn next_owner(counter: &AtomicU64) -> Result<u64, SessionError> {
+    let mut previous = counter.load(Ordering::Relaxed);
+    loop {
+        let next = previous
+            .checked_add(1)
+            .ok_or(SessionError::OwnerExhausted)?;
+        match counter.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(next),
+            Err(observed) => previous = observed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Lease(u64);
+pub(crate) struct Lease(u64, u64);
+
+impl Lease {
+    pub(crate) fn owns(self, ticket: Ticket) -> bool {
+        self.1 == ticket.1
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Ticket(u64);
+pub(crate) struct Ticket(u64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
@@ -35,6 +59,7 @@ enum Transport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SessionError {
     InvalidLimits,
+    OwnerExhausted,
     WrongLeaseOrState,
     GenerationExhausted,
     TicketExhausted,
@@ -268,6 +293,7 @@ pub(crate) enum ReleaseOutcome {
 /// Experimental outbound/inbound QoS2 session model. No application should use this
 /// until it is integrated with real transport fencing and independently reviewed.
 pub(crate) struct SessionClient {
+    owner: u64,
     version: MqttVersion,
     max_in_flight: usize,
     max_bytes: usize,
@@ -305,7 +331,9 @@ impl SessionClient {
         {
             return Err(SessionError::InvalidLimits);
         }
+        let owner = next_owner(&NEXT_OWNER)?;
         Ok(Self {
+            owner,
             version,
             max_in_flight,
             max_bytes,
@@ -371,7 +399,7 @@ impl SessionClient {
             .generation
             .checked_add(1)
             .ok_or(SessionError::GenerationExhausted)?;
-        let lease = Lease(generation);
+        let lease = Lease(generation, self.owner);
         self.generation = generation;
         self.transport = Transport::Connecting {
             lease,
@@ -652,6 +680,7 @@ impl SessionClient {
             self.next_ticket
                 .checked_add(1)
                 .ok_or(SessionError::TicketExhausted)?,
+            self.owner,
         );
         self.outbound.push_back(Outbound {
             id,
@@ -966,7 +995,7 @@ impl SessionClient {
             return self.inbound_fail(SessionError::Capacity);
         }
         match self.next_ticket.checked_add(1) {
-            Some(next) => Ok(Ticket(next)),
+            Some(next) => Ok(Ticket(next, self.owner)),
             None => self.inbound_fail(SessionError::TicketExhausted),
         }
     }
@@ -1036,11 +1065,11 @@ impl SessionClient {
             return self.inbound_fail(SessionError::Capacity);
         }
         let exchange = match self.next_ticket.checked_add(1) {
-            Some(n) => Ticket(n),
+            Some(n) => Ticket(n, self.owner),
             None => return self.inbound_fail(SessionError::TicketExhausted),
         };
         let ack = match self.next_ticket.checked_add(2) {
-            Some(n) => Ticket(n),
+            Some(n) => Ticket(n, self.owner),
             None => return self.inbound_fail(SessionError::TicketExhausted),
         };
         self.next_ticket = ack.0;
@@ -1237,6 +1266,54 @@ impl SessionClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_ids_are_unique_concurrently_and_fail_closed_at_exhaustion() {
+        let counter = AtomicU64::new(0);
+        let ids = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..128)
+                            .map(|_| next_owner(&counter).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(ids.len(), 1024);
+        let exhausted = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_owner(&exhausted), Ok(u64::MAX));
+        assert_eq!(next_owner(&exhausted), Err(SessionError::OwnerExhausted));
+        assert_eq!(next_owner(&exhausted), Err(SessionError::OwnerExhausted));
+    }
+
+    #[test]
+    fn session_leases_and_exchange_tickets_are_bound_to_their_owner() {
+        let (mut a, a_lease) = connected(MqttVersion::V311);
+        let (mut b, b_lease) = connected(MqttVersion::V311);
+        let a_item = a.publish(a_lease, "a".into(), vec![]).unwrap();
+        let b_item = b.publish(b_lease, "b".into(), vec![]).unwrap();
+        assert_eq!(a_item.id, b_item.id);
+        assert_ne!(a_lease, b_lease);
+        assert_ne!(a_item.ticket, b_item.ticket);
+        assert_eq!(
+            b.begin_retirement(a_lease),
+            Err(SessionError::WrongLeaseOrState)
+        );
+        assert_eq!(
+            b.begin_write(b_lease, b_item.id, a_item.ticket, WriteKind::Publish),
+            Err(SessionError::UnknownPacket)
+        );
+        assert!(
+            b.begin_write(b_lease, b_item.id, b_item.ticket, WriteKind::Publish)
+                .is_ok()
+        );
+    }
 
     fn connected(version: MqttVersion) -> (SessionClient, Lease) {
         let mut client = SessionClient::new(version, 4, 32).unwrap();

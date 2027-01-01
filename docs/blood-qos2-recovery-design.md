@@ -76,8 +76,12 @@ operation. QoS 2 frame-write authorizations are paired with the external write
 ticket; failed or partial writes fence the generation and late completions do
 not confirm the model. Inbound deliveries remain budgeted by the existing
 model. Tests cover ambiguous outbound replay, duplicate inbound packets,
-capacity denial, session loss, ticket and generation exhaustion, and stale
-completions. A scripted loopback TCP peer exercises a foreign-owned socket's
+capacity denial, session loss, ticket and generation exhaustion, cross-owner
+lease/ticket misuse, and stale completions. Session leases and exchange tickets
+carry a process-local owner identity from a monotonic, non-wrapping allocator;
+owner exhaustion fails closed. These private identities are not persistent or
+transferable across processes or loaded-library instances. A scripted loopback
+TCP peer exercises a foreign-owned socket's
 outbound reconnect and QoS 2 handshake for both MQTT versions.
 
 This prototype **does not own, close, or cancel the foreign socket** and cannot
