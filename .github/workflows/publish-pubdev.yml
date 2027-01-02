@@ -43,19 +43,10 @@ jobs:
           INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           set -euo pipefail
-          if [ "$REF_TYPE" = "tag" ]; then
-            tag="$REF_NAME"
-          else
-            # A manual dispatch runs on a branch: it must name a version whose tag exists.
-            [ -n "$INPUT_VERSION" ] || { echo "::error::manual dispatch needs a version"; exit 1; }
-            tag="v${INPUT_VERSION#v}"
-            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1 \
-              || { echo "::error::$tag does not exist; publish from a tag"; exit 1; }
-          fi
-          case "$tag" in
-            v[0-9]*) ;;
-            *) echo "::error::$tag is not a release tag"; exit 1 ;;
-          esac
+          [ "$REF_TYPE" = "tag" ] || { echo "::error::select a release tag, not a branch"; exit 1; }
+          tag="$REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::$tag is not a release tag"; exit 1; }
           version=${tag#v}
           if [ -n "$INPUT_VERSION" ]; then
             [ "${INPUT_VERSION#v}" = "$version" ] \
@@ -105,6 +96,8 @@ jobs:
             sleep 60
           done
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: dart-lang/setup-dart@v1
