@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     ffi: Ffi {
         symbols: ["uniffi_mqtt_blood_facade_*", "ffi_mqtt_blood_facade_*", "uniffi_blood_copy_*", "uniffi_blood_wait_*"]
-        archives: [Archive { target: "linux-x64", url: "https://github.com/sorinirimies/stem-mqtt/releases/download/blood-native-v2/libmqtt_blood_facade-linux-x64.tar.gz", sha256: "2a55064af6ca41418ee95e874860093df600d47ebd7edf05512471fc150fb586" }]
+        archives: [Archive { target: "linux-x64", url: "https://github.com/sorinirimies/stem-mqtt/releases/download/blood-native-v3/libmqtt_blood_facade-linux-x64.tar.gz", sha256: "e36d4fbffa1b7e5e481a431fa2d4a1837fbdf00c9b6ad0dddf42cc5397b3ced2" }]
         linux: Link {
             c_sources: ["uniffi_blood_copy.c", "uniffi_blood_async_stem_mqtt.c"]
             libs: ["mqtt_blood_facade", "pthread", "m"]
