@@ -101,9 +101,11 @@ async fn pull_queue_loss_is_counted_reset_and_survives_reconnect() {
         for n in 6..=7 {
             publish(&mut s, v, n).await;
         }
-        // Hold the connection open until the test is done with it.
         let mut b = BytesMut::new();
-        while s.read_buf(&mut b).await.unwrap_or(0) > 0 {}
+        assert!(matches!(
+            recv(&mut s, &mut b, v).await,
+            Packet::Disconnect(_)
+        ));
     });
     let mut options = ConnectOptions::new("127.0.0.1", port, "loss-client", MqttVersion::V311);
     options.auto_reconnect = false;
@@ -170,7 +172,10 @@ async fn disabled_queue_reports_no_loss() {
             publish(&mut s, v, n).await;
         }
         let mut b = BytesMut::new();
-        while s.read_buf(&mut b).await.unwrap_or(0) > 0 {}
+        assert!(matches!(
+            recv(&mut s, &mut b, v).await,
+            Packet::Disconnect(_)
+        ));
     });
     let mut options = ConnectOptions::new("127.0.0.1", port, "loss-disabled", MqttVersion::V311);
     options.auto_reconnect = false;
@@ -190,6 +195,6 @@ async fn disabled_queue_reports_no_loss() {
     assert_eq!(client.dropped_messages(), 0);
     assert_eq!(client.take_dropped_messages(), 0);
     assert!(client.next_message(0).await.is_none());
-    client.disconnect().await.ok();
-    let _ = peer.await;
+    client.disconnect().await.unwrap();
+    peer.await.unwrap();
 }
