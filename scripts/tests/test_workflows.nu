@@ -307,6 +307,23 @@ def "test workflows: pull requests prove the plug-in install with a local mirror
     assert (not ($runs | str contains 'releases/download'))
 }
 
+# A manual override and a re-run must not publish bytes a consumer can already pin.
+def "test workflows: publication is checked against the tag and existing assets" [] {
+    let root = root
+    let steps = ((open ($root | path join .github workflows release.yml)).jobs.release.steps | enumerate)
+    let guard = ($steps | where {|s| ($s.item.name? | default "") == 'Verify publication against the tagged manifest and existing assets' } | first)
+    let publish = ($steps | where {|s| ($s.item.name? | default "") == 'Create GitHub Release' } | first)
+    assert ($guard.index < $publish.index)
+    assert equal ($guard.item.run) 'nu scripts/ci/verify_release_publish.nu artifacts'
+    assert equal ($guard.item.env.RELEASE_TAG) '${{ needs.validate.outputs.tag }}'
+    # Nothing may skip the guard: no `if:` on it, unlike the tag check it complements.
+    assert equal ($guard.item.if? | default "") ''
+    # The release tarball itself, not only the shared library, must install as a dependency.
+    let native = (open ($root | path join .github workflows release.yml)).jobs.build-blood-native.steps
+    let build = ($native | each {|s| $s.run? | default "" } | str join "\n")
+    assert ($build | str contains 'nu scripts/ci/blood_plugin_smoke.nu --archive "$PWD/blood-release/libmqtt_blood_facade-linux-x64.tar.gz"')
+}
+
 # The required filenames must track every actual workflow build matrix entry.
 def "test workflows: release verifier covers each produced matrix asset" [] {
     let root = root

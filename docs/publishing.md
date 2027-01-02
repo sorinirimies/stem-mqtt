@@ -40,6 +40,22 @@ The release workflow builds a Linux x86-64 Blood facade from the validated
 release source SHA, runs independent Blood Path and Git consumers against that
 release-profile library, and attaches `libmqtt_blood_facade.so`, its SHA-256
 file, `blood-facade-source.txt`, and `blood-facade-glibc.txt` to the GitHub release.
+It also builds the static `libmqtt_blood_facade-linux-x64.tar.gz` that
+`Ffi.archives` fetches, in the digest-pinned builder image, and installs *that
+tarball* as a dependency in a stripped environment (empty `BLOOD_PKG_CACHE`, no
+`LD_LIBRARY_PATH`, `LIBRARY_PATH`, `LD_RUN_PATH`, `BLOOD_DIRECT_CC`, `BLOOD_CC`)
+before uploading it.
+
+**Release assets are write-once for consumers.** A Blood package pins an archive
+URL by SHA-256, so replacing an asset breaks everyone pinned to it. Before the
+upload, `scripts/ci/verify_release_publish.nu` reads `package.blood` **at the
+tag** (never from an override checkout) and refuses when the built archive
+disagrees with the pinned digest, or when an asset of the same name already
+exists with different bytes or without a recorded digest. A manual
+`workflow_dispatch` source override therefore cannot publish bytes the tag does
+not pin. Changing the archive bytes requires a new, already-published URL
+(`blood_native_archive.nu --update --url ...`); a version bump alone only
+re-pins when the bytes are identical, and is a no-op while no archive is pinned.
 The glibc manifest is the highest GLIBC symbol or known ABI requirement of the ELF, not
 a guarantee of compatibility with any particular distribution. The source
 revision, checksum and glibc manifest are checked again after artifact download,

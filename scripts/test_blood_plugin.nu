@@ -29,10 +29,15 @@ def main [
     let scratch = (^mktemp -d | str trim)
     if $env.LAST_EXIT_CODE != 0 or ($scratch | is-empty) { error make {msg: "could not create scratch directory"} }
     try {
-        # A clean environment: only what a user would have.
-        let clean = {PATH: $env.PATH, HOME: $env.HOME, TMPDIR: ($env.TMPDIR? | default "/tmp")}
+        # A clean environment: only what a user would have. `hide-env` matters as much as the
+        # overlay — an inherited `LD_LIBRARY_PATH` or `BLOOD_CC` would mask a missing archive, and a
+        # warm package cache would hide a download that never happened.
+        let cache = ($scratch | path join "blood-cache")
+        mkdir $cache
+        let clean = {PATH: $env.PATH, HOME: $env.HOME, TMPDIR: ($env.TMPDIR? | default "/tmp"), BLOOD_PKG_CACHE: $cache}
             | merge (if $ca_cert == null { {} } else { {CURL_CA_BUNDLE: ($ca_cert | path expand)} })
         with-env $clean {
+            hide-env -i LD_LIBRARY_PATH LIBRARY_PATH LD_RUN_PATH BLOOD_DIRECT_LD BLOOD_CC BLOOD_TEST_VM BLOOD_OFFLINE
             cd $scratch
             run-checked blood -- new app
             cd ($scratch | path join app)
@@ -54,6 +59,11 @@ def main [
             let failed = ($summary | parse --regex 'failed=(?<n>\d+)' | get n | last | into int)
             if $failed != 0 { error make {msg: $"published package reported ($failed) failed cases: ($summary)"} }
             if $executed != $expected { error make {msg: $"expected ($expected) executed cases, got ($executed): ($summary)"} }
+            # The cache was empty, so the native archive must have been fetched and unpacked here.
+            let native = (glob $"($cache)/native/*")
+            if ($native | is-empty) {
+                error make {msg: $"no native archive was downloaded into the empty cache ($cache); the link did not use Ffi.archives"}
+            }
             print $"✅ ($tag) installs with `blood pkg add` and runs ($executed) real-socket tests without any native-library setup"
         }
     } catch { |error|

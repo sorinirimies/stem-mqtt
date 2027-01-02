@@ -144,7 +144,9 @@ def main [
 
     print ""
     print $"(ansi cyan)── Blood native archive ────────────────────────────────────(ansi reset)"
-    # The Blood package pins a static archive URL tag and SHA-256; both follow the version.
+    # Stage 1 pins no archive, so this is a no-op. Once the package pins one, a source change makes
+    # `--update` fail closed until the new bytes are published at a new write-once URL, because a
+    # URL consumers pin must keep serving the same archive.
     run-external "nu" "scripts/ci/blood_native_archive.nu" "--update"
 
     print ""

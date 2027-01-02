@@ -20,6 +20,7 @@
 #   nu scripts/ci/blood_native_archive.nu --update               # refresh an existing pin's SHA-256
 #   nu scripts/ci/blood_native_archive.nu --print-archive-name   # the asset file name
 use std/assert
+use ../blood_manifest.nu [plan_pin_update pin_entry pin_of]
 
 const ASSET = "libmqtt_blood_facade-linux-x64.tar.gz"
 const MANIFEST = "packages/blood/stem_mqtt/package.blood"
@@ -33,17 +34,6 @@ def run-checked [cmd: string, ...args: string] {
     # `--` keeps `run-external` from reading the callee's own `--flag` arguments as its own.
     run-external $cmd -- ...$args
     if $env.LAST_EXIT_CODE != 0 { error make {msg: $"($cmd) failed with exit ($env.LAST_EXIT_CODE)"} }
-}
-
-# The committed SHA-256 and URL tag, or null when the manifest has no archive entry yet.
-export def manifest_pin [text: string]: nothing -> any {
-    let sha = ($text | parse --regex 'sha256:\s*"(?<sha>[0-9a-f]{64})"' | get -o 0.sha)
-    let tag = ($text | parse --regex 'releases/download/(?<tag>[^/"]+)/libmqtt_blood_facade-linux-x64\.tar\.gz' | get -o 0.tag)
-    if $sha == null and $tag == null { return null }
-    if $sha == null or $tag == null {
-        error make {msg: $"($MANIFEST) has a partial archive entry; both the URL tag and the SHA-256 are required"}
-    }
-    {sha: $sha, tag: $tag}
 }
 
 # Build the archive; returns the path and digest. Container by default, `--host` for local checks.
@@ -75,8 +65,29 @@ export def build [--release, --host, --out-dir: path]: nothing -> record<path: p
     {path: $archive, sha: $sha}
 }
 
-def entry [sha: string]: nothing -> string {
-    $"        archives: [Archive { target: \"linux-x64\", url: \"https://github.com/sorinirimies/stem-mqtt/releases/download/($NATIVE_TAG)/($ASSET)\", sha256: \"($sha)\" }]"
+def native_url []: nothing -> string {
+    $"https://github.com/sorinirimies/stem-mqtt/releases/download/($NATIVE_TAG)/($ASSET)"
+}
+
+def entry [sha: string, url: string]: nothing -> string {
+    $"        archives: [Archive { target: \"linux-x64\", url: \"($url)\", sha256: \"($sha)\" }]"
+}
+
+# The manifest may only point at bytes that are already published, and only at the bytes we built.
+def require_live [url: string, sha: string] {
+    if not ($url | str starts-with 'https://') { error make {msg: $"($url) is not an https URL"} }
+    let scratch = (^mktemp -d | str trim)
+    let downloaded = ($scratch | path join "archive.tar.gz")
+    let fetched = (do { ^curl --silent --show-error --fail --location $url --output $downloaded } | complete)
+    if $fetched.exit_code != 0 {
+        rm -rf $scratch
+        error make {msg: $"($url) is not published yet: ($fetched.stderr | str trim)"}
+    }
+    let live = (sha256sum $downloaded | split row " " | first)
+    rm -rf $scratch
+    if $live != $sha {
+        error make {msg: $"($url) serves ($live), not the archive built here ($sha); publish these bytes there first"}
+    }
 }
 
 def main [
@@ -84,7 +95,8 @@ def main [
     --check             # rebuild and compare with the committed pin
     --require-pin       # fail when the manifest has no archive entry (release gating after rollout)
     --enable            # add the archives entry pinned to the native release (rollout stage 2)
-    --update            # refresh the SHA-256 of an existing archives entry
+    --update            # re-pin an existing entry (refuses to change bytes under one URL)
+    --url: string = ""  # new write-once archive URL for --enable/--update
     --host              # build on this host instead of the pinned image (not authoritative)
     --out-dir: path
     --print-archive-name
@@ -93,13 +105,15 @@ def main [
     if $print_archive_name { print $ASSET; return }
     let manifest_path = ($root | path join $MANIFEST)
     let text = (open $manifest_path --raw)
-    let pin = (manifest_pin $text)
+    let pin = (pin_of $text)
 
     if ($enable or $update) and ($check or $require_pin or $print_archive_name) {
         error make {msg: "--enable/--update rewrite the manifest; run the check separately"}
     }
     if $enable and $pin != null { error make {msg: $"($MANIFEST) already pins an archive; use --update"} }
-    if $update and $pin == null { error make {msg: $"($MANIFEST) has no archives entry; use --enable"} }
+    if $url != "" and not ($enable or $update) {
+        error make {msg: "--url only applies to --enable or --update"}
+    }
 
     if $require_pin and $pin == null {
         error make {msg: $"($MANIFEST) pins no native archive yet
@@ -115,19 +129,30 @@ The one-step install needs the archive published under the ($NATIVE_TAG) release
     print $"archive: ($built.path)"
     print $"sha256:  ($built.sha)"
 
-    if $enable or $update {
-        let updated = if $enable {
-            # `archives` belongs to `Ffi`, so it goes right after `symbols`; `vendor` goes away
-            # because the archive supplies the library.
-            $text
-                | str replace --regex '(?m)^(\s*symbols: \[.*\])\s*\n' $"$1\n(entry $built.sha)\n"
-                | str replace --regex '(?m)^\s*lib_dirs: \[.*\]\s*\n' ''
-        } else {
-            $text | str replace --regex 'sha256:\s*"[0-9a-f]{64}"' $"sha256: \"($built.sha)\""
-        }
+    if $enable {
+        let target = if $url == "" { native_url } else { $url }
+        require_live $target $built.sha
+        # `archives` belongs to `Ffi`, so it goes right after `symbols`; `vendor` goes away
+        # because the archive supplies the library.
+        let updated = ($text
+            | str replace --regex '(?m)^(\s*symbols: \[.*\])\s*\n' $"$1\n(entry $built.sha $target)\n"
+            | str replace --regex '(?m)^\s*lib_dirs: \[.*\]\s*\n' '')
         if $updated == $text { error make {msg: $"could not rewrite ($MANIFEST)"} }
         $updated | save --force $manifest_path
-        print $"✅ ($MANIFEST) now pins ($NATIVE_TAG) archive ($built.sha)"
+        print $"✅ ($MANIFEST) now pins ($target) archive ($built.sha)"
+        return
+    }
+    if $update {
+        let plan = (plan_pin_update $text $built.sha $url)
+        if $plan.action == "error" { error make {msg: $plan.reason} }
+        if $plan.action == "none" {
+            print $"ℹ️  nothing to re-pin: ($plan.reason)"
+            return
+        }
+        let target = $plan.url
+        require_live $target $built.sha
+        (pin_entry $text $target $built.sha) | save --force $manifest_path
+        print $"✅ ($MANIFEST) re-pinned to ($target) ($built.sha)"
         return
     }
 

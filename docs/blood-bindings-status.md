@@ -391,11 +391,14 @@ builder, pin check and plug-in smoke test are in place.
 drops `vendor`. From then on the package release URL never moves, so no release waits on an asset
 uploaded after its tag.
 
-- **Pin.** The manifest records the archive URL and its SHA-256; Blood verifies the digest, so a
-  replaced or truncated asset fails the link instead of running unexpected code. `just
-  check-release` rebuilds and compares (`blood_native_archive.nu --check`), and
-  `scripts/bump_version.nu` refreshes the digest during a version bump — a source change therefore
-  fails the gate until it is re-pinned rather than silently shipping stale bytes.
+- **Pin, and write-once URLs.** The manifest records the archive URL and its SHA-256; Blood
+  verifies the digest, so a replaced or truncated asset fails the link instead of running unexpected
+  code. `just check-release` rebuilds and compares (`blood_native_archive.nu --check`). A URL that
+  consumers pin may never change bytes, so `--update` refuses to swap the digest under an unchanged
+  URL and requires `--update --url <new URL>` whose content already matches the build; while no
+  archive is pinned (stage 1) a version bump is a no-op instead of failing. On the server side the
+  release job reads the manifest **at the tag** and refuses to replace an asset whose digest
+  differs, so a manual source override cannot publish bytes the tag does not pin.
 - **Build identity is the container, not just rustc.** Identical sources produced different
   archives under the host's GNU ar 2.47 and the pinned image's ar 2.40, so the builder runs in
   `rust:1.90.0-bookworm` pinned by digest (rustc, ar, tar and gzip together). Two container builds

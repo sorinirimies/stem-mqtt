@@ -44,3 +44,59 @@ export def archive_manifest [text: string, url: string, sha256: string]: nothing
     } | flatten | str join (char nl))
     $inserted
 }
+
+# Decide what a version bump or a re-pin may do with the archive entry.
+#
+# Write-once rule: a URL that consumers can pin must keep serving the same bytes, so a changed
+# archive needs a *new* URL, published before the manifest points at it. `--update` therefore
+# refuses to swap the digest under an unchanged URL.
+#
+#   no pin                     -> "none"   (stage 1: a version bump leaves the manifest alone)
+#   same bytes                 -> "none"
+#   new bytes, no URL          -> "error"
+#   new bytes, the pinned URL  -> "error"  (same URL must keep serving the same bytes)
+#   new bytes, a new URL       -> "repin"
+#   a new URL for the same bytes -> "none" (nothing to change)
+export def plan_pin_update [text: string, built_sha: string, url: string = ""]: nothing -> any {
+    assert equal ($built_sha | str length) 64
+    # An omitted `--url` arrives as `nothing`, which must mean "no new URL".
+    let url = ($url | default "" | into string)
+    let pin = (pin_of $text)
+    if $pin == null {
+        return {action: "none", reason: "stage 1: no archive is pinned yet, so a version bump leaves the manifest alone"}
+    }
+    if $pin.sha == $built_sha {
+        return {action: "none", reason: "the pinned archive already matches this build"}
+    }
+    if $url == "" {
+        return {action: "error", reason: $"the archive bytes changed but the pinned URL is unchanged
+pinned:  ($pin.url)
+sha256:  ($pin.sha)
+rebuilt: ($built_sha)
+fix: publish the new archive at a new write-once URL, then pass --url with that URL"}
+    }
+    if $url == $pin.url {
+        return {action: "error", reason: $"($url) already serves the pinned archive; a write-once URL cannot change bytes — publish a new URL instead"}
+    }
+    {action: "repin", reason: "new bytes at a new URL", url: $url}
+}
+
+# The archive entry of a manifest, or null in stage 1.
+export def pin_of [text: string]: nothing -> any {
+    let sha = ($text | parse --regex 'sha256:\s*"(?<sha>[0-9a-f]{64})"' | get -o 0.sha)
+    let url = ($text | parse --regex 'url:\s*"(?<url>[^"]+)"' | get -o 0.url)
+    if $sha == null and $url == null { return null }
+    if $sha == null or $url == null {
+        error make {msg: "the archives entry needs both a url and a sha256"}
+    }
+    {sha: $sha, url: $url}
+}
+
+# Rewrite the entry to the given URL and digest (callers decide the policy first).
+export def pin_entry [text: string, url: string, sha256: string]: nothing -> string {
+    let updated = ($text
+        | str replace --regex 'url:\s*"[^"]+"' $"url: \"($url)\""
+        | str replace --regex 'sha256:\s*"[0-9a-f]{64}"' $"sha256: \"($sha256)\"")
+    if $updated == $text { error make {msg: "could not rewrite the archives entry"} }
+    $updated
+}

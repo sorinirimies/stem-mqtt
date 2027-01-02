@@ -335,6 +335,12 @@ jobs:
           export PATH="$RUNNER_TEMP/blood-0.0.30:$PATH"
           nu scripts/test_blood_consumer.nu "$RUNNER_TEMP/blood-generator/debug/uniffi-bindgen-blood" --native-library "$PWD/blood-release/libmqtt_blood_facade.so"
           (cd blood-release && sha256sum --check libmqtt_blood_facade.so.sha256)
+      # The tarball that actually ships must install as a dependency, not just the .so.
+      - name: Install the exact release tarball as a Blood dependency
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/blood-0.0.30:$PATH"
+          nu scripts/ci/blood_plugin_smoke.nu --archive "$PWD/blood-release/libmqtt_blood_facade-linux-x64.tar.gz"
       - uses: actions/upload-artifact@v7
         with:
           name: blood-facade-linux-x86_64
@@ -653,6 +659,15 @@ jobs:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         shell: bash
         run: bash scripts/ci/verify_release_assets.sh artifacts
+
+      # Release assets are write-once for pinned consumers, and a manual source override must not
+      # publish bytes the tag's manifest does not pin.
+      - name: Verify publication against the tagged manifest and existing assets
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.validate.outputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: nu scripts/ci/verify_release_publish.nu artifacts
 
       # The check and API write are not atomic; protected immutable release
       # tags remain required. Only an explicit manual source override skips it.
