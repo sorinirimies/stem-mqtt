@@ -287,14 +287,24 @@ def "test workflows: release wheels and Blood facade are required and verified" 
     assert ($build | str contains '--native-library "$PWD/blood-release/libmqtt_blood_facade.so"')
     assert ($build | str contains 'sha256sum --check libmqtt_blood_facade.so.sha256')
     # The Blood package fetches this archive, so the release must build and pin-check it.
-    assert ($build | str contains 'nu scripts/ci/blood_native_archive.nu --release --check --require-tag')
-    let toolchains = ($jobs.build-blood-native.steps | where {|s| ($s.uses? | default "") starts-with "dtolnay/rust-toolchain" } | each {|s| $s.uses })
-    assert ('dtolnay/rust-toolchain@1.90.0' in $toolchains) "the archive pin needs the pinned toolchain"
+    assert ($build | str contains 'nu scripts/ci/blood_native_archive.nu --release --check')
+    assert (not ($build | str contains 'dtolnay/rust-toolchain@1.90.0')) "the archive bytes come from the pinned image, not a rustup toolchain"
     let upload = ($jobs.build-blood-native.steps | where {|s| ($s.uses? | default "") starts-with "actions/upload-artifact" } | first)
     assert ('blood-release/libmqtt_blood_facade-linux-x64.tar.gz' in $upload.with.path)
     assert ('blood-release/libmqtt_blood_facade-linux-x64.tar.gz.sha256' in $upload.with.path)
     let verify = ($jobs.release.steps | where {|s| ($s.name? | default "") == "Verify required release artifacts" } | first | get run)
     assert equal $verify 'bash scripts/ci/verify_release_assets.sh artifacts'
+}
+
+# The plug-in install must be proven on pull requests without the unpublished release URL.
+def "test workflows: pull requests prove the plug-in install with a local mirror" [] {
+    let root = root
+    let job = (open ($root | path join .github workflows ci.yml)).jobs.blood-package
+    assert equal $job.'runs-on' "ubuntu-latest"
+    let runs = ($job.steps | each {|s| $s.run? | default "" } | str join "\n")
+    assert ($runs | str contains 'nu scripts/ci/blood_native_archive.nu --release')
+    assert ($runs | str contains 'nu scripts/ci/blood_plugin_smoke.nu --archive target/blood-native/libmqtt_blood_facade-linux-x64.tar.gz')
+    assert (not ($runs | str contains 'releases/download'))
 }
 
 # The required filenames must track every actual workflow build matrix entry.

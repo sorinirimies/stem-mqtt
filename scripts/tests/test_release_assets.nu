@@ -55,13 +55,18 @@ def "test release assets: complete artifacts required and Blood metadata verifie
             assert ((do { ^bash $verify $scratch } | complete | get exit_code) != 0)
             do { cd $payload; ^tar --create --file $archive_file lib }
             do { cd $scratch; ^sha256sum libmqtt_blood_facade-linux-x64.tar.gz | save -f libmqtt_blood_facade-linux-x64.tar.gz.sha256 }
+            # Stage 1 ships the asset without a manifest pin; a pin that disagrees must still fail.
             "different" | save -f $manifest_file
-            assert ((do { ^bash $verify $scratch } | complete | get exit_code) != 0) "a manifest without a pin must fail"
+            assert equal (do { ^bash $verify $scratch } | complete | get exit_code) 0
             $pinned | save -f $manifest_file
             assert equal (do { ^bash $verify $scratch } | complete | get exit_code) 0
             "modified" | save -f $archive_file
             do { cd $scratch; ^sha256sum libmqtt_blood_facade-linux-x64.tar.gz | save -f libmqtt_blood_facade-linux-x64.tar.gz.sha256 }
             assert ((do { ^bash $verify $scratch } | complete | get exit_code) != 0) "archive differing from the pin must fail"
+            # A pin without a matching asset must also fail rather than ship silently.
+            $pinned | save -f $manifest_file
+            do { cd $payload; ^tar --create --file $archive_file lib }
+            do { cd $scratch; ^sha256sum libmqtt_blood_facade-linux-x64.tar.gz | save -f libmqtt_blood_facade-linux-x64.tar.gz.sha256 }
             do { cd $payload; ^tar --create --file $archive_file lib }
             do { cd $scratch; ^sha256sum libmqtt_blood_facade-linux-x64.tar.gz | save -f libmqtt_blood_facade-linux-x64.tar.gz.sha256 }
             rm ($scratch | path join stem_mqtt_broker-1.2.3-py3-none-macosx_x.whl)

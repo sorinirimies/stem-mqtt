@@ -5,12 +5,14 @@ claim. The client and broker components do not generate directly with
 `uniffi-bindgen-blood`; a separate callback-free Rust facade does, and its
 source package is published from this repository's release tags.
 
-Linux x86-64 consumers install it as a normal dependency: `package.blood` pins a
-static native archive that Blood downloads, verifies and links, so no shared
-library, `LD_LIBRARY_PATH` or compiler flags are needed. Other targets still
-build a library locally. Application-owned transports, queued enhanced
-authentication and the durable QoS 2 sessions remain opt-in and experimental —
-see the tables below before relying on them.
+Linux x86-64 consumers will install it as a normal dependency: `package.blood`
+pins a static native archive that Blood downloads, verifies and links, so no
+shared library, `LD_LIBRARY_PATH` or compiler flags are needed. That flip is
+the second stage of a two-stage rollout — the archive release does not exist yet,
+so today the manifest still links a locally built library. Other targets keep
+building locally. Application-owned transports, queued enhanced authentication
+and the durable QoS 2 sessions remain opt-in and experimental — see the tables
+below before relying on them.
 
 ## Reproduction
 
@@ -374,41 +376,51 @@ Passing does not establish safety, actual Blood Bank indexing or public fetching
 
 ### Publication and native distribution
 
-The package is published from this repository: `packages/blood/stem_mqtt` is
-fetchable with `blood pkg add github:sorinirimies/stem-mqtt@<tag> --path
-packages/blood/stem_mqtt --allow-ffi`, and each release carries a Linux x86-64
-static archive named in the manifest's `Ffi.archives` entry.
+The source package is published from this repository (`packages/blood/stem_mqtt`,
+`blood pkg add github:sorinirimies/stem-mqtt@<tag> --path packages/blood/stem_mqtt --allow-ffi`).
+Native bytes are distributed as a static archive that Blood fetches itself, in two stages.
 
-- **Pin.** `package.blood` records the archive URL tag and its SHA-256. Blood
-  verifies the digest before use, so a replaced or truncated asset fails the
-  link instead of running unexpected code. `nu scripts/ci/blood_native_archive.nu
-  --check` rebuilds the archive and fails when the committed pin is stale;
-  `just check-release` runs it, and `nu scripts/bump_version.nu` rewrites both
-  the URL tag and the digest as part of a version bump.
-- **Reproducibility.** The archive holds `lib/libmqtt_blood_facade.a` built
-  with the pinned Rust 1.90.0 toolchain and `strip=debuginfo`; rebuilding from a
-  different directory produced byte-identical output. A toolchain or source
-  change therefore requires a re-pin, which the gate reports rather than
-  silently accepting.
-- **Static, not shared.** Blood refuses `$ORIGIN` runpaths on Linux and does not
-  put a fetched archive's `lib/` on the loader path, so a shared object would
-  need manual loader setup. Linking a static archive removes that step; the
-  resulting program has no `libmqtt_blood_facade` dependency at all.
-- **Scope.** The pinned archive is Linux x86-64 only. Other targets fail at link
-  time with Blood's `declares no prebuilt native archive for target` and need the
-  documented local build. macOS, Windows and musl consumers are unverified.
+**Stage 1 (current).** The manifest keeps `lib_dirs: ["vendor"]` and no `archives` entry, so every
+existing Git install keeps working and nothing depends on an asset that does not exist. The release
+pipeline already builds the archive and attaches it to the version's release, and the archive
+builder, pin check and plug-in smoke test are in place.
+
+**Stage 2 (after the native release).** `blood-native-v1` is created once with
+`libmqtt_blood_facade-linux-x64.tar.gz` and its `.sha256`; then
+`nu scripts/ci/blood_native_archive.nu --enable` rewrites `package.blood` to link that archive and
+drops `vendor`. From then on the package release URL never moves, so no release waits on an asset
+uploaded after its tag.
+
+- **Pin.** The manifest records the archive URL and its SHA-256; Blood verifies the digest, so a
+  replaced or truncated asset fails the link instead of running unexpected code. `just
+  check-release` rebuilds and compares (`blood_native_archive.nu --check`), and
+  `scripts/bump_version.nu` refreshes the digest during a version bump — a source change therefore
+  fails the gate until it is re-pinned rather than silently shipping stale bytes.
+- **Build identity is the container, not just rustc.** Identical sources produced different
+  archives under the host's GNU ar 2.47 and the pinned image's ar 2.40, so the builder runs in
+  `rust:1.90.0-bookworm` pinned by digest (rustc, ar, tar and gzip together). Two container builds
+  of the same tree, mounted at different paths, produced the same digest — that is the
+  reproducibility evidence, and it is limited to this image on Linux x86-64.
+- **Static, not shared.** Blood refuses `$ORIGIN` runpaths on Linux and does not put a fetched
+  archive's `lib/` on the loader path, so a shared object would need manual loader setup. Linking a
+  static archive removes that step; the resulting program has no `libmqtt_blood_facade` dependency
+  at all.
+- **Scope.** Linux x86-64 only. Other targets fail at link time with Blood's `declares no prebuilt
+  native archive for target` and need the documented local build. macOS, Windows and musl consumers
+  are unverified. The archive is ~25 MiB uncompressed (a static Rust library), carried in every
+  consumer binary that uses MQTT.
+- **Verification without publishing.** `nu scripts/ci/blood_plugin_smoke.nu` mints a throwaway CA,
+  serves the built archive over local HTTPS and points a throwaway Git mirror at it, then installs
+  it with `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `LD_RUN_PATH`, `BLOOD_DIRECT_LD` and `BLOOD_CC` unset
+  and runs the five real-socket consumer cases. The `blood-package` CI job runs it on every pull
+  request, so the mechanism is proven before the release URL exists.
+  `nu scripts/test_blood_plugin.nu --tag <tag>` is the same check against a published tag.
 - **No indexer claim.** Blood Bank's published index had not listed
-  `sorinirimies/stem-mqtt/packages/blood/stem_mqtt` as of the 2027-01-02 crawl;
-  its logs show the crawler's discovery budget, not a package rejection. A local
-  clean install passes `blood check` in the same shape the indexer uses, but that
-  is not evidence of discovery or of the indexer's sandboxed run.
-- **Verification.** `nu scripts/test_blood_plugin.nu --tag <tag>` installs the
-  published package in a fresh project with `LD_LIBRARY_PATH`, `LIBRARY_PATH`,
-  `LD_RUN_PATH`, `BLOOD_DIRECT_LD` and `BLOOD_CC` unset, then runs the real-socket
-  consumer suite against the downloaded archive.
+  `sorinirimies/stem-mqtt/packages/blood/stem_mqtt` as of the 2027-01-02 crawl; its logs show the
+  crawler's discovery budget, not a package rejection.
 
-The facade crate is `publish = false`; a Blood source package is not a crates.io
-release, and `blood check` verifies types rather than linking or behavior.
+The facade crate is `publish = false`; a Blood source package is not a crates.io release, and
+`blood check` verifies types rather than linking or behavior.
 
 Before any scoped public announcement, review the entire candidate diff and
 its security/lifecycle changes, commit a coherent revision, run the checks on

@@ -6,58 +6,52 @@ Rust-backed MQTT 3.1.1 and 5.0 client, broker, and packet codec. The standard so
 
 ## Install
 
+Linux x86-64 links a prebuilt static archive, so once the native release exists the whole
+installation is one command:
+
 ```sh
-blood pkg add github:sorinirimies/stem-mqtt@v0.11.1 --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
+blood pkg add github:sorinirimies/stem-mqtt@<tag> --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
 ```
 
-That is the whole installation on Linux x86-64. Blood downloads the static native
-archive pinned in [`package.blood`](package.blood), verifies its SHA-256 and links
-it into your program, so nothing has to be built, downloaded by hand, or put on
-`LD_LIBRARY_PATH`. `blood check` and `blood test` work immediately afterwards.
+Blood then downloads the archive pinned in [`package.blood`](package.blood), verifies its SHA-256
+and links it into your program: nothing is built, nothing is fetched by hand, and nothing has to be
+put on `LD_LIBRARY_PATH`. Only grant FFI to native code you trust.
 
-Only grant FFI to native code you trust. The archive carries the Rust facade that
-implements the client, broker and codec; no Blood-side callback enters Rust, and
-the package declares pull-style queues instead of foreign callbacks.
+**Status:** the archive release (`blood-native-v1`) is not published yet, so this repository's
+current manifest still links a locally built library. Until it flips, follow
+[Other targets](#other-targets) — the same steps work on Linux x86-64. See the
+[coverage and limitations](../../../docs/blood-bindings-status.md#publication-and-native-distribution)
+note for the rollout and its guarantees.
 
-### Other targets
+### Other targets and the pre-rollout build
 
-The pinned archive covers **Linux x86-64** only. Elsewhere Blood stops at link
-time with `declares no prebuilt native archive for target`; build and link the
-library yourself instead:
+Build the static library from a matching source checkout and drop it into the package's `vendor/`
+directory:
 
 ```sh
 rev=$(git rev-parse HEAD)   # the release this package came from
-CARGO_PROFILE_DEV_STRIP=none cargo rustc --locked -p stem-mqtt-blood-facade --lib --crate-type cdylib
-native="$(realpath "${CARGO_TARGET_DIR:-target}/debug")"
-cp "$native/libmqtt_blood_facade.so" <package>/vendor/   # macOS: .dylib
+cargo rustc --locked --release -p stem-mqtt-blood-facade --lib --crate-type staticlib
+mkdir -p <package>/vendor && cp target/release/libmqtt_blood_facade.a <package>/vendor/
 ```
 
-Then add `lib_dirs: ["vendor"]` to the `linux`/`macos` `Link` block in the fetched
-`package.blood` (and drop the `archives` entry). This is the development path the
-project's own gate uses; it needs the loader path at runtime
-(`LD_LIBRARY_PATH`, or `BLOOD_DIRECT_LD=0` plus an explicit runpath when the
-toolchain's linker ignores `LD_RUN_PATH`).
-
-### Loader notes
-
-Blood can clear `LD_LIBRARY_PATH` when running pure tests alongside FFI tests, and a
-non-GNU linker may ignore `LD_RUN_PATH`. If the loader cannot find a shared
-library, set `BLOOD_DIRECT_LD=0` and give the linker an explicit runpath to a
-trusted directory (see the [Linux test harness](../../../scripts/test_blood_consumer.nu)).
-Do not distribute binaries with a development machine’s absolute paths.
+`package.blood` already links `vendor` for this stage, and links the static archive rather than a
+shared object, so no loader configuration is needed. A shared `.so` also works if you add
+`lib_dirs: ["vendor"]` and keep it on the loader path (`LD_LIBRARY_PATH`, or `BLOOD_DIRECT_LD=0`
+plus an explicit runpath when the toolchain's linker ignores `LD_RUN_PATH`); Blood can clear
+`LD_LIBRARY_PATH` when pure and FFI tests share a run, and macOS needs `.dylib`.
 
 ### Shared library assets
 
 Each release also publishes `libmqtt_blood_facade.so`, its `.sha256`,
-`blood-facade-source.txt` (the exact commit it was built from) and
-`blood-facade-glibc.txt` (its glibc symbol-version floor) for tooling that wants a
-dynamically linked copy. The floor is a conservative record of the GLIBC symbol
-versions the library needs, not a runtime-compatibility guarantee.
+`blood-facade-source.txt` (the exact commit it was built from) and `blood-facade-glibc.txt` (its
+glibc symbol-version floor) for tooling that wants a dynamically linked copy. The floor is a
+conservative record of the GLIBC symbol versions the library needs, not a runtime-compatibility
+guarantee.
 
 ## Verify a published install
 
 ```sh
-nu scripts/test_blood_plugin.nu --tag v0.11.1
+nu scripts/test_blood_plugin.nu --tag <tag>
 ```
 
 This installs the published package in a fresh project with a stripped
