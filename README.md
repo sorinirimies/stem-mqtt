@@ -326,7 +326,7 @@ On Linux x86-64 the install is one command once the native archive is published:
 blood pkg add github:sorinirimies/stem-mqtt@<tag> --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
 ```
 
-Until the archive release (`blood-native-v1`) is published, the manifest links a library you build locally; the [installation guide](packages/blood/stem_mqtt/README.md) covers both stages. The release gate tests real sockets and package consumers with Blood 0.0.30.
+On glibc Linux x86-64, Blood fetches and verifies the native archive automatically. Follow the [installation guide](packages/blood/stem_mqtt/README.md) to add `stem_mqtt` as a regular project dependency without a Cargo build or linker setup. The release gate tests real sockets and package consumers with Blood 0.0.30.
 
 Application-owned transports are separate: `BridgeClient` supports QoS 0–1, while the opt-in QoS 2 recovery APIs and queued enhanced authentication remain experimental. See [coverage and limitations](docs/blood-bindings-status.md).
 
