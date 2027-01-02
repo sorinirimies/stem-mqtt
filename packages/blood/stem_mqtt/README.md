@@ -6,39 +6,17 @@ Rust-backed MQTT 3.1.1 and 5.0 client, broker, and packet codec. The standard so
 
 ## Install
 
-Linux x86-64 links a prebuilt static archive, so once the native release exists the whole
-installation is one command:
+On Linux x86-64 with Blood 0.0.30, install the package in one command:
 
 ```sh
-blood pkg add github:sorinirimies/stem-mqtt@<tag> --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
+blood pkg add github:sorinirimies/stem-mqtt@main --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
 ```
 
 Blood then downloads the archive pinned in [`package.blood`](package.blood), verifies its SHA-256
 and links it into your program: nothing is built, nothing is fetched by hand, and nothing has to be
 put on `LD_LIBRARY_PATH`. Only grant FFI to native code you trust.
 
-**Status:** the archive release (`blood-native-v1`) is not published yet, so this repository's
-current manifest still links a locally built library. Until it flips, follow
-[Other targets](#other-targets) — the same steps work on Linux x86-64. See the
-[coverage and limitations](../../../docs/blood-bindings-status.md#publication-and-native-distribution)
-note for the rollout and its guarantees.
-
-### Other targets and the pre-rollout build
-
-Build the static library from a matching source checkout and drop it into the package's `vendor/`
-directory:
-
-```sh
-rev=$(git rev-parse HEAD)   # the release this package came from
-cargo rustc --locked --release -p stem-mqtt-blood-facade --lib --crate-type staticlib
-mkdir -p <package>/vendor && cp target/release/libmqtt_blood_facade.a <package>/vendor/
-```
-
-`package.blood` already links `vendor` for this stage, and links the static archive rather than a
-shared object, so no loader configuration is needed. A shared `.so` also works if you add
-`lib_dirs: ["vendor"]` and keep it on the loader path (`LD_LIBRARY_PATH`, or `BLOOD_DIRECT_LD=0`
-plus an explicit runpath when the toolchain's linker ignores `LD_RUN_PATH`); Blood can clear
-`LD_LIBRARY_PATH` when pure and FFI tests share a run, and macOS needs `.dylib`.
+For reproducible builds, replace `@main` with a commit that contains the archive pin. The older `v0.11.0` tag still uses the shared-library install described in [its package guide](https://github.com/sorinirimies/stem-mqtt/tree/v0.11.0/packages/blood/stem_mqtt). The prebuilt static archive is currently supported on glibc Linux x86-64 only; macOS, Windows, and musl installs are not verified.
 
 ### Shared library assets
 
@@ -69,10 +47,7 @@ Package {
 }
 ```
 
-A workspace path still needs a native library for its target; use the
-[other-targets](#other-targets) steps, or stage a provider with
-`nu scripts/stage_blood_facade.nu`, which links a shared library beside the
-package.
+The manifest uses the published archive by default. To test local Rust changes instead, stage a provider with `nu scripts/stage_blood_facade.nu`, which links a locally built shared library beside the staged package.
 
 ## Try it
 

@@ -378,18 +378,7 @@ Passing does not establish safety, actual Blood Bank indexing or public fetching
 
 The source package is published from this repository (`packages/blood/stem_mqtt`,
 `blood pkg add github:sorinirimies/stem-mqtt@<tag> --path packages/blood/stem_mqtt --allow-ffi`).
-Native bytes are distributed as a static archive that Blood fetches itself, in two stages.
-
-**Stage 1 (current).** The manifest keeps `lib_dirs: ["vendor"]` and no `archives` entry, so every
-existing Git install keeps working and nothing depends on an asset that does not exist. The release
-pipeline already builds the archive and attaches it to the version's release, and the archive
-builder, pin check and plug-in smoke test are in place.
-
-**Stage 2 (after the native release).** `blood-native-v1` is created once with
-`libmqtt_blood_facade-linux-x64.tar.gz` and its `.sha256`; then
-`nu scripts/ci/blood_native_archive.nu --enable` rewrites `package.blood` to link that archive and
-drops `vendor`. From then on the package release URL never moves, so no release waits on an asset
-uploaded after its tag.
+The current manifest pins the published [`blood-native-v1` archive](https://github.com/sorinirimies/stem-mqtt/releases/tag/blood-native-v1). Blood downloads, verifies, and statically links it on glibc Linux x86-64. This native asset URL is independent of the source package tag, so the asset can be verified before the manifest references it. The `v0.11.0` source tag retains its original shared-library installation.
 
 - **Pin, and write-once URLs.** The manifest records the archive URL and its SHA-256; Blood
   verifies the digest, so a replaced or truncated asset fails the link instead of running unexpected

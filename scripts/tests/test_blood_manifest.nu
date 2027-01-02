@@ -43,9 +43,10 @@ def released [sha: string, url: string] {
 }
 
 def "test blood manifest: stage 1 has no pin and a bump changes nothing" [] {
-    assert equal (pin_of (committed)) null
+    let unpinned = (vendor_manifest (committed))
+    assert equal (pin_of $unpinned) null
     let built = (1..32 | each { "ab" } | str join)
-    let plan = (plan_pin_update (committed) $built)
+    let plan = (plan_pin_update $unpinned $built)
     assert equal $plan.action "none"
     assert ($plan.reason | str contains "stage 1")
 }
