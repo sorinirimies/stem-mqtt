@@ -1,4 +1,5 @@
 #!/usr/bin/env nu
+use ./blood_manifest.nu vendor_manifest
 # Stage an *experimental* local Blood provider; this does not publish it.
 # Usage: nu scripts/stage_blood_facade.nu /path/to/uniffi-bindgen-blood /new/output/directory [--release | --native-library /path/to/libmqtt_blood_facade.so]
 
@@ -37,7 +38,10 @@ def main [generator: path, output: path, --release, --native-library: path] {
     }
     mkdir ($output | path join vendor)
     cp $lib ($output | path join vendor)
-    cp ($root | path join packages blood stem_mqtt package.blood) ($output | path join package.blood)
+    # The staged provider links the shared library beside it instead of downloading the published
+    # static archive: the offline Blood gate stays hermetic and still exercises shared linking.
+    let manifest = (open ($root | path join packages blood stem_mqtt package.blood) --raw)
+    vendor_manifest $manifest | save --force ($output | path join package.blood)
     run-checked $generator -- $lib --out-dir $output --crate mqtt_blood_facade --namespace stem_mqtt
     print $"Experimental provider staged at ($output); see crates/mqtt-blood-facade/README.md for limitations."
 }

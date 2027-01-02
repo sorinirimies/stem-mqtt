@@ -143,6 +143,11 @@ def main [
     print $"(ansi green)✓(ansi reset) Cargo.lock updated."
 
     print ""
+    print $"(ansi cyan)── Blood native archive ────────────────────────────────────(ansi reset)"
+    # The Blood package pins a static archive URL tag and SHA-256; both follow the version.
+    run-external "nu" "scripts/ci/blood_native_archive.nu" "--update"
+
+    print ""
     print $"(ansi cyan)── changelog ───────────────────────────────────────────────(ansi reset)"
     if (which git-cliff | is-not-empty) {
         run-external "git-cliff" "--output" "CHANGELOG.md" "--tag" $"v($new_version)"

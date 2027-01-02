@@ -286,6 +286,13 @@ def "test workflows: release wheels and Blood facade are required and verified" 
     assert ($build | str contains 'nu scripts/test_blood_consumer.nu')
     assert ($build | str contains '--native-library "$PWD/blood-release/libmqtt_blood_facade.so"')
     assert ($build | str contains 'sha256sum --check libmqtt_blood_facade.so.sha256')
+    # The Blood package fetches this archive, so the release must build and pin-check it.
+    assert ($build | str contains 'nu scripts/ci/blood_native_archive.nu --release --check --require-tag')
+    let toolchains = ($jobs.build-blood-native.steps | where {|s| ($s.uses? | default "") starts-with "dtolnay/rust-toolchain" } | each {|s| $s.uses })
+    assert ('dtolnay/rust-toolchain@1.90.0' in $toolchains) "the archive pin needs the pinned toolchain"
+    let upload = ($jobs.build-blood-native.steps | where {|s| ($s.uses? | default "") starts-with "actions/upload-artifact" } | first)
+    assert ('blood-release/libmqtt_blood_facade-linux-x64.tar.gz' in $upload.with.path)
+    assert ('blood-release/libmqtt_blood_facade-linux-x64.tar.gz.sha256' in $upload.with.path)
     let verify = ($jobs.release.steps | where {|s| ($s.name? | default "") == "Verify required release artifacts" } | first | get run)
     assert equal $verify 'bash scripts/ci/verify_release_assets.sh artifacts'
 }

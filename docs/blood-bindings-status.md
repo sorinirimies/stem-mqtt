@@ -1,12 +1,16 @@
 # Blood bindings: feasibility and parity status
 
-This is an inventory and implementation plan, **not an announcement of working
-Blood support**. Neither MQTT component currently generates with
-`uniffi-bindgen-blood`. An unpublished, partial callback-free facade and
-its narrow Blood network smoke tests are described below. An experimental
-local provider can be staged, but there is no published or indexed Blood MQTT
-package or full feature coverage. Do not publish or
-index these bindings as complete until the acceptance checks below pass.
+This is an inventory and limitations record for the Blood bindings, not a parity
+claim. The client and broker components do not generate directly with
+`uniffi-bindgen-blood`; a separate callback-free Rust facade does, and its
+source package is published from this repository's release tags.
+
+Linux x86-64 consumers install it as a normal dependency: `package.blood` pins a
+static native archive that Blood downloads, verifies and links, so no shared
+library, `LD_LIBRARY_PATH` or compiler flags are needed. Other targets still
+build a library locally. Application-owned transports, queued enhanced
+authentication and the durable QoS 2 sessions remain opt-in and experimental —
+see the tables below before relying on them.
 
 ## Reproduction
 
@@ -368,21 +372,43 @@ before extraction or execution; local `check-blood` uses the caller's installed
 compiler and does not download tools.
 Passing does not establish safety, actual Blood Bank indexing or public fetching.
 
-### Experimental-source publication assessment
+### Publication and native distribution
 
-A public Git commit could honestly offer this as an **experimental, unstable,
-callback-free subset**, not as full bindings or a production-ready security
-implementation. The manifest has the documented discovery shape, and a clean
-local copy without `vendor` or a native library passed `blood --db STORE check`
-on Linux x86-64 with Blood 0.0.28. That type check does **not** link or execute
-the facade; it does not establish that the real indexer will discover, check or
-publish it. The checked-in generated files and the Rust library are a matched
-ABI set: a consumer must obtain the corresponding complete Rust workspace and
-`Cargo.lock`, build `libmqtt_blood_facade.so` at the same immutable revision,
-and arrange linker and loader paths. There is currently no distributed native
-artifact, supported installation channel, automated release pipeline, tested
-public pinned-Git fetch, or verified Blood Bank listing. The facade crate is
-`publish = false`; a Blood source package is not a crates.io release.
+The package is published from this repository: `packages/blood/stem_mqtt` is
+fetchable with `blood pkg add github:sorinirimies/stem-mqtt@<tag> --path
+packages/blood/stem_mqtt --allow-ffi`, and each release carries a Linux x86-64
+static archive named in the manifest's `Ffi.archives` entry.
+
+- **Pin.** `package.blood` records the archive URL tag and its SHA-256. Blood
+  verifies the digest before use, so a replaced or truncated asset fails the
+  link instead of running unexpected code. `nu scripts/ci/blood_native_archive.nu
+  --check` rebuilds the archive and fails when the committed pin is stale;
+  `just check-release` runs it, and `nu scripts/bump_version.nu` rewrites both
+  the URL tag and the digest as part of a version bump.
+- **Reproducibility.** The archive holds `lib/libmqtt_blood_facade.a` built
+  with the pinned Rust 1.90.0 toolchain and `strip=debuginfo`; rebuilding from a
+  different directory produced byte-identical output. A toolchain or source
+  change therefore requires a re-pin, which the gate reports rather than
+  silently accepting.
+- **Static, not shared.** Blood refuses `$ORIGIN` runpaths on Linux and does not
+  put a fetched archive's `lib/` on the loader path, so a shared object would
+  need manual loader setup. Linking a static archive removes that step; the
+  resulting program has no `libmqtt_blood_facade` dependency at all.
+- **Scope.** The pinned archive is Linux x86-64 only. Other targets fail at link
+  time with Blood's `declares no prebuilt native archive for target` and need the
+  documented local build. macOS, Windows and musl consumers are unverified.
+- **No indexer claim.** Blood Bank's published index had not listed
+  `sorinirimies/stem-mqtt/packages/blood/stem_mqtt` as of the 2027-01-02 crawl;
+  its logs show the crawler's discovery budget, not a package rejection. A local
+  clean install passes `blood check` in the same shape the indexer uses, but that
+  is not evidence of discovery or of the indexer's sandboxed run.
+- **Verification.** `nu scripts/test_blood_plugin.nu --tag <tag>` installs the
+  published package in a fresh project with `LD_LIBRARY_PATH`, `LIBRARY_PATH`,
+  `LD_RUN_PATH`, `BLOOD_DIRECT_LD` and `BLOOD_CC` unset, then runs the real-socket
+  consumer suite against the downloaded archive.
+
+The facade crate is `publish = false`; a Blood source package is not a crates.io
+release, and `blood check` verifies types rather than linking or behavior.
 
 Before any scoped public announcement, review the entire candidate diff and
 its security/lifecycle changes, commit a coherent revision, run the checks on

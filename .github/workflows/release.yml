@@ -297,6 +297,9 @@ jobs:
           ref: ${{ needs.validate.outputs.ref }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      # The static archive's SHA-256 is committed in package.blood, so the build must be the
+      # pinned toolchain: a different rustc produces different bytes and the pin check fails.
+      - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
       - uses: hustcer/setup-nu@v3
         with:
@@ -320,6 +323,13 @@ jobs:
           (cd blood-release && sha256sum libmqtt_blood_facade.so > libmqtt_blood_facade.so.sha256)
           git rev-parse HEAD > blood-release/blood-facade-source.txt
           bash scripts/ci/blood_glibc_requirement.sh blood-release/libmqtt_blood_facade.so > blood-release/blood-facade-glibc.txt
+      # The archive Blood fetches for `Ffi.archives`: static, so consumers need no shared-library
+      # path. `--check` fails closed when package.blood pins different bytes than this build.
+      - name: Build and verify the prebuilt Blood archive
+        run: |
+          set -euo pipefail
+          nu scripts/ci/blood_native_archive.nu --release --check --require-tag --out-dir "$PWD/blood-release"
+          ls -l blood-release/libmqtt_blood_facade-linux-x64.tar.gz blood-release/libmqtt_blood_facade-linux-x64.tar.gz.sha256
       - name: Smoke test the exact release library with real Blood consumers
         run: |
           set -euo pipefail
@@ -332,6 +342,8 @@ jobs:
           path: |
             blood-release/libmqtt_blood_facade.so
             blood-release/libmqtt_blood_facade.so.sha256
+            blood-release/libmqtt_blood_facade-linux-x64.tar.gz
+            blood-release/libmqtt_blood_facade-linux-x64.tar.gz.sha256
             blood-release/blood-facade-source.txt
             blood-release/blood-facade-glibc.txt
           if-no-files-found: error

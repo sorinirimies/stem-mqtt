@@ -1,4 +1,5 @@
 #!/usr/bin/env nu
+use ./blood_manifest.nu vendor_manifest
 # Loopback sanity benchmark, not a comparative or cross-platform performance claim.
 # Usage: nu scripts/bench_blood_facade.nu /path/to/uniffi-bindgen-blood
 
@@ -16,8 +17,12 @@ def main [generator: path] {
         let package = ($scratch | path join package)
         run-checked nu -- ($root | path join scripts stage_blood_facade.nu) $generator $package --release
         let checked = ($root | path join packages blood stem_mqtt)
-        for file in [mqtt_blood_facade.blood uniffi_blood_copy.c uniffi_blood_async_stem_mqtt.c package.blood] {
+        for file in [mqtt_blood_facade.blood uniffi_blood_copy.c uniffi_blood_async_stem_mqtt.c] {
             run-checked cmp -- ($checked | path join $file) ($package | path join $file)
+        }
+        # The staged provider links a local shared library, so compare the manifest in that shape.
+        if (vendor_manifest (open ($checked | path join package.blood) --raw)) != (open ($package | path join package.blood) --raw) {
+            error make {msg: $"($checked)/package.blood disagrees with the staged provider manifest"}
         }
         cp ($root | path join tests bindings blood bench main.blood) $package
         cd $package
