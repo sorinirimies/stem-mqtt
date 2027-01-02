@@ -1,10 +1,12 @@
-# stem_mqtt — experimental Blood bindings
+# stem_mqtt — MQTT for Blood
 
-MQTT 3.1.1 and 5.0 client, broker and codec backed by Rust. Tested on Linux x86-64 with Blood 0.0.29 and 0.0.30. The source package does not bundle the shared library.
+Rust-backed MQTT 3.1.1 and 5.0 client, broker, and packet codec. The standard socket APIs support QoS 0–2, TCP, TLS/mTLS, and broker-side WebSockets. The release gate tests these bindings and package consumers on Linux x86-64 with Blood 0.0.30. Pair the source package with the matching shared library; it is distributed separately.
 
 [Consumer example](../../../tests/bindings/blood/consumer/lib_tests.blood) · [API guide](../../../crates/mqtt-blood-facade/README.md) · [Coverage and limitations](../../../docs/blood-bindings-status.md)
 
-## Linux x86-64 release library
+## Install on Linux x86-64
+
+You do not need to run Cargo or generate bindings when using a published library. Download the native files once into a trusted directory, then add `stem_mqtt` as a regular Blood project dependency with FFI permission. `blood pkg add` fetches the bindings, but does not fetch the shared library.
 
 GitHub Releases provide `libmqtt_blood_facade.so` and
 `libmqtt_blood_facade.so.sha256` for Linux x86-64, plus
@@ -14,6 +16,8 @@ four from the **same release**; verify the checksum and use that exact commit
 for the Blood package source:
 
 ```sh
+# Run from the directory where you want to keep the native library.
+gh release download v0.11.0 --repo sorinirimies/stem-mqtt --pattern '*blood*'
 sha256sum --check libmqtt_blood_facade.so.sha256
 cat blood-facade-glibc.txt
 getconf GNU_LIBC_VERSION  # Must be at least the recorded GLIBC_minimum.
@@ -32,8 +36,7 @@ library before uploading it and verifies its glibc manifest against the ELF.
 The listed floor conservatively covers the GLIBC symbol versions and known ABI
 requirements recorded by the library; it can change between releases and is not
 a guarantee of runtime compatibility. The same-runner smoke test does not validate older distributions.
-This asset is Linux x86-64 only; it is not bundled
-in the Blood source package and does not change the experimental API limits.
+The prebuilt asset is Linux x86-64 only. The [API table](#choose-an-api) distinguishes the standard socket APIs from experimental features.
 
 ## Build the native library
 
@@ -51,7 +54,7 @@ export LD_RUN_PATH="$native${LD_RUN_PATH:+:$LD_RUN_PATH}"
 
 Blood 0.0.29 can clear `LD_LIBRARY_PATH` when running pure tests alongside FFI tests. GNU ld can embed `LD_RUN_PATH`, but other linkers may ignore it. If the loader cannot find the library, set `BLOOD_DIRECT_LD=0` and configure an explicit linker runpath to a trusted directory (see the [Linux test harness](../../../scripts/test_blood_consumer.nu)). Do not distribute binaries with a development machine’s absolute paths.
 
-## Install in a Blood project
+## Add the Blood dependency
 
 In the same shell, switch to your Blood project. For a revision available on GitHub:
 
@@ -62,7 +65,7 @@ blood check
 
 Only grant FFI to native code you trust. `blood check` verifies types, not linking. Keep the library on the loader path at runtime.
 
-For local development, use a path dependency instead:
+For local development, use a path dependency instead. Declare both projects as members of a Blood workspace at their common ancestor:
 
 ```blood
 Package {
@@ -87,7 +90,7 @@ test "match a topic filter" {
 
 | API | Scope |
 | --- | --- |
-| Async client and broker | QoS 0–2, TLS, broker WebSockets and pull queues instead of foreign callbacks. No WebSocket client. Enhanced authentication requires application-level transcript verification. MQTT 5 unsubscribe reports rejection as an error. |
+| Async client and broker | QoS 0–2, TLS, broker WebSockets and pull queues instead of foreign callbacks. No WebSocket client. Queued enhanced authentication is experimental and requires application-level transcript verification. MQTT 5 unsubscribe reports rejection as an error. |
 | `BridgeClient` custom transport | QoS 0–1 only. You own socket and TLS verification. On `DrainRequired`, close the transport and poll until `Drained`. Do not retry an uncertain write blindly. |
 | `ExperimentalQos2Session` | Separate narrow QoS 2 session driver for a Blood-owned transport, including in-memory reconnect. The caller must fence, close and join all old I/O before acknowledging retirement; this is not enforced by Rust. No subscriptions, QoS 0/1, keepalive, authentication, retain or MQTT 5 message properties. [Driver contract](../../../crates/mqtt-blood-facade/README.md#experimental-foreign-owned-qos-2-session). |
 | `DurableQos2Session` / `DurableQos2Export` | Separate **opt-in experimental** Linux durable subset and read-only recovery export. Caller-attested storage remediation and foreign-I/O close/join are mandatory; the bounded journal has no compaction. Other targets return an explicit unsupported-platform error. See the [durability contract](../../../crates/mqtt-blood-facade/README.md#opt-in-durable-foreign-qos-2-session-experimental). |

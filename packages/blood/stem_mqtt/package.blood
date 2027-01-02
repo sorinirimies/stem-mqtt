@@ -1,4 +1,4 @@
-/// Experimental, unstable Rust-backed MQTT subset; Linux x86-64, native build required.
+/// Rust-backed MQTT 3.1.1 and 5.0 client, broker, and codec. Requires a matching native library; prebuilt for Linux x86-64.
 Package {
     name: "stem_mqtt"
     version: "0.1.0"
