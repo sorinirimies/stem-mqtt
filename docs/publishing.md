@@ -56,6 +56,22 @@ exists with different bytes or without a recorded digest. A manual
 not pin. Changing the archive bytes requires a new, already-published URL
 (`blood_native_archive.nu --update --url ...`); a version bump alone only
 re-pins when the bytes are identical, and is a no-op while no archive is pinned.
+
+The upload step itself cannot overwrite: `action-gh-release` runs with
+`overwrite_files: false`, and when the guard proves the release already holds
+these exact bytes the step is skipped altogether, so a rerun is idempotent
+instead of destructive. After the upload a second step re-reads the live assets
+(`verify_release_assets_live.nu`) and every registry job depends on it, so an
+asset changed between the check and the upload still stops the release.
+
+**The native archive is published by hand, once per ABI.**
+`scripts/ci/publish_blood_native.nu --tag blood-native-vN --archive <file>` is a
+dry run that prints the plan; `--execute` creates a draft release, uploads only
+absent assets, accepts an existing asset solely when its state is `uploaded` and
+its digest matches, re-reads instead of retrying on a duplicate-name response,
+publishes the draft, and finally downloads the public URL to confirm the digest.
+There is no delete or clobber path. Only after that download check does
+`blood_native_archive.nu --enable --url <URL>` pin it in the manifest.
 The glibc manifest is the highest GLIBC symbol or known ABI requirement of the ELF, not
 a guarantee of compatibility with any particular distribution. The source
 revision, checksum and glibc manifest are checked again after artifact download,

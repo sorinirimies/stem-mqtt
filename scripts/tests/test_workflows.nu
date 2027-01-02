@@ -310,7 +310,8 @@ def "test workflows: pull requests prove the plug-in install with a local mirror
 # A manual override and a re-run must not publish bytes a consumer can already pin.
 def "test workflows: publication is checked against the tag and existing assets" [] {
     let root = root
-    let steps = ((open ($root | path join .github workflows release.yml)).jobs.release.steps | enumerate)
+    let jobs = ((open ($root | path join .github workflows release.yml)).jobs)
+    let steps = ($jobs.release.steps | enumerate)
     let guard = ($steps | where {|s| ($s.item.name? | default "") == 'Verify publication against the tagged manifest and existing assets' } | first)
     let publish = ($steps | where {|s| ($s.item.name? | default "") == 'Create GitHub Release' } | first)
     assert ($guard.index < $publish.index)
@@ -318,6 +319,19 @@ def "test workflows: publication is checked against the tag and existing assets"
     assert equal ($guard.item.env.RELEASE_TAG) '${{ needs.validate.outputs.tag }}'
     # Nothing may skip the guard: no `if:` on it, unlike the tag check it complements.
     assert equal ($guard.item.if? | default "") ''
+    assert equal ($guard.item.id) 'publish_guard'
+    # No clobber path: the upload cannot overwrite an existing asset, and is skipped when the guard
+    # proved the bytes are already there.
+    assert equal ($publish.item.with.overwrite_files) false
+    assert equal ($publish.item.if) "steps.publish_guard.outputs.skip_upload != 'true'"
+    # The live assets are re-read after the upload, before any registry job can run.
+    let live = ($steps | where {|s| ($s.item.name? | default "") == 'Verify the live release assets before publishing registries' } | first)
+    assert ($live.index > $publish.index)
+    assert equal ($live.item.run) 'nu scripts/ci/verify_release_assets_live.nu artifacts'
+    for job in ['publish-crates' 'publish-python' 'publish-hex' 'publish-kotlin'] {
+        let needs = (($jobs | columns | each {|c| {name: $c, needs: ($jobs | get $c | get needs? | default [])} }) | where name == $job | get -o 0.needs | default [])
+        assert ('release' in $needs) $"($job) must wait for the verified release"
+    }
     # The release tarball itself, not only the shared library, must install as a dependency.
     let native = (open ($root | path join .github workflows release.yml)).jobs.build-blood-native.steps
     let build = ($native | each {|s| $s.run? | default "" } | str join "\n")

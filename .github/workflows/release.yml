@@ -663,6 +663,7 @@ jobs:
       # Release assets are write-once for pinned consumers, and a manual source override must not
       # publish bytes the tag's manifest does not pin.
       - name: Verify publication against the tagged manifest and existing assets
+        id: publish_guard
         env:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_SHA: ${{ needs.validate.outputs.ref }}
@@ -677,10 +678,14 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_SHA: ${{ needs.validate.outputs.ref }}
         run: nu scripts/ci/verify_remote_tag.nu "$RELEASE_TAG" "$RELEASE_SHA"
+      # `overwrite_files: false` is the write-once guarantee; when the guard proved the release
+      # already holds these exact bytes the step is skipped instead of failing on the collision.
       - name: Create GitHub Release
+        if: steps.publish_guard.outputs.skip_upload != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.validate.outputs.tag }}
+          overwrite_files: false
           body_path: RELEASE_NOTES.md
           files: |
             artifacts/*
@@ -689,6 +694,14 @@ jobs:
             CHANGELOG.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Read the live assets back: the guard's view cannot see an upload that happened after it,
+      # and every downstream publish job depends on this step succeeding.
+      - name: Verify the live release assets before publishing registries
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: nu scripts/ci/verify_release_assets_live.nu artifacts
+
       - name: Keep binaries only on the newest release
         env:
           GH_TOKEN: ${{ github.token }}
