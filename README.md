@@ -2,7 +2,7 @@
 
 **MQTT 3.1.1 and 5.0 client, broker and wire codec in Rust.** Embed the broker or run it as a standalone binary. Use the async client with Tokio or the blocking client with a custom transport.
 
-[Quick start](#quick-start-rust) · [Installation](#installation) · [Run a broker](#running-the-broker) · [Language bindings](#generating-foreign-language-bindings) · [Blood quick start](packages/blood/stem_mqtt/README.md)
+[Quick start](#quick-start-rust) · [Installation](#installation) · [Run a broker](#running-the-broker) · [Language bindings](#generating-foreign-language-bindings) · [Blood bindings](#blood-bindings)
 
 [![CI](https://github.com/sorinirimies/stem-mqtt/actions/workflows/ci.yml/badge.svg)](https://github.com/sorinirimies/stem-mqtt/actions/workflows/ci.yml)
 [![Audit](https://github.com/sorinirimies/stem-mqtt/actions/workflows/security.yml/badge.svg)](https://github.com/sorinirimies/stem-mqtt/actions/workflows/security.yml)
@@ -306,16 +306,23 @@ just bindings-all                                 # or: just bindings-third-part
 | C++ | [uniffi-bindgen-cpp](https://github.com/sorinirimies/uniffi-bindgen-cpp) | ✅ client + broker + all callbacks |
 | Zig | [uniffi-bindgen-zig](https://github.com/sorinirimies/uniffi-bindgen-zig) | ✅ client + broker + all callbacks |
 | Lua | [uniffi-bindgen-lua](https://github.com/sorinirimies/uniffi-bindgen-lua) ³ | ✅ client + broker + all callbacks |
+| [Blood](#blood-bindings) | [uniffi-bindgen-blood](https://github.com/sorinirimies/uniffi-bindgen-blood) | ✅ client + broker + codec on Linux x86-64 |
 
 ¹ Dart and Haskell can't implement foreign callbacks; they use the [pull-style API](docs/languages/README.md#receiving-messages-and-events).
 ² Haskell uses our patched generator, proposed upstream. ³ Lua needs uniffi-bindgen-lua 0.1.2 or later.
 Details: [docs/binding-generators.md](docs/binding-generators.md).
 
-**[Blood](packages/blood/stem_mqtt/README.md) (experimental)** — client, broker and codec via a separate Rust library. Tested on Linux x86-64 with Blood 0.0.29 and 0.0.30. The async client supports QoS 0–2; the existing custom transport bridge supports QoS 0–1. A separate narrow experimental QoS 2 foreign-I/O session requires explicit transport retirement. [Coverage and limitations](docs/blood-bindings-status.md).
-
 C, C++, Zig and Lua ship as sources (`bindings-<language>.zip` on each release) to compile into your program and link against the `mqtt-client-` / `mqtt-broker-<version>-<target>` archives.
 
 Each language has one generator, and each component is self-contained (the broker owns its own `QoS` enum), so every language gets a standalone client and broker. Third-party generators pin different UniFFI releases, so `generate_bindings.nu` builds each in a scratch workspace under `target/uniffi-<version>/` and never touches yours.
+
+### Blood bindings
+
+`stem_mqtt` is a released [Blood](https://github.com/anomalyco/blood) package backed by the Rust MQTT 3.1.1 and 5.0 client, broker, and packet codec. The standard socket APIs cover QoS 0–2, MQTT 5 session expiry, TCP, TLS/mTLS, and broker-side WebSockets. Messages and events use pull queues rather than foreign callbacks.
+
+The [installation guide](packages/blood/stem_mqtt/README.md) explains how to pair the Blood source package with the matching Linux x86-64 shared library from [GitHub Releases](https://github.com/sorinirimies/stem-mqtt/releases). The release gate tests real sockets and package consumers with Blood 0.0.30.
+
+Application-owned transports are separate: `BridgeClient` supports QoS 0–1, while the opt-in QoS 2 recovery APIs and queued enhanced authentication remain experimental. See [coverage and limitations](docs/blood-bindings-status.md).
 
 ### Do the bindings actually work?
 
