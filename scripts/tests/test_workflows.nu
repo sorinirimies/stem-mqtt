@@ -363,8 +363,9 @@ def "test workflows: pub.dev waits for the release workflow for the same commit"
     let body = $resolve.item.run
     assert ($body | str contains 'REF_TYPE')
     assert ($body | str contains 'INPUT_VERSION')
-    assert ($body | str contains 'manual dispatch needs a version')
-    assert ($body | str contains 'does not exist; publish from a tag')
+    assert ($body | str contains 'select a release tag, not a branch')
+    let checkout = ($steps | where {|s| ($s.item.uses? | default '') | str starts-with 'actions/checkout@' } | first)
+    assert equal $checkout.item.with.ref '${{ steps.tag.outputs.sha }}'
     assert ($body | str contains 'requested version')
     # An annotated tag is peeled before the run lookup.
     assert ($body | str contains 'git/tags/$sha')
