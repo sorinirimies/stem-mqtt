@@ -1,7 +1,17 @@
 use std/assert
-use ../ci/darling_tests.nu [test_executables summarize skip_args binary_skipped run_one isolate_tests single_attempt_isolation run_isolated workspace_smoke_args]
+use ../ci/darling_tests.nu [test_executables summarize skip_args binary_skipped run_one isolate_tests single_attempt_isolation run_isolated workspace_smoke_args run_with_diagnostics]
 use ../ci/darling_update.nu observed_results
 use runner.nu run-tests
+
+def "test darling diagnostics: retains progress and propagates runner failure" [] {
+    let dir = (mktemp -d -t darling-live-XXXXXX)
+    let result = (run_with_diagnostics $dir ...[bash '-c' 'echo started; echo failure >&2; exit 23'] | complete)
+    assert equal $result.exit_code 23
+    assert equal ($result.stdout | str trim) "started"
+    assert equal (open --raw ($dir | path join results.log) | str trim) "started"
+    assert equal (open --raw ($dir | path join results-errors.log) | str trim) "failure"
+    rm -r $dir
+}
 
 def artifact [exe: any, test: bool] {
     { reason: "compiler-artifact", profile: { test: $test }, executable: $exe } | to json -r

@@ -374,12 +374,19 @@ uname -a'#
     [shell /bin/sh -eu -c $script sh $workspace $mounted_workspace]
 }
 
+# Save each suite's progress as it happens so the outer container deadline
+# cannot erase the last test started or any completed results.
+export def run_with_diagnostics [dir: path, ...command: string] {
+    ^bash -o pipefail -c 'out=$1; err=$2; shift 2; "$@" 2>"$err" | tee "$out"' bash ($dir | path join results.log) ($dir | path join results-errors.log) ...$command
+}
+
 # Run CI with files for diagnostics: darlingserver can inherit pipes, so smoke's
 # stdin and output go to files. DPREFIX must be on an overlay-compatible filesystem.
 def "main ci" [dir: path, --no-skips, --show-output] {
     let dir = $dir | path expand
     mkdir $dir
     let script = $env.CURRENT_FILE
+    print 'Darling: cross-compiling test binaries'
     let build = (^nu $script build | complete)
     $build.stdout | save -f ($dir | path join executables.txt)
     $build.stderr | save -f ($dir | path join build-errors.log)
@@ -396,12 +403,12 @@ def "main ci" [dir: path, --no-skips, --show-output] {
     print (open --raw $smoke_log)
     if $smoke.exit_code != 0 { exit $smoke.exit_code }
     let flags = (if $no_skips { [--no-skips] } else { [] }) | append (if $show_output { [--show-output] } else { [] })
-    let run = (^nu $script run ...$exes ...$flags | complete)
-    $run.stdout | save -f ($dir | path join results.log)
-    $run.stderr | save -f ($dir | path join results-errors.log)
-    print $run.stdout
-    if ($run.stderr | is-not-empty) { print -e $run.stderr }
-    if $run.exit_code != 0 { exit $run.exit_code }
+    print $"Darling: running ($exes | length) test binaries"
+    run_with_diagnostics $dir nu $script run ...$exes ...$flags
+    let run_code = $env.LAST_EXIT_CODE
+    let stderr = (open --raw ($dir | path join results-errors.log))
+    if ($stderr | is-not-empty) { print -e $stderr }
+    if $run_code != 0 { exit $run_code }
 }
 
 def main [] { print "nu scripts/ci/darling_tests.nu install | build | run <exe>... | ci <dir> | docker <dir>" }
