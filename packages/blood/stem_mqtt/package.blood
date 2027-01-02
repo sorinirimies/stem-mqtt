@@ -1,4 +1,4 @@
-/// Rust-backed MQTT 3.1.1 and 5.0 client, broker, and codec. Requires a matching native library; prebuilt for Linux x86-64.
+/// Rust-backed MQTT 3.1.1 and 5.0 client, broker, and codec. Linux x86-64 links a prebuilt archive once the native release is published; until then, and on other targets, build the static library locally.
 Package {
     name: "stem_mqtt"
     version: "0.1.0"
@@ -6,7 +6,7 @@ Package {
         symbols: ["uniffi_mqtt_blood_facade_*", "ffi_mqtt_blood_facade_*", "uniffi_blood_copy_*", "uniffi_blood_wait_*"]
         linux: Link {
             c_sources: ["uniffi_blood_copy.c", "uniffi_blood_async_stem_mqtt.c"]
-            libs: ["mqtt_blood_facade", "pthread"]
+            libs: ["mqtt_blood_facade", "pthread", "m"]
             lib_dirs: ["vendor"]
         }
     }

@@ -24,9 +24,80 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read # read the release run for this commit
       id-token: write # pub.dev authenticates this job through OIDC
     steps:
+      # pub.dev authenticates through OIDC, so this job must stay on the tag push. It is also the
+      # one registry that is not inside release.yml, so it has to wait for the release gate itself:
+      # a failed guard or a live digest mismatch must stop pub.dev too.
+      #
+      # The tag is resolved first, and everything after it is keyed on that tag *and* its peeled
+      # commit: two tags can point at one commit, so a commit-only lookup could accept an older
+      # tag's success and publish this tag's version.
+      - name: Resolve the tag being published
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          [ "$REF_TYPE" = "tag" ] || { echo "::error::select a release tag, not a branch"; exit 1; }
+          tag="$REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::$tag is not a release tag"; exit 1; }
+          version=${tag#v}
+          if [ -n "$INPUT_VERSION" ]; then
+            [ "${INPUT_VERSION#v}" = "$version" ] \
+              || { echo "::error::requested version $INPUT_VERSION does not match tag $tag"; exit 1; }
+          fi
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
+          kind=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.type)
+          if [ "$kind" = "tag" ]; then
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .object.sha)
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the release gate for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          SHA: ${{ steps.tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 5400 ))
+          while :; do
+            json=$(gh run list --workflow release.yml --branch "$TAG" --event push --commit "$SHA" --limit 1 --json status,conclusion,databaseId,headSha)
+            status=$(printf '%s' "$json" | jq -r '.[0].status // "missing"')
+            conclusion=$(printf '%s' "$json" | jq -r '.[0].conclusion // ""')
+            head=$(printf '%s' "$json" | jq -r '.[0].headSha // ""')
+            if [ "$head" != "" ] && [ "$head" != "$SHA" ]; then
+              echo "::error::the release run for $TAG builds $head, not $SHA"
+              exit 1
+            fi
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" != "success" ]; then
+                echo "::error::the release workflow for $TAG concluded '$conclusion'; refusing to publish to pub.dev"
+                exit 1
+              fi
+              echo "release workflow succeeded for $TAG at $SHA"
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::timed out waiting for the release workflow for $TAG"
+              exit 1
+            fi
+            echo "release workflow for $TAG is '$status'; waiting"
+            sleep 60
+          done
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.tag.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: dart-lang/setup-dart@v1
@@ -46,7 +117,9 @@ jobs:
           nu scripts/install_bindgens.nu dart --root "$HOME/.bindgens"
       - name: Resolve the version
         id: version
-        run: nu -c "print $\"version=('${{ github.event.inputs.version || github.ref_name }}' | str replace --regex '^v' '')\"" >> "$GITHUB_OUTPUT"
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Runtime-test the bindings
         run: nu scripts/test_bindings.nu dart --strict
       # Outside the checkout: dart pub honours the repo's .gitignore, which ignores dist/,

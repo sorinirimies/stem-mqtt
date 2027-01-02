@@ -1,71 +1,66 @@
 # stem_mqtt — MQTT for Blood
 
-Rust-backed MQTT 3.1.1 and 5.0 client, broker, and packet codec. The standard socket APIs support QoS 0–2, TCP, TLS/mTLS, and broker-side WebSockets. The release gate tests these bindings and package consumers on Linux x86-64 with Blood 0.0.30. Pair the source package with the matching shared library; it is distributed separately.
+Rust-backed MQTT 3.1.1 and 5.0 client, broker, and packet codec. The standard socket APIs support QoS 0–2, TCP, TLS/mTLS, and broker-side WebSockets. The release gate tests these bindings and package consumers on Linux x86-64 with Blood 0.0.30.
 
 [Consumer example](../../../tests/bindings/blood/consumer/lib_tests.blood) · [API guide](../../../crates/mqtt-blood-facade/README.md) · [Coverage and limitations](../../../docs/blood-bindings-status.md)
 
-## Install on Linux x86-64
+## Install
 
-You do not need to run Cargo or generate bindings when using a published library. Download the native files once into a trusted directory, then add `stem_mqtt` as a regular Blood project dependency with FFI permission. `blood pkg add` fetches the bindings, but does not fetch the shared library.
-
-GitHub Releases provide `libmqtt_blood_facade.so` and
-`libmqtt_blood_facade.so.sha256` for Linux x86-64, plus
-`blood-facade-source.txt`, the full commit used to build the library, and
-`blood-facade-glibc.txt`, its glibc symbol-version requirement. Obtain all
-four from the **same release**; verify the checksum and use that exact commit
-for the Blood package source:
+Linux x86-64 links a prebuilt static archive, so once the native release exists the whole
+installation is one command:
 
 ```sh
-# Run from the directory where you want to keep the native library.
-gh release download v0.11.0 --repo sorinirimies/stem-mqtt --pattern '*blood*'
-sha256sum --check libmqtt_blood_facade.so.sha256
-cat blood-facade-glibc.txt
-getconf GNU_LIBC_VERSION  # Must be at least the recorded GLIBC_minimum.
-rev=$(cat blood-facade-source.txt)
-native=$(pwd -P)
-export LIBRARY_PATH="$native${LIBRARY_PATH:+:$LIBRARY_PATH}"
-export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LD_RUN_PATH="$native${LD_RUN_PATH:+:$LD_RUN_PATH}"
+blood pkg add github:sorinirimies/stem-mqtt@<tag> --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
 ```
 
-The checksum detects corruption, not a malicious replacement of both files;
-obtain the assets from the trusted release. Verify that the release's source
-commit is the one you intend to use, especially for manually rebuilt releases.
-The release workflow runs real Blood consumers against the release-profile
-library before uploading it and verifies its glibc manifest against the ELF.
-The listed floor conservatively covers the GLIBC symbol versions and known ABI
-requirements recorded by the library; it can change between releases and is not
-a guarantee of runtime compatibility. The same-runner smoke test does not validate older distributions.
-The prebuilt asset is Linux x86-64 only. The [API table](#choose-an-api) distinguishes the standard socket APIs from experimental features.
+Blood then downloads the archive pinned in [`package.blood`](package.blood), verifies its SHA-256
+and links it into your program: nothing is built, nothing is fetched by hand, and nothing has to be
+put on `LD_LIBRARY_PATH`. Only grant FFI to native code you trust.
 
-## Build the native library
+**Status:** the archive release (`blood-native-v1`) is not published yet, so this repository's
+current manifest still links a locally built library. Until it flips, follow
+[Other targets](#other-targets) — the same steps work on Linux x86-64. See the
+[coverage and limitations](../../../docs/blood-bindings-status.md#publication-and-native-distribution)
+note for the rollout and its guarantees.
 
-Alternatively, from the root of a matching source checkout, build the native library with the
-same Rust and UniFFI facade revision as these generated bindings:
+### Other targets and the pre-rollout build
+
+Build the static library from a matching source checkout and drop it into the package's `vendor/`
+directory:
 
 ```sh
-rev=$(git rev-parse HEAD)
-CARGO_PROFILE_DEV_STRIP=none cargo rustc --locked -p stem-mqtt-blood-facade --lib --crate-type cdylib
-native="$(realpath "${CARGO_TARGET_DIR:-target}/debug")"
-export LIBRARY_PATH="$native${LIBRARY_PATH:+:$LIBRARY_PATH}"
-export LD_LIBRARY_PATH="$native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export LD_RUN_PATH="$native${LD_RUN_PATH:+:$LD_RUN_PATH}"
+rev=$(git rev-parse HEAD)   # the release this package came from
+cargo rustc --locked --release -p stem-mqtt-blood-facade --lib --crate-type staticlib
+mkdir -p <package>/vendor && cp target/release/libmqtt_blood_facade.a <package>/vendor/
 ```
 
-Blood 0.0.29 can clear `LD_LIBRARY_PATH` when running pure tests alongside FFI tests. GNU ld can embed `LD_RUN_PATH`, but other linkers may ignore it. If the loader cannot find the library, set `BLOOD_DIRECT_LD=0` and configure an explicit linker runpath to a trusted directory (see the [Linux test harness](../../../scripts/test_blood_consumer.nu)). Do not distribute binaries with a development machine’s absolute paths.
+`package.blood` already links `vendor` for this stage, and links the static archive rather than a
+shared object, so no loader configuration is needed. A shared `.so` also works if you add
+`lib_dirs: ["vendor"]` and keep it on the loader path (`LD_LIBRARY_PATH`, or `BLOOD_DIRECT_LD=0`
+plus an explicit runpath when the toolchain's linker ignores `LD_RUN_PATH`); Blood can clear
+`LD_LIBRARY_PATH` when pure and FFI tests share a run, and macOS needs `.dylib`.
 
-## Add the Blood dependency
+### Shared library assets
 
-In the same shell, switch to your Blood project. For a revision available on GitHub:
+Each release also publishes `libmqtt_blood_facade.so`, its `.sha256`,
+`blood-facade-source.txt` (the exact commit it was built from) and `blood-facade-glibc.txt` (its
+glibc symbol-version floor) for tooling that wants a dynamically linked copy. The floor is a
+conservative record of the GLIBC symbol versions the library needs, not a runtime-compatibility
+guarantee.
+
+## Verify a published install
 
 ```sh
-blood pkg add "github:sorinirimies/stem-mqtt@$rev" --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
-blood check
+nu scripts/test_blood_plugin.nu --tag <tag>
 ```
 
-Only grant FFI to native code you trust. `blood check` verifies types, not linking. Keep the library on the loader path at runtime.
+This installs the published package in a fresh project with a stripped
+environment, then runs the real-socket consumer suite against the downloaded
+archive; a missing or mismatched asset fails here rather than for the first user.
 
-For local development, use a path dependency instead. Declare both projects as members of a Blood workspace at their common ancestor:
+## Local development
+
+Point a dependency at a checkout instead. Declare both projects as members of a Blood workspace at their common ancestor:
 
 ```blood
 Package {
@@ -73,6 +68,11 @@ Package {
     deps: [Dep { name: "stem_mqtt", source: .Path { path: "../stem-mqtt/packages/blood/stem_mqtt" }, allow_ffi: true }]
 }
 ```
+
+A workspace path still needs a native library for its target; use the
+[other-targets](#other-targets) steps, or stage a provider with
+`nu scripts/stage_blood_facade.nu`, which links a shared library beside the
+package.
 
 ## Try it
 

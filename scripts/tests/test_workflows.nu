@@ -286,8 +286,92 @@ def "test workflows: release wheels and Blood facade are required and verified" 
     assert ($build | str contains 'nu scripts/test_blood_consumer.nu')
     assert ($build | str contains '--native-library "$PWD/blood-release/libmqtt_blood_facade.so"')
     assert ($build | str contains 'sha256sum --check libmqtt_blood_facade.so.sha256')
+    # The Blood package fetches this archive, so the release must build and pin-check it.
+    assert ($build | str contains 'nu scripts/ci/blood_native_archive.nu --release --check')
+    assert (not ($build | str contains 'dtolnay/rust-toolchain@1.90.0')) "the archive bytes come from the pinned image, not a rustup toolchain"
+    let upload = ($jobs.build-blood-native.steps | where {|s| ($s.uses? | default "") starts-with "actions/upload-artifact" } | first)
+    assert ('blood-release/libmqtt_blood_facade-linux-x64.tar.gz' in $upload.with.path)
+    assert ('blood-release/libmqtt_blood_facade-linux-x64.tar.gz.sha256' in $upload.with.path)
     let verify = ($jobs.release.steps | where {|s| ($s.name? | default "") == "Verify required release artifacts" } | first | get run)
     assert equal $verify 'bash scripts/ci/verify_release_assets.sh artifacts'
+}
+
+# The plug-in install must be proven on pull requests without the unpublished release URL.
+def "test workflows: pull requests prove the plug-in install with a local mirror" [] {
+    let root = root
+    let job = (open ($root | path join .github workflows ci.yml)).jobs.blood-package
+    assert equal $job.'runs-on' "ubuntu-latest"
+    let runs = ($job.steps | each {|s| $s.run? | default "" } | str join "\n")
+    assert ($runs | str contains 'nu scripts/ci/blood_native_archive.nu --release')
+    assert ($runs | str contains 'nu scripts/ci/blood_plugin_smoke.nu --archive target/blood-native/libmqtt_blood_facade-linux-x64.tar.gz')
+    assert (not ($runs | str contains 'releases/download'))
+}
+
+# A manual override and a re-run must not publish bytes a consumer can already pin.
+def "test workflows: publication is checked against the tag and existing assets" [] {
+    let root = root
+    let jobs = ((open ($root | path join .github workflows release.yml)).jobs)
+    let steps = ($jobs.release.steps | enumerate)
+    let guard = ($steps | where {|s| ($s.item.name? | default "") == 'Verify publication against the tagged manifest and existing assets' } | first)
+    let publish = ($steps | where {|s| ($s.item.name? | default "") == 'Create GitHub Release' } | first)
+    assert ($guard.index < $publish.index)
+    assert equal ($guard.item.run) 'nu scripts/ci/verify_release_publish.nu artifacts'
+    assert equal ($guard.item.env.RELEASE_TAG) '${{ needs.validate.outputs.tag }}'
+    # Nothing may skip the guard: no `if:` on it, unlike the tag check it complements.
+    assert equal ($guard.item.if? | default "") ''
+    assert equal ($guard.item.id) 'publish_guard'
+    # No clobber path: the upload cannot overwrite an existing asset, and is skipped when the guard
+    # proved the bytes are already there.
+    assert equal ($publish.item.with.overwrite_files) false
+    assert equal ($publish.item.if) "steps.publish_guard.outputs.skip_upload != 'true'"
+    # The live assets are re-read after the upload, before any registry job can run.
+    let live = ($steps | where {|s| ($s.item.name? | default "") == 'Verify the live release assets before publishing registries' } | first)
+    assert ($live.index > $publish.index)
+    assert equal ($live.item.run) 'nu scripts/ci/verify_release_assets_live.nu artifacts'
+    for job in ['publish-crates' 'publish-python' 'publish-hex' 'publish-kotlin'] {
+        let needs = (($jobs | columns | each {|c| {name: $c, needs: ($jobs | get $c | get needs? | default [])} }) | where name == $job | get -o 0.needs | default [])
+        assert ('release' in $needs) $"($job) must wait for the verified release"
+    }
+    # The release tarball itself, not only the shared library, must install as a dependency.
+    let native = (open ($root | path join .github workflows release.yml)).jobs.build-blood-native.steps
+    let build = ($native | each {|s| $s.run? | default "" } | str join "\n")
+    assert ($build | str contains 'nu scripts/ci/blood_plugin_smoke.nu --archive "$PWD/blood-release/libmqtt_blood_facade-linux-x64.tar.gz"')
+}
+
+# pub.dev is the one registry outside release.yml, and it must not publish past a failed gate.
+def "test workflows: pub.dev waits for the release workflow for the same commit" [] {
+    let root = root
+    let workflow = (open ($root | path join .github workflows publish-pubdev.yml))
+    # OIDC context: still triggered by the tag push, not by workflow_run.
+    assert ('tags' in $workflow.on.push)
+    let id_token = ($workflow.jobs.publish.permissions.'id-token')
+    assert equal $id_token 'write'
+    let steps = ($workflow.jobs.publish.steps | enumerate)
+    let publish = ($steps | where {|s| ($s.item.name? | default "") == 'Publish' } | first)
+    let gate = ($steps | where {|s| ($s.item.name? | default "") == 'Wait for the release gate for this tag' } | first)
+    assert ($gate.index < $publish.index)
+    # The lookup must key on the tag as well as the commit: two tags can share one commit, so a
+    # commit-only match could accept an older tag's success for this tag's version.
+    assert ($gate.item.run | str contains 'gh run list --workflow release.yml --branch "$TAG" --event push --commit "$SHA"')
+    assert ($gate.item.run | str contains 'headSha')
+    assert ($gate.item.run | str contains 'timed out waiting')
+    assert equal $workflow.jobs.publish.permissions.actions 'read'
+    # The tag and its peeled commit come from a resolver step that runs first.
+    let resolve = ($steps | where {|s| ($s.item.name? | default "") == 'Resolve the tag being published' } | first)
+    assert ($resolve.index < $gate.index)
+    assert equal ($resolve.item.id) 'tag'
+    let body = $resolve.item.run
+    assert ($body | str contains 'REF_TYPE')
+    assert ($body | str contains 'INPUT_VERSION')
+    assert ($body | str contains 'select a release tag, not a branch')
+    let checkout = ($steps | where {|s| ($s.item.uses? | default '') | str starts-with 'actions/checkout@' } | first)
+    assert equal $checkout.item.with.ref '${{ steps.tag.outputs.sha }}'
+    assert ($body | str contains 'requested version')
+    # An annotated tag is peeled before the run lookup.
+    assert ($body | str contains 'git/tags/$sha')
+    # The published version is the resolved tag's version, not the raw ref name.
+    let version = ($steps | where {|s| ($s.item.name? | default "") == 'Resolve the version' } | first)
+    assert equal $version.item.env.VERSION '${{ steps.tag.outputs.version }}'
 }
 
 # The required filenames must track every actual workflow build matrix entry.

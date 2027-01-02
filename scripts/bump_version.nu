@@ -143,6 +143,13 @@ def main [
     print $"(ansi green)✓(ansi reset) Cargo.lock updated."
 
     print ""
+    print $"(ansi cyan)── Blood native archive ────────────────────────────────────(ansi reset)"
+    # Stage 1 pins no archive, so this is a no-op. Once the package pins one, a source change makes
+    # `--update` fail closed until the new bytes are published at a new write-once URL, because a
+    # URL consumers pin must keep serving the same archive.
+    run-external "nu" "scripts/ci/blood_native_archive.nu" "--update"
+
+    print ""
     print $"(ansi cyan)── changelog ───────────────────────────────────────────────(ansi reset)"
     if (which git-cliff | is-not-empty) {
         run-external "git-cliff" "--output" "CHANGELOG.md" "--tag" $"v($new_version)"

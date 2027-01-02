@@ -40,6 +40,54 @@ The release workflow builds a Linux x86-64 Blood facade from the validated
 release source SHA, runs independent Blood Path and Git consumers against that
 release-profile library, and attaches `libmqtt_blood_facade.so`, its SHA-256
 file, `blood-facade-source.txt`, and `blood-facade-glibc.txt` to the GitHub release.
+It also builds the static `libmqtt_blood_facade-linux-x64.tar.gz` that
+`Ffi.archives` fetches, in the digest-pinned builder image, and installs *that
+tarball* as a dependency in a stripped environment (empty `BLOOD_PKG_CACHE`, no
+`LD_LIBRARY_PATH`, `LIBRARY_PATH`, `LD_RUN_PATH`, `BLOOD_DIRECT_CC`, `BLOOD_CC`)
+before uploading it.
+
+**Release assets are write-once for consumers.** A Blood package pins an archive
+URL by SHA-256, so replacing an asset breaks everyone pinned to it. Before the
+upload, `scripts/ci/verify_release_publish.nu` reads `package.blood` **at the
+tag** (never from an override checkout) and refuses when the built archive
+disagrees with the pinned digest, or when an asset of the same name already
+exists with different bytes or without a recorded digest. A manual
+`workflow_dispatch` source override therefore cannot publish bytes the tag does
+not pin. Changing the archive bytes requires a new, already-published URL
+(`blood_native_archive.nu --update --url ...`); a version bump alone only
+re-pins when the bytes are identical, and is a no-op while no archive is pinned.
+
+The upload step itself cannot overwrite: `action-gh-release` runs with
+`overwrite_files: false`, and when the guard proves the release already holds
+these exact bytes the step is skipped altogether, so a rerun is idempotent
+instead of destructive. After the upload a second step re-reads the live assets
+(`verify_release_assets_live.nu`) and every registry job depends on it, so an
+asset changed between the check and the upload still stops the release.
+
+**pub.dev** is the one registry outside `release.yml` (it needs the tag push for
+OIDC), so `publish-pubdev.yml` resolves the tag it is about to publish (peeling an
+annotated tag to its commit) and then waits for the `release.yml` run for **that
+tag and commit**; it fails when that run did not succeed. A manual dispatch must
+name a version whose tag already exists, and the resolved version must match the
+tag. A commit-only lookup would be wrong: two tags can point at one commit, so an
+older tag's success could unlock this tag's version. Every other registry job
+already depends on `release`.
+
+**The native archive is published by hand, once per ABI.**
+`scripts/ci/publish_blood_native.nu --tag blood-native-vN --archive <file>
+--source-sha <commit>` is a dry run that prints the plan; `--execute` creates a
+draft release, uploads only absent assets through the release's `upload_url` on
+`uploads.github.com` with a content type and the raw file body, accepts an
+existing asset solely when its state is `uploaded` and its digest matches,
+re-reads instead of retrying on a duplicate-name response, publishes the draft,
+and finally downloads the public URL to confirm the digest — including on a
+rerun that finds everything already published, since an earlier attempt may have
+published the draft and failed exactly that download. It resumes an
+interrupted draft by listing releases (drafts are invisible to
+`releases/tags/{tag}`), refuses when the tag does not point at `--source-sha`,
+and has no delete or clobber path. A dry run writes nothing at all: a wrong
+checksum sidecar is reported, not rewritten. Only after that download check does
+`blood_native_archive.nu --enable --url <URL>` pin it in the manifest.
 The glibc manifest is the highest GLIBC symbol or known ABI requirement of the ELF, not
 a guarantee of compatibility with any particular distribution. The source
 revision, checksum and glibc manifest are checked again after artifact download,

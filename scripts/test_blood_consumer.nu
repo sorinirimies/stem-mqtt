@@ -1,4 +1,5 @@
 #!/usr/bin/env nu
+use ./blood_manifest.nu vendor_manifest
 # Validate an unpublished staged provider as a separate local Blood dependency.
 # Usage: nu scripts/test_blood_consumer.nu /path/to/uniffi-bindgen-blood
 
@@ -22,7 +23,18 @@ def run-consumer-test [kind: string, store: path, marker: path, trace: path, wra
 # The three sources are generated; package.blood is copied into the stage and
 # also compared to catch staging mistakes, not to validate its authored content.
 export def verify_generated_files [checked: path, provider: path] {
-    for file in [mqtt_blood_facade.blood uniffi_blood_copy.c uniffi_blood_async_stem_mqtt.c package.blood] {
+    # `package.blood` is compared in its vendored shape: the staged provider links a local shared
+    # library, while the checked-in one fetches the published static archive.
+    let staged_manifest = (vendor_manifest (open ($checked | path join package.blood) --raw))
+    let provider_manifest = (open ($provider | path join package.blood) --raw)
+    if $staged_manifest != $provider_manifest {
+        error make {msg: $"Blood package.blood disagrees with the staged provider:
+expected:
+($staged_manifest)
+found:
+($provider_manifest)"}
+    }
+    for file in [mqtt_blood_facade.blood uniffi_blood_copy.c uniffi_blood_async_stem_mqtt.c] {
         let result = (do { ^cmp -- ($checked | path join $file) ($provider | path join $file) } | complete)
         if $result.exit_code != 0 {
             error make {msg: $"Blood package differs from staged output: ($file) — ($result.stdout | str trim) ($result.stderr | str trim)"}
@@ -99,9 +111,11 @@ def main [generator: path, --native-library: path] {
         let git_provider = ($repo | path join packages blood stem_mqtt)
         let git_consumer = ($scratch | path join git-consumer)
         mkdir $git_provider $git_consumer
-        for file in [mqtt_blood_facade.blood uniffi_blood_copy.c uniffi_blood_async_stem_mqtt.c package.blood] {
+        for file in [mqtt_blood_facade.blood uniffi_blood_copy.c uniffi_blood_async_stem_mqtt.c] {
             cp ($checked | path join $file) $git_provider
         }
+        # The fixture links the shared library from a directory instead of the published archive.
+        vendor_manifest (open ($checked | path join package.blood) --raw) | save --force ($git_provider | path join package.blood)
         cp ($root | path join tests bindings blood consumer lib_tests.blood) $git_consumer
         run-checked git -- -C $repo init -q
         run-checked git -- -C $repo -c core.hooksPath=/dev/null add -- packages/blood/stem_mqtt

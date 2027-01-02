@@ -25,6 +25,27 @@ jobs:
   blood:
     uses: ./.github/workflows/blood-gate.yml
 
+  # The published package must install with `blood pkg add` alone. The archive is built in the
+  # pinned image and served over a throwaway HTTPS mirror, so the job never needs the unpublished
+  # release URL and never accepts a hand-built library.
+  blood-package:
+    name: Blood package plug-in install — Linux x86-64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hustcer/setup-nu@v3
+        with:
+          version: "0.116.1"
+      - name: Install verified Blood compiler
+        run: nu scripts/ci/blood_setup.nu "$RUNNER_TEMP/blood-0.0.30"
+      - name: Build the pinned static archive
+        run: nu scripts/ci/blood_native_archive.nu --release
+      - name: Install it as a dependency and run the real-socket suite
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/blood-0.0.30:$PATH"
+          nu scripts/ci/blood_plugin_smoke.nu --archive target/blood-native/libmqtt_blood_facade-linux-x64.tar.gz
+
   # ── 1. Formatting ────────────────────────────────────────────────────────────
   fmt:
     name: fmt

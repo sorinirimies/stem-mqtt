@@ -320,7 +320,13 @@ Each language has one generator, and each component is self-contained (the broke
 
 `stem_mqtt` is a released [Blood](https://github.com/anomalyco/blood) package backed by the Rust MQTT 3.1.1 and 5.0 client, broker, and packet codec. The standard socket APIs cover QoS 0–2, MQTT 5 session expiry, TCP, TLS/mTLS, and broker-side WebSockets. Messages and events use pull queues rather than foreign callbacks.
 
-The [installation guide](packages/blood/stem_mqtt/README.md) explains how to pair the Blood source package with the matching Linux x86-64 shared library from [GitHub Releases](https://github.com/sorinirimies/stem-mqtt/releases). The release gate tests real sockets and package consumers with Blood 0.0.30.
+On Linux x86-64 the install is one command once the native archive is published: Blood fetches a verified static archive, so there is nothing to build or put on the loader path.
+
+```sh
+blood pkg add github:sorinirimies/stem-mqtt@<tag> --path packages/blood/stem_mqtt --name stem_mqtt --allow-ffi
+```
+
+Until the archive release (`blood-native-v1`) is published, the manifest links a library you build locally; the [installation guide](packages/blood/stem_mqtt/README.md) covers both stages. The release gate tests real sockets and package consumers with Blood 0.0.30.
 
 Application-owned transports are separate: `BridgeClient` supports QoS 0–1, while the opt-in QoS 2 recovery APIs and queued enhanced authentication remain experimental. See [coverage and limitations](docs/blood-bindings-status.md).
 

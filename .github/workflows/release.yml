@@ -320,18 +320,35 @@ jobs:
           (cd blood-release && sha256sum libmqtt_blood_facade.so > libmqtt_blood_facade.so.sha256)
           git rev-parse HEAD > blood-release/blood-facade-source.txt
           bash scripts/ci/blood_glibc_requirement.sh blood-release/libmqtt_blood_facade.so > blood-release/blood-facade-glibc.txt
+      # The archive Blood fetches for `Ffi.archives`: static, so consumers need no shared-library
+      # path. It is built in the pinned image because the bytes depend on the archiver, and
+      # `--check` fails closed once `package.blood` pins an archive.
+      - name: Build and verify the prebuilt Blood archive
+        run: |
+          set -euo pipefail
+          mkdir -p blood-release
+          nu scripts/ci/blood_native_archive.nu --release --check --out-dir "$PWD/blood-release"
+          ls -l blood-release/libmqtt_blood_facade-linux-x64.tar.gz blood-release/libmqtt_blood_facade-linux-x64.tar.gz.sha256
       - name: Smoke test the exact release library with real Blood consumers
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TEMP/blood-0.0.30:$PATH"
           nu scripts/test_blood_consumer.nu "$RUNNER_TEMP/blood-generator/debug/uniffi-bindgen-blood" --native-library "$PWD/blood-release/libmqtt_blood_facade.so"
           (cd blood-release && sha256sum --check libmqtt_blood_facade.so.sha256)
+      # The tarball that actually ships must install as a dependency, not just the .so.
+      - name: Install the exact release tarball as a Blood dependency
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/blood-0.0.30:$PATH"
+          nu scripts/ci/blood_plugin_smoke.nu --archive "$PWD/blood-release/libmqtt_blood_facade-linux-x64.tar.gz"
       - uses: actions/upload-artifact@v7
         with:
           name: blood-facade-linux-x86_64
           path: |
             blood-release/libmqtt_blood_facade.so
             blood-release/libmqtt_blood_facade.so.sha256
+            blood-release/libmqtt_blood_facade-linux-x64.tar.gz
+            blood-release/libmqtt_blood_facade-linux-x64.tar.gz.sha256
             blood-release/blood-facade-source.txt
             blood-release/blood-facade-glibc.txt
           if-no-files-found: error
@@ -643,6 +660,16 @@ jobs:
         shell: bash
         run: bash scripts/ci/verify_release_assets.sh artifacts
 
+      # Release assets are write-once for pinned consumers, and a manual source override must not
+      # publish bytes the tag's manifest does not pin.
+      - name: Verify publication against the tagged manifest and existing assets
+        id: publish_guard
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.validate.outputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: nu scripts/ci/verify_release_publish.nu artifacts
+
       # The check and API write are not atomic; protected immutable release
       # tags remain required. Only an explicit manual source override skips it.
       - name: Verify remote tag before publishing release assets
@@ -651,10 +678,14 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_SHA: ${{ needs.validate.outputs.ref }}
         run: nu scripts/ci/verify_remote_tag.nu "$RELEASE_TAG" "$RELEASE_SHA"
+      # `overwrite_files: false` is the write-once guarantee; when the guard proved the release
+      # already holds these exact bytes the step is skipped instead of failing on the collision.
       - name: Create GitHub Release
+        if: steps.publish_guard.outputs.skip_upload != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.validate.outputs.tag }}
+          overwrite_files: false
           body_path: RELEASE_NOTES.md
           files: |
             artifacts/*
@@ -663,6 +694,14 @@ jobs:
             CHANGELOG.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Read the live assets back: the guard's view cannot see an upload that happened after it,
+      # and every downstream publish job depends on this step succeeding.
+      - name: Verify the live release assets before publishing registries
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: nu scripts/ci/verify_release_assets_live.nu artifacts
+
       - name: Keep binaries only on the newest release
         env:
           GH_TOKEN: ${{ github.token }}

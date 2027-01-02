@@ -153,9 +153,14 @@ check-blood: _check-nu
     @[ -n "${BLOOD_BINDGEN_SOURCE:-}" ] || { echo "❌ Set BLOOD_BINDGEN_SOURCE to the pinned generator checkout"; exit 1; }
     nu scripts/ci/blood_gate.nu "$BLOOD_BINDGEN_SOURCE"
 
-# Full pre-release gate — general checks, release build and Blood consumers.
-check-release: check-all build-release check-blood
-    @echo "✅ Release quality gate passed (general checks + release build + Blood gate)!"
+# The Blood package fetches a static archive whose SHA-256 is committed, so a source change
+# silently invalidates the pin unless this rebuilds and compares it.
+check-blood-archive:
+    nu scripts/ci/blood_native_archive.nu --check
+
+# Full pre-release gate — general checks, release build, Blood consumers and archive pin.
+check-release: check-all build-release check-blood check-blood-archive
+    @echo "✅ Release quality gate passed (general checks + release build + Blood gate + archive pin)!"
 
 # ── UniFFI bindings ───────────────────────────────────────────────────────────
 

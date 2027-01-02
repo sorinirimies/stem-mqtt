@@ -606,12 +606,17 @@ The second command stages a temporary namespaced library and tests it as a
 separate `.Path` dependency with an explicit `allow_ffi` grant (verified with
 Blood 0.0.25, 0.0.28 and 0.0.29 on Linux x86-64). On Linux it
 sets both `LIBRARY_PATH` and `LD_LIBRARY_PATH` to the staged `vendor` directory;
-consumers must likewise arrange linker and loader paths. The script also tests
-a pinned `.Git` dependency from a disposable local repository with the same
-package subdirectory and no bundled shared library. This does not prove public
-network fetching, portable installation, Blood Bank indexing, or a release. The source library manifest and generated code are at
-`packages/blood/stem_mqtt`; the Rust shared library must be built separately.
-Release remains subject to platform, packaging and security verification. See
+consumers of that staged provider must likewise arrange linker and loader paths.
+The script also tests a pinned `.Git` dependency from a disposable local
+repository with the same package subdirectory and no bundled shared library.
+
+Published consumers need none of that on Linux x86-64: `packages/blood/stem_mqtt`
+pins a static native archive in `Ffi.archives`, and Blood downloads, verifies and
+links it, so `blood pkg add` alone is enough. That archive is built and
+pin-checked by `nu scripts/ci/blood_native_archive.nu`, and
+`nu scripts/test_blood_plugin.nu --tag <tag>` verifies a published install in a
+stripped environment. Other targets still build a library locally. Nothing here
+proves Blood Bank indexing or runtime behavior outside the tested platform. See
 `docs/blood-bindings-status.md` for the boundary probe and remaining gates.
 
 ## Loopback benchmark (not a comparison)
