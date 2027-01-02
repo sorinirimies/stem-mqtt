@@ -83,15 +83,18 @@ async fn wait_dropped(client: &MqttClient, want: u64) {
 async fn pull_queue_loss_is_counted_reset_and_survives_reconnect() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
-    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let v = MqttVersion::V311;
-        // First connection: five messages into a two-slot queue.
+        // First connection: five messages into a two-slot queue, then wait for
+        // the client's DISCONNECT rather than relying on EOF delivery.
         let mut s = handshake(&l, v).await;
         for n in 1..=5 {
             publish(&mut s, v, n).await;
         }
-        closed_rx.await.unwrap();
+        assert!(matches!(
+            recv(&mut s, &mut BytesMut::new(), v).await,
+            Packet::Disconnect(_)
+        ));
         drop(s);
         // Second connection: two more messages into a one-slot queue.
         let mut s = handshake(&l, v).await;
@@ -122,27 +125,24 @@ async fn pull_queue_loss_is_counted_reset_and_survives_reconnect() {
     client.enable_message_queue(1);
     assert_eq!(client.dropped_messages(), 1);
     client.enable_message_queue(0);
+    // The counter is deliberately left nonzero here so a reset on reconnect is
+    // observable: it must survive the reconnect below unchanged.
     assert_eq!(client.dropped_messages(), 2);
-    assert_eq!(client.take_dropped_messages(), 2);
 
-    // Reconnect with a one-slot queue: two more messages displace one.
+    // Reconnect with a one-slot queue. The client initiates the disconnect, so
+    // this does not depend on the peer observing EOF.
     client.enable_message_queue(1);
-    let _ = closed_tx.send(());
-    timeout(Duration::from_secs(5), async {
-        while client.is_connected() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    client.disconnect().await.unwrap();
     client.connect().await.unwrap();
-    wait_dropped(&client, 1).await;
     assert_eq!(
         client.dropped_messages(),
-        1,
-        "the counter is per client and survives reconnect"
+        2,
+        "the counter is per client and is not reset by reconnect"
     );
-    assert_eq!(client.take_dropped_messages(), 1);
+    // Two more messages displace one, on top of the retained count.
+    wait_dropped(&client, 3).await;
+    assert_eq!(client.dropped_messages(), 3);
+    assert_eq!(client.take_dropped_messages(), 3);
 
     client.disconnect().await.unwrap();
     peer.await.unwrap();

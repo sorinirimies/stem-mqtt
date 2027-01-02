@@ -314,5 +314,23 @@ mod tests {
         assert_eq!(q.dropped(), 3, "re-enabling keeps the cumulative count");
         assert_eq!(q.take_dropped(), 3);
         assert_eq!(q.dropped(), 0);
+
+        // Saturating, not wrapping: seed the private counter at the maximum and
+        // exercise both ways a drop is recorded. Ordinary addition would wrap
+        // to zero here instead of staying at the maximum.
+        let q: EventQueue<u32> = EventQueue::default();
+        q.enable(1);
+        q.state.lock_safe().dropped = u64::MAX;
+        q.push(1);
+        q.push(2); // overflow at the maximum
+        assert_eq!(q.dropped(), u64::MAX, "overflow must saturate");
+        q.enable(2);
+        q.state.lock_safe().dropped = u64::MAX;
+        q.push(3);
+        q.push(4);
+        q.enable(1); // shrink path
+        assert_eq!(q.dropped(), u64::MAX, "shrink must saturate");
+        assert_eq!(q.take_dropped(), u64::MAX);
+        assert_eq!(q.dropped(), 0);
     }
 }
