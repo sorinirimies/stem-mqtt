@@ -96,6 +96,27 @@ contamination but does not establish the underlying cause or prove Darling's
 emulator behavior matches native macOS. The existing native macOS panic job
 and other Darling exceptions are unchanged.
 
+### Darling loses timer-only worker wakes
+
+Run `53261443710` stalled the broker takeover test and the async client
+decision-queue concurrency test. Both were reproduced locally in the pinned
+Darling image, and the cause is the emulator, not a deadlock in this code: a
+multi-thread runtime built with `enable_all()` hangs on its first timer-only
+park, while the same workload parked with `enable_time()` alone, or on a
+current-thread runtime, completes every time. Darling translates the kqueue
+wakeup into `poll`, and the parked worker's deadline is lost, so a wait that
+only a timer can end never returns; waits that end on socket readiness or a
+futex wake are unaffected. Linux runs the same binaries without a single
+stall, and the stalled decision-queue case leaves the queue empty with all 64
+decisions admitted, pulled, resolved and joined.
+
+Tests must therefore not rely on a timer as the only way out of an idle
+runtime. The decision-queue concurrency test keeps its four worker threads and
+every assertion but builds its runtime with `enable_time()` only, since it
+opens no socket. Timed waits inside a socket-owning multi-thread runtime stay
+the residual risk for the broker takeover case; that case remains enabled
+under Darling and on Linux, and its own liveness assertions were unchanged.
+
 Known gaps live in [`scripts/ci/darling_skip.toml`](../scripts/ci/darling_skip.toml).
 The targeted native job does not establish broad Apple Silicon or native macOS
 filesystem and kernel coverage; test those separately when needed. See [Darling toolchain updates](darling-updates.md)

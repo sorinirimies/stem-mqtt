@@ -376,8 +376,25 @@ mod concurrency_tests {
     use super::*;
     use std::collections::HashSet;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_consumers_never_duplicate_or_lose_admitted_decisions() {
+    /// Real worker threads, but no IO driver: the queue touches no socket, and
+    /// a runtime that also drives IO parks the workers through Darling's
+    /// kqueue shim, where a timer-only wake can be lost (reproduced: a bare
+    /// `timeout_at` on `pending()` never fires with `enable_all()`, while the
+    /// same runtime built with `enable_time()` alone is reliable). Dropping
+    /// the unused driver keeps four OS threads racing on the queue's mutex.
+    #[test]
+    fn concurrent_consumers_never_duplicate_or_lose_admitted_decisions() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                concurrent_consumers_race().await;
+            });
+    }
+
+    async fn concurrent_consumers_race() {
         let q = Arc::new(DecisionQueue::<u32, u32>::default());
         q.configure(64);
         let ticket = q.ticket().unwrap();
