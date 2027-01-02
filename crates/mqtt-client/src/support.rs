@@ -104,6 +104,11 @@ struct QueueState<T> {
     items: VecDeque<T>,
     /// `0` = disabled: `push` is a no-op.
     capacity: usize,
+    /// Events this queue discarded without ever delivering them: overflow in
+    /// `push`, and events removed when `enable` shrinks or disables the queue.
+    /// Messages offered while the queue is disabled are not counted because
+    /// the queue never accepted them.
+    dropped: u64,
 }
 
 impl<T> Default for EventQueue<T> {
@@ -112,6 +117,7 @@ impl<T> Default for EventQueue<T> {
             state: Mutex::new(QueueState {
                 items: VecDeque::new(),
                 capacity: 0,
+                dropped: 0,
             }),
             notify: Notify::new(),
         }
@@ -120,16 +126,17 @@ impl<T> Default for EventQueue<T> {
 
 impl<T> EventQueue<T> {
     /// Start (or resize) queueing, keeping at most `capacity` events;
-    /// `0` disables the queue and discards anything pending.
+    /// `0` disables the queue and discards anything pending. Every discarded
+    /// event is added to [`dropped`](Self::dropped).
     pub fn enable(&self, capacity: usize) {
         let mut state = self.state.lock_safe();
         state.capacity = capacity;
-        if capacity == 0 {
-            state.items.clear();
-        } else {
-            while state.items.len() > capacity {
+        let discarded = state.items.len().saturating_sub(capacity);
+        if discarded > 0 {
+            for _ in 0..discarded {
                 state.items.pop_front();
             }
+            state.dropped = state.dropped.saturating_add(discarded as u64);
         }
     }
 
@@ -140,6 +147,7 @@ impl<T> EventQueue<T> {
     }
 
     /// Queue `event` (dropping the oldest if full) and wake a waiting poller.
+    /// A displaced event is counted by [`dropped`](Self::dropped).
     pub fn push(&self, event: T) {
         {
             let mut state = self.state.lock_safe();
@@ -148,10 +156,25 @@ impl<T> EventQueue<T> {
             }
             if state.items.len() >= state.capacity {
                 state.items.pop_front();
+                state.dropped = state.dropped.saturating_add(1);
             }
             state.items.push_back(event);
         }
         self.notify.notify_one();
+    }
+
+    /// Cumulative number of events this queue discarded without delivering
+    /// them, since the queue was created or the counter was last
+    /// [taken](Self::take_dropped). Saturates instead of wrapping.
+    pub fn dropped(&self) -> u64 {
+        self.state.lock_safe().dropped
+    }
+
+    /// Read [`dropped`](Self::dropped) and reset it to zero. Queued events and
+    /// the queue capacity are unaffected.
+    pub fn take_dropped(&self) -> u64 {
+        let mut state = self.state.lock_safe();
+        std::mem::take(&mut state.dropped)
     }
 
     fn pop(&self) -> Option<T> {
@@ -253,7 +276,61 @@ mod tests {
             q.push(i);
         }
         q.enable(2);
+        assert_eq!(q.take_dropped(), 2);
         q.enable(0); // disabling discards everything
         assert!(!q.is_enabled());
+        assert_eq!(q.take_dropped(), 2);
+    }
+
+    #[test]
+    fn disabled_queue_does_not_count_events_it_never_accepted() {
+        let q: EventQueue<u32> = EventQueue::default();
+        q.push(1);
+        assert_eq!(q.dropped(), 0);
+        q.enable(1);
+        q.push(2);
+        q.push(3); // displaces 2
+        assert_eq!(q.dropped(), 1);
+        assert_eq!(q.take_dropped(), 1);
+        assert_eq!(q.dropped(), 0, "take resets the counter");
+        q.enable(4); // growing never discards
+        q.push(4);
+        assert_eq!(q.dropped(), 0);
+        assert_eq!(q.take_dropped(), 0);
+    }
+
+    #[test]
+    fn drop_counter_survives_reenable_and_saturates() {
+        let q: EventQueue<u32> = EventQueue::default();
+        q.enable(1);
+        for i in 0..3 {
+            q.push(i);
+        }
+        assert_eq!(q.dropped(), 2);
+        q.enable(0);
+        assert_eq!(q.dropped(), 3, "the retained event is discarded too");
+        q.enable(1);
+        q.push(9);
+        assert_eq!(q.dropped(), 3, "re-enabling keeps the cumulative count");
+        assert_eq!(q.take_dropped(), 3);
+        assert_eq!(q.dropped(), 0);
+
+        // Saturating, not wrapping: seed the private counter at the maximum and
+        // exercise both ways a drop is recorded. Ordinary addition would wrap
+        // to zero here instead of staying at the maximum.
+        let q: EventQueue<u32> = EventQueue::default();
+        q.enable(1);
+        q.state.lock_safe().dropped = u64::MAX;
+        q.push(1);
+        q.push(2); // overflow at the maximum
+        assert_eq!(q.dropped(), u64::MAX, "overflow must saturate");
+        q.enable(2);
+        q.state.lock_safe().dropped = u64::MAX;
+        q.push(3);
+        q.push(4);
+        q.enable(1); // shrink path
+        assert_eq!(q.dropped(), u64::MAX, "shrink must saturate");
+        assert_eq!(q.take_dropped(), u64::MAX);
+        assert_eq!(q.dropped(), 0);
     }
 }

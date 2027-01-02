@@ -10,8 +10,22 @@ priv fn close_broker_quiet(move broker: stem_mqtt.Object_Broker) needs { stem_mq
     let _ignored = try stem_mqtt.close_Broker(move broker)
 }
 
+// Bounded idle wait on the client's loss counter. It never pulls a message, so
+// it cannot perturb the drops it is waiting for.
+priv fn await_drops(client: stem_mqtt.Object_Client, want: u64) -> u64 needs { std.sys.Poll, stem_mqtt.UniffiFfi } fails { std.sys.IoError, stem_mqtt.UniffiError } {
+    let idle = std.sys.Poll.open()?
+    defer { let _ignored = try std.sys.Poll.close(mut idle) }
+    let events = Vec.new<std.sys.PollEvent>()
+    for _ in 0..2000u64 {
+        if stem_mqtt.f_Client_dropped_messages(client)? >= want { return 0u64 }
+        std.sys.Poll.wait(mut idle, mut events, .Some(1000000u64))?
+    }
+    assert(false)
+    0u64
+}
+
 test "separate package can use the generated MQTT client and broker" {
-    provide { stem_mqtt.UniffiFfi, stem_mqtt.UniffiBloodCopy, stem_mqtt.UniffiBloodAsync } {
+    provide { std.sys.Host, stem_mqtt.UniffiFfi, stem_mqtt.UniffiBloodCopy, stem_mqtt.UniffiBloodAsync } {
         assert(stem_mqtt.f_codec_topic_matches("pkg/+", "pkg/example")?)
         let properties = Vec.new<u8>(); properties.push(0u8)
         let payload = Vec.new<u8>(); payload.push(255u8)
@@ -35,6 +49,20 @@ test "separate package can use the generated MQTT client and broker" {
         stem_mqtt.f_Client_publish(client, "pkg/example", payload, 1u8, false)?
         let .Some(message) = stem_mqtt.f_Client_next_message(client, 2000u32)? else { assert(false); return }
         assert(message.f_payload.len() == 1 && message.f_payload.view_of()[0] == 42u8)
+        // The additive pull-queue loss counter is linked from the same archive:
+        // both methods must be callable by an ordinary consumer.
+        assert(stem_mqtt.f_Client_dropped_messages(client)? == 0u64)
+        stem_mqtt.f_Client_enable_message_queue(client, 1u32)?
+        stem_mqtt.f_Client_subscribe(client, "pkg/overflow", 0u8)?
+        for n in 0..3u64 {
+            let payload = Vec.new<u8>(); payload.push(n.to_u8())
+            stem_mqtt.f_Client_publish(client, "pkg/overflow", payload, 0u8, false)?
+        }
+        let _waited = await_drops(client, 2u64)?
+        assert(stem_mqtt.f_Client_dropped_messages(client)? == 2u64)
+        assert(stem_mqtt.f_Client_take_dropped_messages(client)? == 2u64)
+        assert(stem_mqtt.f_Client_dropped_messages(client)? == 0u64)
+        stem_mqtt.f_Client_enable_message_queue(client, 2u32)?
         let unsubscribe = stem_mqtt.f_Client_start_unsubscribe(client, "pkg/example")?
         defer close_operation_quiet(move unsubscribe)
         let .Some(done) = stem_mqtt.f_ClientOperation_wait(unsubscribe, 2000u32)? else { assert(false); return }

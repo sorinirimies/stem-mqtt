@@ -4041,102 +4041,104 @@ pub extern service UniffiFfi {
     fn call_45(receiver: u64) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_disconnect"
     fn future_complete_45(future: u64, mut status: RustCallStatus) = "ffi_mqtt_blood_facade_rust_future_complete_void"
     fn future_free_45(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_void"
-    fn call_46(receiver: u64, a0: u32, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_client_enable_message_queue"
-    fn call_47(receiver: u64, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_client_is_connected"
-    fn call_48(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_client_last_disconnect_reason"
-    fn call_49(receiver: u64, a0: u32) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_next_enhanced_auth_request"
-    fn future_complete_49(future: u64, mut status: RustCallStatus) -> RustBuffer = "ffi_mqtt_blood_facade_rust_future_complete_rust_buffer"
-    fn future_free_49(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_rust_buffer"
-    fn call_50(receiver: u64, a0: u32) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_next_message"
+    fn call_46(receiver: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_dropped_messages"
+    fn call_47(receiver: u64, a0: u32, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_client_enable_message_queue"
+    fn call_48(receiver: u64, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_client_is_connected"
+    fn call_49(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_client_last_disconnect_reason"
+    fn call_50(receiver: u64, a0: u32) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_next_enhanced_auth_request"
     fn future_complete_50(future: u64, mut status: RustCallStatus) -> RustBuffer = "ffi_mqtt_blood_facade_rust_future_complete_rust_buffer"
     fn future_free_50(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_rust_buffer"
-    fn call_51(receiver: u64, move a0: RustBuffer, move a1: RustBuffer, a2: u8, a3: i8) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_publish"
-    fn future_complete_51(future: u64, mut status: RustCallStatus) = "ffi_mqtt_blood_facade_rust_future_complete_void"
-    fn future_free_51(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_void"
-    fn call_52(receiver: u64, a0: u64, a1: i8, move a2: RustBuffer, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_client_resolve_enhanced_auth_request"
-    fn call_53(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_client_set_session_expiry_interval"
-    fn call_54(receiver: u64) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_start_connect"
-    fn future_complete_54(future: u64, mut status: RustCallStatus) -> u64 = "ffi_mqtt_blood_facade_rust_future_complete_u64"
-    fn future_free_54(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_u64"
-    fn call_55(receiver: u64, move a0: RustBuffer, move a1: RustBuffer, a2: u8, a3: i8) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_start_publish"
+    fn call_51(receiver: u64, a0: u32) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_next_message"
+    fn future_complete_51(future: u64, mut status: RustCallStatus) -> RustBuffer = "ffi_mqtt_blood_facade_rust_future_complete_rust_buffer"
+    fn future_free_51(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_rust_buffer"
+    fn call_52(receiver: u64, move a0: RustBuffer, move a1: RustBuffer, a2: u8, a3: i8) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_publish"
+    fn future_complete_52(future: u64, mut status: RustCallStatus) = "ffi_mqtt_blood_facade_rust_future_complete_void"
+    fn future_free_52(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_void"
+    fn call_53(receiver: u64, a0: u64, a1: i8, move a2: RustBuffer, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_client_resolve_enhanced_auth_request"
+    fn call_54(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_client_set_session_expiry_interval"
+    fn call_55(receiver: u64) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_start_connect"
     fn future_complete_55(future: u64, mut status: RustCallStatus) -> u64 = "ffi_mqtt_blood_facade_rust_future_complete_u64"
     fn future_free_55(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_u64"
-    fn call_56(receiver: u64, move a0: RustBuffer, a1: u8) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_start_subscribe"
+    fn call_56(receiver: u64, move a0: RustBuffer, move a1: RustBuffer, a2: u8, a3: i8) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_start_publish"
     fn future_complete_56(future: u64, mut status: RustCallStatus) -> u64 = "ffi_mqtt_blood_facade_rust_future_complete_u64"
     fn future_free_56(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_u64"
-    fn call_57(receiver: u64, move a0: RustBuffer) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_start_unsubscribe"
+    fn call_57(receiver: u64, move a0: RustBuffer, a1: u8) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_start_subscribe"
     fn future_complete_57(future: u64, mut status: RustCallStatus) -> u64 = "ffi_mqtt_blood_facade_rust_future_complete_u64"
     fn future_free_57(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_u64"
-    fn call_58(receiver: u64, move a0: RustBuffer, a1: u8) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_subscribe"
-    fn future_complete_58(future: u64, mut status: RustCallStatus) -> u8 = "ffi_mqtt_blood_facade_rust_future_complete_u8"
-    fn future_free_58(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_u8"
-    fn call_59(receiver: u64, move a0: RustBuffer) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_unsubscribe"
-    fn future_complete_59(future: u64, mut status: RustCallStatus) = "ffi_mqtt_blood_facade_rust_future_complete_void"
-    fn future_free_59(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_void"
-    fn call_60(move a0: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_bridgeclient_new"
-    fn call_61(move a0: RustBuffer, a1: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_bridgeclient_with_session_expiry"
-    fn call_62(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_close"
-    fn call_63(receiver: u64, a0: u64, a1: u32, a2: i8, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_complete_write"
-    fn call_64(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_feed_input"
-    fn call_65(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_finish_input"
-    fn call_66(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_input_remaining"
-    fn call_67(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_poll_result"
-    fn call_68(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_connect"
-    fn call_69(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_disconnect"
-    fn call_70(receiver: u64, a0: u32, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_poll"
-    fn call_71(receiver: u64, move a0: RustBuffer, move a1: RustBuffer, a2: u8, a3: i8, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_publish"
-    fn call_72(receiver: u64, move a0: RustBuffer, a1: u8, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_subscribe"
-    fn call_73(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_unsubscribe"
-    fn call_74(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_take_write"
-    fn call_75(move a0: RustBuffer, move a1: RustBuffer, a2: i8, a3: i8, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_durableqos2export_open"
-    fn call_76(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2export_close"
-    fn call_77(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2export_snapshot"
-    fn call_78(move a0: RustBuffer, move a1: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_durableqos2session_create_new"
-    fn call_79(move a0: RustBuffer, move a1: RustBuffer, a2: i8, a3: i8, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_durableqos2session_recover_existing"
-    fn call_80(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_abandon_operation"
-    fn call_81(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_acknowledge_delivery"
-    fn call_82(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_acknowledge_outcome"
-    fn call_83(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_acknowledge_retired"
-    fn call_84(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_acknowledge_uncertain_input"
-    fn call_85(receiver: u64, a0: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_begin_read"
-    fn call_86(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_begin_retirement"
-    fn call_87(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_close"
-    fn call_88(receiver: u64, a0: u64, a1: u64, move a2: RustBuffer, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_complete_read"
-    fn call_89(receiver: u64, a0: u64, a1: u64, a2: i8, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_complete_write"
-    fn call_90(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_fence_session"
-    fn call_91(receiver: u64, a0: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_input_remaining"
-    fn call_92(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_next_write"
-    fn call_93(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_poll"
-    fn call_94(receiver: u64, a0: u64, a1: u64, move a2: RustBuffer, move a3: RustBuffer, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_publish"
-    fn call_95(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_recover_held"
-    fn call_96(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_reset_uncertain"
-    fn call_97(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_snapshot"
-    fn call_98(receiver: u64, a0: i8, move a1: RustBuffer, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_start_connect"
-    fn call_99(a0: i8, a1: u32, a2: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_experimentalqos2session_new"
-    fn call_100(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_acknowledge_retired"
-    fn call_101(receiver: u64, a0: i8, move a1: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_attach"
-    fn call_102(receiver: u64, a0: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_begin_read"
-    fn call_103(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_begin_retirement"
-    fn call_104(receiver: u64, a0: u64, a1: u64, move a2: RustBuffer, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_complete_read"
-    fn call_105(receiver: u64, a0: u64, a1: u64, a2: i8, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_complete_write"
-    fn call_106(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_discard_uncertain"
-    fn call_107(receiver: u64, a0: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_input_remaining"
-    fn call_108(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_next_write"
-    fn call_109(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_poll"
-    fn call_110(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_poll_retired"
-    fn call_111(receiver: u64, a0: u64, move a1: RustBuffer, move a2: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_publish"
-    fn call_112(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_recover_unprocessed"
-    fn call_113(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_recover_unsettled"
-    fn call_114(receiver: u64, a0: u64, move a1: RustBuffer, move a2: RustBuffer, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_start_connect"
-    fn call_115(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_clientoperation_poll"
-    fn call_116(receiver: u64, a0: u32) -> u64 = "uniffi_mqtt_blood_facade_fn_method_clientoperation_wait"
-    fn future_complete_116(future: u64, mut status: RustCallStatus) -> RustBuffer = "ffi_mqtt_blood_facade_rust_future_complete_rust_buffer"
-    fn future_free_116(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_rust_buffer"
-    fn call_117(a0: u32, a1: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_codecstream_new"
-    fn call_118(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_buffered_len"
-    fn call_119(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_clear"
-    fn call_120(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_feed"
-    fn call_121(receiver: u64, a0: i8, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_codecstream_next"
+    fn call_58(receiver: u64, move a0: RustBuffer) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_start_unsubscribe"
+    fn future_complete_58(future: u64, mut status: RustCallStatus) -> u64 = "ffi_mqtt_blood_facade_rust_future_complete_u64"
+    fn future_free_58(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_u64"
+    fn call_59(receiver: u64, move a0: RustBuffer, a1: u8) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_subscribe"
+    fn future_complete_59(future: u64, mut status: RustCallStatus) -> u8 = "ffi_mqtt_blood_facade_rust_future_complete_u8"
+    fn future_free_59(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_u8"
+    fn call_60(receiver: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_take_dropped_messages"
+    fn call_61(receiver: u64, move a0: RustBuffer) -> u64 = "uniffi_mqtt_blood_facade_fn_method_client_unsubscribe"
+    fn future_complete_61(future: u64, mut status: RustCallStatus) = "ffi_mqtt_blood_facade_rust_future_complete_void"
+    fn future_free_61(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_void"
+    fn call_62(move a0: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_bridgeclient_new"
+    fn call_63(move a0: RustBuffer, a1: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_bridgeclient_with_session_expiry"
+    fn call_64(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_close"
+    fn call_65(receiver: u64, a0: u64, a1: u32, a2: i8, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_complete_write"
+    fn call_66(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_feed_input"
+    fn call_67(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_finish_input"
+    fn call_68(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_input_remaining"
+    fn call_69(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_poll_result"
+    fn call_70(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_connect"
+    fn call_71(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_disconnect"
+    fn call_72(receiver: u64, a0: u32, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_poll"
+    fn call_73(receiver: u64, move a0: RustBuffer, move a1: RustBuffer, a2: u8, a3: i8, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_publish"
+    fn call_74(receiver: u64, move a0: RustBuffer, a1: u8, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_subscribe"
+    fn call_75(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_start_unsubscribe"
+    fn call_76(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_bridgeclient_take_write"
+    fn call_77(move a0: RustBuffer, move a1: RustBuffer, a2: i8, a3: i8, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_durableqos2export_open"
+    fn call_78(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2export_close"
+    fn call_79(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2export_snapshot"
+    fn call_80(move a0: RustBuffer, move a1: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_durableqos2session_create_new"
+    fn call_81(move a0: RustBuffer, move a1: RustBuffer, a2: i8, a3: i8, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_durableqos2session_recover_existing"
+    fn call_82(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_abandon_operation"
+    fn call_83(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_acknowledge_delivery"
+    fn call_84(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_acknowledge_outcome"
+    fn call_85(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_acknowledge_retired"
+    fn call_86(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_acknowledge_uncertain_input"
+    fn call_87(receiver: u64, a0: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_begin_read"
+    fn call_88(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_begin_retirement"
+    fn call_89(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_close"
+    fn call_90(receiver: u64, a0: u64, a1: u64, move a2: RustBuffer, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_complete_read"
+    fn call_91(receiver: u64, a0: u64, a1: u64, a2: i8, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_complete_write"
+    fn call_92(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_fence_session"
+    fn call_93(receiver: u64, a0: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_input_remaining"
+    fn call_94(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_next_write"
+    fn call_95(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_poll"
+    fn call_96(receiver: u64, a0: u64, a1: u64, move a2: RustBuffer, move a3: RustBuffer, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_publish"
+    fn call_97(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_recover_held"
+    fn call_98(receiver: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_reset_uncertain"
+    fn call_99(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_snapshot"
+    fn call_100(receiver: u64, a0: i8, move a1: RustBuffer, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_durableqos2session_start_connect"
+    fn call_101(a0: i8, a1: u32, a2: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_experimentalqos2session_new"
+    fn call_102(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_acknowledge_retired"
+    fn call_103(receiver: u64, a0: i8, move a1: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_attach"
+    fn call_104(receiver: u64, a0: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_begin_read"
+    fn call_105(receiver: u64, a0: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_begin_retirement"
+    fn call_106(receiver: u64, a0: u64, a1: u64, move a2: RustBuffer, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_complete_read"
+    fn call_107(receiver: u64, a0: u64, a1: u64, a2: i8, mut status: RustCallStatus) -> i8 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_complete_write"
+    fn call_108(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_discard_uncertain"
+    fn call_109(receiver: u64, a0: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_input_remaining"
+    fn call_110(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_next_write"
+    fn call_111(receiver: u64, a0: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_poll"
+    fn call_112(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_poll_retired"
+    fn call_113(receiver: u64, a0: u64, move a1: RustBuffer, move a2: RustBuffer, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_publish"
+    fn call_114(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_recover_unprocessed"
+    fn call_115(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_recover_unsettled"
+    fn call_116(receiver: u64, a0: u64, move a1: RustBuffer, move a2: RustBuffer, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_experimentalqos2session_start_connect"
+    fn call_117(receiver: u64, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_clientoperation_poll"
+    fn call_118(receiver: u64, a0: u32) -> u64 = "uniffi_mqtt_blood_facade_fn_method_clientoperation_wait"
+    fn future_complete_118(future: u64, mut status: RustCallStatus) -> RustBuffer = "ffi_mqtt_blood_facade_rust_future_complete_rust_buffer"
+    fn future_free_118(future: u64) = "ffi_mqtt_blood_facade_rust_future_free_rust_buffer"
+    fn call_119(a0: u32, a1: u32, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_constructor_codecstream_new"
+    fn call_120(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_buffered_len"
+    fn call_121(receiver: u64, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_clear"
+    fn call_122(receiver: u64, move a0: RustBuffer, mut status: RustCallStatus) -> u32 = "uniffi_mqtt_blood_facade_fn_method_codecstream_feed"
+    fn call_123(receiver: u64, a0: i8, mut status: RustCallStatus) -> RustBuffer = "uniffi_mqtt_blood_facade_fn_method_codecstream_next"
     fn object_clone_Broker(handle: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_clone_broker"
     fn object_free_Broker(handle: u64, mut status: RustCallStatus) = "uniffi_mqtt_blood_facade_fn_free_broker"
     fn object_clone_Client(handle: u64, mut status: RustCallStatus) -> u64 = "uniffi_mqtt_blood_facade_fn_clone_client"
@@ -4202,82 +4204,84 @@ pub extern service UniffiFfi {
     fn checksum_43() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_configure_enhanced_auth_queue"
     fn checksum_44() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_connect"
     fn checksum_45() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_disconnect"
-    fn checksum_46() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_enable_message_queue"
-    fn checksum_47() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_is_connected"
-    fn checksum_48() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_last_disconnect_reason"
-    fn checksum_49() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_next_enhanced_auth_request"
-    fn checksum_50() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_next_message"
-    fn checksum_51() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_publish"
-    fn checksum_52() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_resolve_enhanced_auth_request"
-    fn checksum_53() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_set_session_expiry_interval"
-    fn checksum_54() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_start_connect"
-    fn checksum_55() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_start_publish"
-    fn checksum_56() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_start_subscribe"
-    fn checksum_57() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_start_unsubscribe"
-    fn checksum_58() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_subscribe"
-    fn checksum_59() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_unsubscribe"
-    fn checksum_60() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_bridgeclient_new"
-    fn checksum_61() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_bridgeclient_with_session_expiry"
-    fn checksum_62() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_close"
-    fn checksum_63() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_complete_write"
-    fn checksum_64() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_feed_input"
-    fn checksum_65() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_finish_input"
-    fn checksum_66() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_input_remaining"
-    fn checksum_67() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_poll_result"
-    fn checksum_68() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_connect"
-    fn checksum_69() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_disconnect"
-    fn checksum_70() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_poll"
-    fn checksum_71() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_publish"
-    fn checksum_72() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_subscribe"
-    fn checksum_73() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_unsubscribe"
-    fn checksum_74() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_take_write"
-    fn checksum_75() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_durableqos2export_open"
-    fn checksum_76() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2export_close"
-    fn checksum_77() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2export_snapshot"
-    fn checksum_78() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_durableqos2session_create_new"
-    fn checksum_79() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_durableqos2session_recover_existing"
-    fn checksum_80() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_abandon_operation"
-    fn checksum_81() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_acknowledge_delivery"
-    fn checksum_82() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_acknowledge_outcome"
-    fn checksum_83() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_acknowledge_retired"
-    fn checksum_84() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_acknowledge_uncertain_input"
-    fn checksum_85() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_begin_read"
-    fn checksum_86() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_begin_retirement"
-    fn checksum_87() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_close"
-    fn checksum_88() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_complete_read"
-    fn checksum_89() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_complete_write"
-    fn checksum_90() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_fence_session"
-    fn checksum_91() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_input_remaining"
-    fn checksum_92() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_next_write"
-    fn checksum_93() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_poll"
-    fn checksum_94() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_publish"
-    fn checksum_95() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_recover_held"
-    fn checksum_96() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_reset_uncertain"
-    fn checksum_97() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_snapshot"
-    fn checksum_98() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_start_connect"
-    fn checksum_99() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_experimentalqos2session_new"
-    fn checksum_100() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_acknowledge_retired"
-    fn checksum_101() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_attach"
-    fn checksum_102() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_begin_read"
-    fn checksum_103() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_begin_retirement"
-    fn checksum_104() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_complete_read"
-    fn checksum_105() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_complete_write"
-    fn checksum_106() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_discard_uncertain"
-    fn checksum_107() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_input_remaining"
-    fn checksum_108() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_next_write"
-    fn checksum_109() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_poll"
-    fn checksum_110() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_poll_retired"
-    fn checksum_111() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_publish"
-    fn checksum_112() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_recover_unprocessed"
-    fn checksum_113() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_recover_unsettled"
-    fn checksum_114() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_start_connect"
-    fn checksum_115() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_clientoperation_poll"
-    fn checksum_116() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_clientoperation_wait"
-    fn checksum_117() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_codecstream_new"
-    fn checksum_118() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_buffered_len"
-    fn checksum_119() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_clear"
-    fn checksum_120() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_feed"
-    fn checksum_121() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_next"
+    fn checksum_46() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_dropped_messages"
+    fn checksum_47() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_enable_message_queue"
+    fn checksum_48() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_is_connected"
+    fn checksum_49() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_last_disconnect_reason"
+    fn checksum_50() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_next_enhanced_auth_request"
+    fn checksum_51() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_next_message"
+    fn checksum_52() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_publish"
+    fn checksum_53() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_resolve_enhanced_auth_request"
+    fn checksum_54() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_set_session_expiry_interval"
+    fn checksum_55() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_start_connect"
+    fn checksum_56() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_start_publish"
+    fn checksum_57() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_start_subscribe"
+    fn checksum_58() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_start_unsubscribe"
+    fn checksum_59() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_subscribe"
+    fn checksum_60() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_take_dropped_messages"
+    fn checksum_61() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_client_unsubscribe"
+    fn checksum_62() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_bridgeclient_new"
+    fn checksum_63() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_bridgeclient_with_session_expiry"
+    fn checksum_64() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_close"
+    fn checksum_65() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_complete_write"
+    fn checksum_66() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_feed_input"
+    fn checksum_67() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_finish_input"
+    fn checksum_68() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_input_remaining"
+    fn checksum_69() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_poll_result"
+    fn checksum_70() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_connect"
+    fn checksum_71() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_disconnect"
+    fn checksum_72() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_poll"
+    fn checksum_73() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_publish"
+    fn checksum_74() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_subscribe"
+    fn checksum_75() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_start_unsubscribe"
+    fn checksum_76() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_bridgeclient_take_write"
+    fn checksum_77() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_durableqos2export_open"
+    fn checksum_78() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2export_close"
+    fn checksum_79() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2export_snapshot"
+    fn checksum_80() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_durableqos2session_create_new"
+    fn checksum_81() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_durableqos2session_recover_existing"
+    fn checksum_82() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_abandon_operation"
+    fn checksum_83() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_acknowledge_delivery"
+    fn checksum_84() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_acknowledge_outcome"
+    fn checksum_85() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_acknowledge_retired"
+    fn checksum_86() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_acknowledge_uncertain_input"
+    fn checksum_87() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_begin_read"
+    fn checksum_88() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_begin_retirement"
+    fn checksum_89() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_close"
+    fn checksum_90() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_complete_read"
+    fn checksum_91() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_complete_write"
+    fn checksum_92() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_fence_session"
+    fn checksum_93() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_input_remaining"
+    fn checksum_94() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_next_write"
+    fn checksum_95() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_poll"
+    fn checksum_96() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_publish"
+    fn checksum_97() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_recover_held"
+    fn checksum_98() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_reset_uncertain"
+    fn checksum_99() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_snapshot"
+    fn checksum_100() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_durableqos2session_start_connect"
+    fn checksum_101() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_experimentalqos2session_new"
+    fn checksum_102() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_acknowledge_retired"
+    fn checksum_103() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_attach"
+    fn checksum_104() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_begin_read"
+    fn checksum_105() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_begin_retirement"
+    fn checksum_106() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_complete_read"
+    fn checksum_107() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_complete_write"
+    fn checksum_108() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_discard_uncertain"
+    fn checksum_109() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_input_remaining"
+    fn checksum_110() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_next_write"
+    fn checksum_111() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_poll"
+    fn checksum_112() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_poll_retired"
+    fn checksum_113() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_publish"
+    fn checksum_114() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_recover_unprocessed"
+    fn checksum_115() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_recover_unsettled"
+    fn checksum_116() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_experimentalqos2session_start_connect"
+    fn checksum_117() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_clientoperation_poll"
+    fn checksum_118() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_clientoperation_wait"
+    fn checksum_119() -> u16 = "uniffi_mqtt_blood_facade_checksum_constructor_codecstream_new"
+    fn checksum_120() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_buffered_len"
+    fn checksum_121() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_clear"
+    fn checksum_122() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_feed"
+    fn checksum_123() -> u16 = "uniffi_mqtt_blood_facade_checksum_method_codecstream_next"
 }
 
 pub extern service UniffiBloodAsync {
@@ -4290,16 +4294,16 @@ pub extern service UniffiBloodAsync {
     fn wait_39(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_39"
     fn wait_44(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_44"
     fn wait_45(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_45"
-    fn wait_49(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_49"
     fn wait_50(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_50"
     fn wait_51(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_51"
-    fn wait_54(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_54"
+    fn wait_52(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_52"
     fn wait_55(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_55"
     fn wait_56(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_56"
     fn wait_57(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_57"
     fn wait_58(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_58"
     fn wait_59(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_59"
-    fn wait_116(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_116"
+    fn wait_61(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_61"
+    fn wait_118(future: u64) -> i8 = "uniffi_blood_wait_stem_mqtt_118"
 }
 
 priv fn discard_object_Broker(handle: u64) needs { UniffiFfi } {
@@ -5507,13 +5511,29 @@ pub fn f_Client_disconnect(receiver: Object_Client) needs { UniffiFfi, UniffiBlo
     }
 }
 
-pub fn f_Client_enable_message_queue(receiver: Object_Client, a0: u32) needs { UniffiFfi } fails { UniffiError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_46() != 12412 { fail UniffiError { code: -1 } }
+pub fn f_Client_dropped_messages(receiver: Object_Client) -> u64 needs { UniffiFfi } fails { UniffiError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_46() != 10972 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_46(handle_receiver, a0, mut status)
+    let value = UniffiFfi.call_46(handle_receiver, mut status)
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value
+}
+
+pub fn f_Client_enable_message_queue(receiver: Object_Client, a0: u32) needs { UniffiFfi } fails { UniffiError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_47() != 12412 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    UniffiFfi.call_47(handle_receiver, a0, mut status)
     if status.code != 0 {
         let code = status.code
         let free_status = empty_status()
@@ -5523,23 +5543,7 @@ pub fn f_Client_enable_message_queue(receiver: Object_Client, a0: u32) needs { U
 }
 
 pub fn f_Client_is_connected(receiver: Object_Client) -> bool needs { UniffiFfi } fails { UniffiError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_47() != 2202 { fail UniffiError { code: -1 } }
-    let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
-        fail error
-    } }
-    let status = empty_status()
-    let value = UniffiFfi.call_47(handle_receiver, mut status)
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-    value != 0
-}
-
-pub fn f_Client_last_disconnect_reason(receiver: Object_Client) -> Option<str> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_48() != 18840 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_48() != 2202 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
         fail error
     } }
@@ -5551,31 +5555,27 @@ pub fn f_Client_last_disconnect_reason(receiver: Object_Client) -> Option<str> n
         UniffiFfi.free(move status.error_buf, mut free_status)
         fail UniffiError { code }
     }
-    decode_optional_string(copy_owned(move value)?)?
+    value != 0
 }
 
-pub fn f_Client_next_enhanced_auth_request(receiver: Object_Client, a0: u32) -> Option<Record_ClientAuthRequest> needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_49() != 14474 { fail UniffiError { code: -1 } }
+pub fn f_Client_last_disconnect_reason(receiver: Object_Client) -> Option<str> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_49() != 18840 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
         fail error
     } }
-    let future = UniffiFfi.call_49(handle_receiver, a0)
-    if future == 0 { fail UniffiError { code: -2 } }
-    if UniffiBloodAsync.wait_49(future) != 0 { UniffiFfi.future_free_49(future); fail UniffiError { code: -3 } }
     let status = empty_status()
-    let value = UniffiFfi.future_complete_49(future, mut status)
-    UniffiFfi.future_free_49(future)
+    let value = UniffiFfi.call_49(handle_receiver, mut status)
     if status.code != 0 {
         let code = status.code
         let free_status = empty_status()
         UniffiFfi.free(move status.error_buf, mut free_status)
         fail UniffiError { code }
     }
-    decode_optional_record_ClientAuthRequest(copy_owned(move value)?)?
+    decode_optional_string(copy_owned(move value)?)?
 }
 
-pub fn f_Client_next_message(receiver: Object_Client, a0: u32) -> Option<Record_Message> needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_50() != 62365 { fail UniffiError { code: -1 } }
+pub fn f_Client_next_enhanced_auth_request(receiver: Object_Client, a0: u32) -> Option<Record_ClientAuthRequest> needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_50() != 14474 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
         fail error
     } }
@@ -5591,11 +5591,31 @@ pub fn f_Client_next_message(receiver: Object_Client, a0: u32) -> Option<Record_
         UniffiFfi.free(move status.error_buf, mut free_status)
         fail UniffiError { code }
     }
+    decode_optional_record_ClientAuthRequest(copy_owned(move value)?)?
+}
+
+pub fn f_Client_next_message(receiver: Object_Client, a0: u32) -> Option<Record_Message> needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_51() != 62365 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let future = UniffiFfi.call_51(handle_receiver, a0)
+    if future == 0 { fail UniffiError { code: -2 } }
+    if UniffiBloodAsync.wait_51(future) != 0 { UniffiFfi.future_free_51(future); fail UniffiError { code: -3 } }
+    let status = empty_status()
+    let value = UniffiFfi.future_complete_51(future, mut status)
+    UniffiFfi.future_free_51(future)
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
     decode_optional_record_Message(copy_owned(move value)?)?
 }
 
 pub fn f_Client_publish(receiver: Object_Client, a0: str, a1: Vec<u8>, a2: u8, a3: bool) needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_51() != 13281 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_52() != 13281 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let encoded_1 = encode_bytes(a1.view_of())?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
@@ -5610,12 +5630,12 @@ pub fn f_Client_publish(receiver: Object_Client, a0: str, a1: Vec<u8>, a2: u8, a
         discard_buffer(move buf_1)
         fail error
     } }
-    let future = UniffiFfi.call_51(handle_receiver, move buf_0, move buf_1, a2, if a3 { 1 } else { 0 })
+    let future = UniffiFfi.call_52(handle_receiver, move buf_0, move buf_1, a2, if a3 { 1 } else { 0 })
     if future == 0 { fail UniffiError { code: -2 } }
-    if UniffiBloodAsync.wait_51(future) != 0 { UniffiFfi.future_free_51(future); fail UniffiError { code: -3 } }
+    if UniffiBloodAsync.wait_52(future) != 0 { UniffiFfi.future_free_52(future); fail UniffiError { code: -3 } }
     let status = empty_status()
-    UniffiFfi.future_complete_51(future, mut status)
-    UniffiFfi.future_free_51(future)
+    UniffiFfi.future_complete_52(future, mut status)
+    UniffiFfi.future_free_52(future)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5629,7 +5649,7 @@ pub fn f_Client_publish(receiver: Object_Client, a0: str, a1: Vec<u8>, a2: u8, a
 }
 
 pub fn f_Client_resolve_enhanced_auth_request(receiver: Object_Client, a0: u64, a1: bool, a2: Option<Vec<u8>>) -> bool needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_52() != 10767 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_53() != 10767 { fail UniffiError { code: -1 } }
     let encoded_2 = encode_optional_bytes(a2)?
     let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
         fail error
@@ -5639,7 +5659,7 @@ pub fn f_Client_resolve_enhanced_auth_request(receiver: Object_Client, a0: u64, 
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_52(handle_receiver, a0, if a1 { 1 } else { 0 }, move buf_2, mut status)
+    let value = UniffiFfi.call_53(handle_receiver, a0, if a1 { 1 } else { 0 }, move buf_2, mut status)
     if status.code != 0 {
         let code = status.code
         let free_status = empty_status()
@@ -5650,7 +5670,7 @@ pub fn f_Client_resolve_enhanced_auth_request(receiver: Object_Client, a0: u64, 
 }
 
 pub fn f_Client_set_session_expiry_interval(receiver: Object_Client, a0: Option<u32>) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_53() != 60670 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_54() != 60670 { fail UniffiError { code: -1 } }
     let encoded_0 = encode_optional_u32(a0)?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -5660,7 +5680,7 @@ pub fn f_Client_set_session_expiry_interval(receiver: Object_Client, a0: Option<
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_53(handle_receiver, move buf_0, mut status)
+    UniffiFfi.call_54(handle_receiver, move buf_0, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5674,47 +5694,11 @@ pub fn f_Client_set_session_expiry_interval(receiver: Object_Client, a0: Option<
 }
 
 pub fn f_Client_start_connect(receiver: Object_Client) -> Object_ClientOperation needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_54() != 40678 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_55() != 40678 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
         fail error
     } }
-    let future = UniffiFfi.call_54(handle_receiver)
-    if future == 0 { fail UniffiError { code: -2 } }
-    if UniffiBloodAsync.wait_54(future) != 0 { UniffiFfi.future_free_54(future); fail UniffiError { code: -3 } }
-    let status = empty_status()
-    let value = UniffiFfi.future_complete_54(future, mut status)
-    UniffiFfi.future_free_54(future)
-    if status.code == 1 {
-        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
-        fail Error_FacadeError { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-    if value == 0 { fail UniffiError { code: -2 } }
-    Object_ClientOperation { handle: value }
-}
-
-pub fn f_Client_start_publish(receiver: Object_Client, a0: str, a1: Vec<u8>, a2: u8, a3: bool) -> Object_ClientOperation needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_55() != 56892 { fail UniffiError { code: -1 } }
-    let encoded_0 = std.bytes.of_str(a0)
-    let encoded_1 = encode_bytes(a1.view_of())?
-    let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
-        fail error
-    } }
-    let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
-        discard_buffer(move buf_0)
-        fail error
-    } }
-    let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
-        discard_buffer(move buf_0)
-        discard_buffer(move buf_1)
-        fail error
-    } }
-    let future = UniffiFfi.call_55(handle_receiver, move buf_0, move buf_1, a2, if a3 { 1 } else { 0 })
+    let future = UniffiFfi.call_55(handle_receiver)
     if future == 0 { fail UniffiError { code: -2 } }
     if UniffiBloodAsync.wait_55(future) != 0 { UniffiFfi.future_free_55(future); fail UniffiError { code: -3 } }
     let status = empty_status()
@@ -5734,17 +5718,23 @@ pub fn f_Client_start_publish(receiver: Object_Client, a0: str, a1: Vec<u8>, a2:
     Object_ClientOperation { handle: value }
 }
 
-pub fn f_Client_start_subscribe(receiver: Object_Client, a0: str, a1: u8) -> Object_ClientOperation needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_56() != 39695 { fail UniffiError { code: -1 } }
+pub fn f_Client_start_publish(receiver: Object_Client, a0: str, a1: Vec<u8>, a2: u8, a3: bool) -> Object_ClientOperation needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_56() != 56892 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
+    let encoded_1 = encode_bytes(a1.view_of())?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
+        fail error
+    } }
+    let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
+        discard_buffer(move buf_0)
         fail error
     } }
     let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
         discard_buffer(move buf_0)
+        discard_buffer(move buf_1)
         fail error
     } }
-    let future = UniffiFfi.call_56(handle_receiver, move buf_0, a1)
+    let future = UniffiFfi.call_56(handle_receiver, move buf_0, move buf_1, a2, if a3 { 1 } else { 0 })
     if future == 0 { fail UniffiError { code: -2 } }
     if UniffiBloodAsync.wait_56(future) != 0 { UniffiFfi.future_free_56(future); fail UniffiError { code: -3 } }
     let status = empty_status()
@@ -5764,8 +5754,8 @@ pub fn f_Client_start_subscribe(receiver: Object_Client, a0: str, a1: u8) -> Obj
     Object_ClientOperation { handle: value }
 }
 
-pub fn f_Client_start_unsubscribe(receiver: Object_Client, a0: str) -> Object_ClientOperation needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_57() != 58608 { fail UniffiError { code: -1 } }
+pub fn f_Client_start_subscribe(receiver: Object_Client, a0: str, a1: u8) -> Object_ClientOperation needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_57() != 39695 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -5774,7 +5764,7 @@ pub fn f_Client_start_unsubscribe(receiver: Object_Client, a0: str) -> Object_Cl
         discard_buffer(move buf_0)
         fail error
     } }
-    let future = UniffiFfi.call_57(handle_receiver, move buf_0)
+    let future = UniffiFfi.call_57(handle_receiver, move buf_0, a1)
     if future == 0 { fail UniffiError { code: -2 } }
     if UniffiBloodAsync.wait_57(future) != 0 { UniffiFfi.future_free_57(future); fail UniffiError { code: -3 } }
     let status = empty_status()
@@ -5794,8 +5784,8 @@ pub fn f_Client_start_unsubscribe(receiver: Object_Client, a0: str) -> Object_Cl
     Object_ClientOperation { handle: value }
 }
 
-pub fn f_Client_subscribe(receiver: Object_Client, a0: str, a1: u8) -> u8 needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_58() != 48033 { fail UniffiError { code: -1 } }
+pub fn f_Client_start_unsubscribe(receiver: Object_Client, a0: str) -> Object_ClientOperation needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_58() != 58608 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -5804,7 +5794,7 @@ pub fn f_Client_subscribe(receiver: Object_Client, a0: str, a1: u8) -> u8 needs 
         discard_buffer(move buf_0)
         fail error
     } }
-    let future = UniffiFfi.call_58(handle_receiver, move buf_0, a1)
+    let future = UniffiFfi.call_58(handle_receiver, move buf_0)
     if future == 0 { fail UniffiError { code: -2 } }
     if UniffiBloodAsync.wait_58(future) != 0 { UniffiFfi.future_free_58(future); fail UniffiError { code: -3 } }
     let status = empty_status()
@@ -5820,11 +5810,12 @@ pub fn f_Client_subscribe(receiver: Object_Client, a0: str, a1: u8) -> u8 needs 
         UniffiFfi.free(move status.error_buf, mut free_status)
         fail UniffiError { code }
     }
-    value
+    if value == 0 { fail UniffiError { code: -2 } }
+    Object_ClientOperation { handle: value }
 }
 
-pub fn f_Client_unsubscribe(receiver: Object_Client, a0: str) needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_59() != 4014 { fail UniffiError { code: -1 } }
+pub fn f_Client_subscribe(receiver: Object_Client, a0: str, a1: u8) -> u8 needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_59() != 48033 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -5833,12 +5824,57 @@ pub fn f_Client_unsubscribe(receiver: Object_Client, a0: str) needs { UniffiFfi,
         discard_buffer(move buf_0)
         fail error
     } }
-    let future = UniffiFfi.call_59(handle_receiver, move buf_0)
+    let future = UniffiFfi.call_59(handle_receiver, move buf_0, a1)
     if future == 0 { fail UniffiError { code: -2 } }
     if UniffiBloodAsync.wait_59(future) != 0 { UniffiFfi.future_free_59(future); fail UniffiError { code: -3 } }
     let status = empty_status()
-    UniffiFfi.future_complete_59(future, mut status)
+    let value = UniffiFfi.future_complete_59(future, mut status)
     UniffiFfi.future_free_59(future)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value
+}
+
+pub fn f_Client_take_dropped_messages(receiver: Object_Client) -> u64 needs { UniffiFfi } fails { UniffiError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_60() != 37936 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_60(handle_receiver, mut status)
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value
+}
+
+pub fn f_Client_unsubscribe(receiver: Object_Client, a0: str) needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_61() != 4014 { fail UniffiError { code: -1 } }
+    let encoded_0 = std.bytes.of_str(a0)
+    let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
+        fail error
+    } }
+    let handle_receiver = try { clone_handle_Client(receiver.handle)? } catch { error => {
+        discard_buffer(move buf_0)
+        fail error
+    } }
+    let future = UniffiFfi.call_61(handle_receiver, move buf_0)
+    if future == 0 { fail UniffiError { code: -2 } }
+    if UniffiBloodAsync.wait_61(future) != 0 { UniffiFfi.future_free_61(future); fail UniffiError { code: -3 } }
+    let status = empty_status()
+    UniffiFfi.future_complete_61(future, mut status)
+    UniffiFfi.future_free_61(future)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5852,13 +5888,13 @@ pub fn f_Client_unsubscribe(receiver: Object_Client, a0: str) needs { UniffiFfi,
 }
 
 pub fn f_BridgeClient_new(a0: Record_BridgeOptions) -> Object_BridgeClient needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_60() != 39654 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_62() != 39654 { fail UniffiError { code: -1 } }
     let encoded_0 = encode_record_BridgeOptions(a0)?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_60(move buf_0, mut status)
+    let value = UniffiFfi.call_62(move buf_0, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5874,13 +5910,13 @@ pub fn f_BridgeClient_new(a0: Record_BridgeOptions) -> Object_BridgeClient needs
 }
 
 pub fn f_BridgeClient_with_session_expiry(a0: Record_BridgeOptions, a1: u32) -> Object_BridgeClient needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_61() != 47578 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_63() != 47578 { fail UniffiError { code: -1 } }
     let encoded_0 = encode_record_BridgeOptions(a0)?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_61(move buf_0, a1, mut status)
+    let value = UniffiFfi.call_63(move buf_0, a1, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5896,12 +5932,12 @@ pub fn f_BridgeClient_with_session_expiry(a0: Record_BridgeOptions, a1: u32) -> 
 }
 
 pub fn f_BridgeClient_close(receiver: Object_BridgeClient) needs { UniffiFfi } fails { UniffiError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_62() != 27479 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_64() != 27479 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_62(handle_receiver, mut status)
+    UniffiFfi.call_64(handle_receiver, mut status)
     if status.code != 0 {
         let code = status.code
         let free_status = empty_status()
@@ -5911,12 +5947,12 @@ pub fn f_BridgeClient_close(receiver: Object_BridgeClient) needs { UniffiFfi } f
 }
 
 pub fn f_BridgeClient_complete_write(receiver: Object_BridgeClient, a0: u64, a1: u32, a2: bool) -> bool needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_63() != 2471 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_65() != 2471 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_63(handle_receiver, a0, a1, if a2 { 1 } else { 0 }, mut status)
+    let value = UniffiFfi.call_65(handle_receiver, a0, a1, if a2 { 1 } else { 0 }, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5931,7 +5967,7 @@ pub fn f_BridgeClient_complete_write(receiver: Object_BridgeClient, a0: u64, a1:
 }
 
 pub fn f_BridgeClient_feed_input(receiver: Object_BridgeClient, a0: Vec<u8>) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_64() != 55541 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_66() != 55541 { fail UniffiError { code: -1 } }
     let encoded_0 = encode_bytes(a0.view_of())?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -5941,7 +5977,7 @@ pub fn f_BridgeClient_feed_input(receiver: Object_BridgeClient, a0: Vec<u8>) -> 
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_64(handle_receiver, move buf_0, mut status)
+    let value = UniffiFfi.call_66(handle_receiver, move buf_0, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5956,12 +5992,12 @@ pub fn f_BridgeClient_feed_input(receiver: Object_BridgeClient, a0: Vec<u8>) -> 
 }
 
 pub fn f_BridgeClient_finish_input(receiver: Object_BridgeClient) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_65() != 47135 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_67() != 47135 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_65(handle_receiver, mut status)
+    UniffiFfi.call_67(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5975,12 +6011,12 @@ pub fn f_BridgeClient_finish_input(receiver: Object_BridgeClient) needs { Uniffi
 }
 
 pub fn f_BridgeClient_input_remaining(receiver: Object_BridgeClient) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_66() != 42814 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_68() != 42814 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_66(handle_receiver, mut status)
+    let value = UniffiFfi.call_68(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -5995,12 +6031,12 @@ pub fn f_BridgeClient_input_remaining(receiver: Object_BridgeClient) -> u32 need
 }
 
 pub fn f_BridgeClient_poll_result(receiver: Object_BridgeClient) -> Option<Enum_BridgeResult> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_67() != 42369 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_69() != 42369 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_67(handle_receiver, mut status)
+    let value = UniffiFfi.call_69(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6015,12 +6051,12 @@ pub fn f_BridgeClient_poll_result(receiver: Object_BridgeClient) -> Option<Enum_
 }
 
 pub fn f_BridgeClient_start_connect(receiver: Object_BridgeClient) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_68() != 4830 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_70() != 4830 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_68(handle_receiver, mut status)
+    UniffiFfi.call_70(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6034,12 +6070,12 @@ pub fn f_BridgeClient_start_connect(receiver: Object_BridgeClient) needs { Uniff
 }
 
 pub fn f_BridgeClient_start_disconnect(receiver: Object_BridgeClient) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_69() != 7595 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_71() != 7595 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_69(handle_receiver, mut status)
+    UniffiFfi.call_71(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6053,12 +6089,12 @@ pub fn f_BridgeClient_start_disconnect(receiver: Object_BridgeClient) needs { Un
 }
 
 pub fn f_BridgeClient_start_poll(receiver: Object_BridgeClient, a0: u32) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_70() != 27588 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_72() != 27588 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_70(handle_receiver, a0, mut status)
+    UniffiFfi.call_72(handle_receiver, a0, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6072,7 +6108,7 @@ pub fn f_BridgeClient_start_poll(receiver: Object_BridgeClient, a0: u32) needs {
 }
 
 pub fn f_BridgeClient_start_publish(receiver: Object_BridgeClient, a0: str, a1: Vec<u8>, a2: u8, a3: bool) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_71() != 29510 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_73() != 29510 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let encoded_1 = encode_bytes(a1.view_of())?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
@@ -6088,7 +6124,7 @@ pub fn f_BridgeClient_start_publish(receiver: Object_BridgeClient, a0: str, a1: 
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_71(handle_receiver, move buf_0, move buf_1, a2, if a3 { 1 } else { 0 }, mut status)
+    UniffiFfi.call_73(handle_receiver, move buf_0, move buf_1, a2, if a3 { 1 } else { 0 }, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6102,7 +6138,7 @@ pub fn f_BridgeClient_start_publish(receiver: Object_BridgeClient, a0: str, a1: 
 }
 
 pub fn f_BridgeClient_start_subscribe(receiver: Object_BridgeClient, a0: str, a1: u8) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_72() != 8756 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_74() != 8756 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -6112,7 +6148,7 @@ pub fn f_BridgeClient_start_subscribe(receiver: Object_BridgeClient, a0: str, a1
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_72(handle_receiver, move buf_0, a1, mut status)
+    UniffiFfi.call_74(handle_receiver, move buf_0, a1, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6126,7 +6162,7 @@ pub fn f_BridgeClient_start_subscribe(receiver: Object_BridgeClient, a0: str, a1
 }
 
 pub fn f_BridgeClient_start_unsubscribe(receiver: Object_BridgeClient, a0: str) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_73() != 35387 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_75() != 35387 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -6136,7 +6172,7 @@ pub fn f_BridgeClient_start_unsubscribe(receiver: Object_BridgeClient, a0: str) 
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_73(handle_receiver, move buf_0, mut status)
+    UniffiFfi.call_75(handle_receiver, move buf_0, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6150,12 +6186,12 @@ pub fn f_BridgeClient_start_unsubscribe(receiver: Object_BridgeClient, a0: str) 
 }
 
 pub fn f_BridgeClient_take_write(receiver: Object_BridgeClient) -> Option<Record_BridgeWrite> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_74() != 40731 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_76() != 40731 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_BridgeClient(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_74(handle_receiver, mut status)
+    let value = UniffiFfi.call_76(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6170,7 +6206,7 @@ pub fn f_BridgeClient_take_write(receiver: Object_BridgeClient) -> Option<Record
 }
 
 pub fn f_DurableQos2Export_open(a0: str, a1: Record_DurableQos2Config, a2: bool, a3: bool) -> Object_DurableQos2Export needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_75() != 33890 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_77() != 33890 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let encoded_1 = encode_record_DurableQos2Config(a1)?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
@@ -6181,7 +6217,7 @@ pub fn f_DurableQos2Export_open(a0: str, a1: Record_DurableQos2Config, a2: bool,
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_75(move buf_0, move buf_1, if a2 { 1 } else { 0 }, if a3 { 1 } else { 0 }, mut status)
+    let value = UniffiFfi.call_77(move buf_0, move buf_1, if a2 { 1 } else { 0 }, if a3 { 1 } else { 0 }, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6197,12 +6233,12 @@ pub fn f_DurableQos2Export_open(a0: str, a1: Record_DurableQos2Config, a2: bool,
 }
 
 pub fn f_DurableQos2Export_close(receiver: Object_DurableQos2Export) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_76() != 20260 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_78() != 20260 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Export(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_76(handle_receiver, mut status)
+    UniffiFfi.call_78(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6216,12 +6252,12 @@ pub fn f_DurableQos2Export_close(receiver: Object_DurableQos2Export) needs { Uni
 }
 
 pub fn f_DurableQos2Export_snapshot(receiver: Object_DurableQos2Export) -> Record_DurableQos2Snapshot needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_77() != 21520 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_79() != 21520 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Export(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_77(handle_receiver, mut status)
+    let value = UniffiFfi.call_79(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6236,7 +6272,7 @@ pub fn f_DurableQos2Export_snapshot(receiver: Object_DurableQos2Export) -> Recor
 }
 
 pub fn f_DurableQos2Session_create_new(a0: str, a1: Record_DurableQos2Config) -> Object_DurableQos2Session needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_78() != 58146 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_80() != 58146 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let encoded_1 = encode_record_DurableQos2Config(a1)?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
@@ -6247,7 +6283,7 @@ pub fn f_DurableQos2Session_create_new(a0: str, a1: Record_DurableQos2Config) ->
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_78(move buf_0, move buf_1, mut status)
+    let value = UniffiFfi.call_80(move buf_0, move buf_1, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6263,7 +6299,7 @@ pub fn f_DurableQos2Session_create_new(a0: str, a1: Record_DurableQos2Config) ->
 }
 
 pub fn f_DurableQos2Session_recover_existing(a0: str, a1: Record_DurableQos2Config, a2: bool, a3: bool) -> Object_DurableQos2Session needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_79() != 45171 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_81() != 45171 { fail UniffiError { code: -1 } }
     let encoded_0 = std.bytes.of_str(a0)
     let encoded_1 = encode_record_DurableQos2Config(a1)?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
@@ -6274,7 +6310,7 @@ pub fn f_DurableQos2Session_recover_existing(a0: str, a1: Record_DurableQos2Conf
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_79(move buf_0, move buf_1, if a2 { 1 } else { 0 }, if a3 { 1 } else { 0 }, mut status)
+    let value = UniffiFfi.call_81(move buf_0, move buf_1, if a2 { 1 } else { 0 }, if a3 { 1 } else { 0 }, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6290,45 +6326,7 @@ pub fn f_DurableQos2Session_recover_existing(a0: str, a1: Record_DurableQos2Conf
 }
 
 pub fn f_DurableQos2Session_abandon_operation(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_80() != 27377 { fail UniffiError { code: -1 } }
-    let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
-        fail error
-    } }
-    let status = empty_status()
-    UniffiFfi.call_80(handle_receiver, a0, mut status)
-    if status.code == 1 {
-        let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
-        fail Error_DurableQos2Error { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-}
-
-pub fn f_DurableQos2Session_acknowledge_delivery(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_81() != 63223 { fail UniffiError { code: -1 } }
-    let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
-        fail error
-    } }
-    let status = empty_status()
-    UniffiFfi.call_81(handle_receiver, a0, mut status)
-    if status.code == 1 {
-        let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
-        fail Error_DurableQos2Error { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-}
-
-pub fn f_DurableQos2Session_acknowledge_outcome(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_82() != 35565 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_82() != 27377 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
@@ -6346,8 +6344,8 @@ pub fn f_DurableQos2Session_acknowledge_outcome(receiver: Object_DurableQos2Sess
     }
 }
 
-pub fn f_DurableQos2Session_acknowledge_retired(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_83() != 5922 { fail UniffiError { code: -1 } }
+pub fn f_DurableQos2Session_acknowledge_delivery(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_83() != 63223 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
@@ -6365,13 +6363,51 @@ pub fn f_DurableQos2Session_acknowledge_retired(receiver: Object_DurableQos2Sess
     }
 }
 
-pub fn f_DurableQos2Session_acknowledge_uncertain_input(receiver: Object_DurableQos2Session) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_84() != 34715 { fail UniffiError { code: -1 } }
+pub fn f_DurableQos2Session_acknowledge_outcome(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_84() != 35565 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_84(handle_receiver, mut status)
+    UniffiFfi.call_84(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
+        fail Error_DurableQos2Error { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+}
+
+pub fn f_DurableQos2Session_acknowledge_retired(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_85() != 5922 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    UniffiFfi.call_85(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
+        fail Error_DurableQos2Error { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+}
+
+pub fn f_DurableQos2Session_acknowledge_uncertain_input(receiver: Object_DurableQos2Session) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_86() != 34715 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    UniffiFfi.call_86(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6385,12 +6421,12 @@ pub fn f_DurableQos2Session_acknowledge_uncertain_input(receiver: Object_Durable
 }
 
 pub fn f_DurableQos2Session_begin_read(receiver: Object_DurableQos2Session, a0: u64) -> u64 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_85() != 54274 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_87() != 54274 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_85(handle_receiver, a0, mut status)
+    let value = UniffiFfi.call_87(handle_receiver, a0, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6405,12 +6441,12 @@ pub fn f_DurableQos2Session_begin_read(receiver: Object_DurableQos2Session, a0: 
 }
 
 pub fn f_DurableQos2Session_begin_retirement(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_86() != 62704 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_88() != 62704 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_86(handle_receiver, a0, mut status)
+    UniffiFfi.call_88(handle_receiver, a0, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6424,12 +6460,12 @@ pub fn f_DurableQos2Session_begin_retirement(receiver: Object_DurableQos2Session
 }
 
 pub fn f_DurableQos2Session_close(receiver: Object_DurableQos2Session) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_87() != 33391 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_89() != 33391 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_87(handle_receiver, mut status)
+    UniffiFfi.call_89(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6443,7 +6479,7 @@ pub fn f_DurableQos2Session_close(receiver: Object_DurableQos2Session) needs { U
 }
 
 pub fn f_DurableQos2Session_complete_read(receiver: Object_DurableQos2Session, a0: u64, a1: u64, a2: Vec<u8>) -> bool needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_88() != 4671 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_90() != 4671 { fail UniffiError { code: -1 } }
     let encoded_2 = encode_bytes(a2.view_of())?
     let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
         fail error
@@ -6453,7 +6489,7 @@ pub fn f_DurableQos2Session_complete_read(receiver: Object_DurableQos2Session, a
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_88(handle_receiver, a0, a1, move buf_2, mut status)
+    let value = UniffiFfi.call_90(handle_receiver, a0, a1, move buf_2, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6468,12 +6504,12 @@ pub fn f_DurableQos2Session_complete_read(receiver: Object_DurableQos2Session, a
 }
 
 pub fn f_DurableQos2Session_complete_write(receiver: Object_DurableQos2Session, a0: u64, a1: u64, a2: bool) -> bool needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_89() != 49599 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_91() != 49599 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_89(handle_receiver, a0, a1, if a2 { 1 } else { 0 }, mut status)
+    let value = UniffiFfi.call_91(handle_receiver, a0, a1, if a2 { 1 } else { 0 }, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6488,12 +6524,12 @@ pub fn f_DurableQos2Session_complete_write(receiver: Object_DurableQos2Session, 
 }
 
 pub fn f_DurableQos2Session_fence_session(receiver: Object_DurableQos2Session) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_90() != 31680 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_92() != 31680 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_90(handle_receiver, mut status)
+    UniffiFfi.call_92(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6507,47 +6543,7 @@ pub fn f_DurableQos2Session_fence_session(receiver: Object_DurableQos2Session) n
 }
 
 pub fn f_DurableQos2Session_input_remaining(receiver: Object_DurableQos2Session, a0: u64) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_91() != 30357 { fail UniffiError { code: -1 } }
-    let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
-        fail error
-    } }
-    let status = empty_status()
-    let value = UniffiFfi.call_91(handle_receiver, a0, mut status)
-    if status.code == 1 {
-        let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
-        fail Error_DurableQos2Error { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-    value
-}
-
-pub fn f_DurableQos2Session_next_write(receiver: Object_DurableQos2Session, a0: u64) -> Option<Record_DurableQos2Write> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_92() != 14587 { fail UniffiError { code: -1 } }
-    let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
-        fail error
-    } }
-    let status = empty_status()
-    let value = UniffiFfi.call_92(handle_receiver, a0, mut status)
-    if status.code == 1 {
-        let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
-        fail Error_DurableQos2Error { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-    decode_optional_record_DurableQos2Write(copy_owned(move value)?)?
-}
-
-pub fn f_DurableQos2Session_poll(receiver: Object_DurableQos2Session, a0: u64) -> Option<Enum_DurableQos2Event> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_93() != 18706 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_93() != 30357 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
@@ -6563,11 +6559,51 @@ pub fn f_DurableQos2Session_poll(receiver: Object_DurableQos2Session, a0: u64) -
         UniffiFfi.free(move status.error_buf, mut free_status)
         fail UniffiError { code }
     }
+    value
+}
+
+pub fn f_DurableQos2Session_next_write(receiver: Object_DurableQos2Session, a0: u64) -> Option<Record_DurableQos2Write> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_94() != 14587 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_94(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
+        fail Error_DurableQos2Error { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_optional_record_DurableQos2Write(copy_owned(move value)?)?
+}
+
+pub fn f_DurableQos2Session_poll(receiver: Object_DurableQos2Session, a0: u64) -> Option<Enum_DurableQos2Event> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_95() != 18706 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_95(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
+        fail Error_DurableQos2Error { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
     decode_optional_enum_DurableQos2Event(copy_owned(move value)?)?
 }
 
 pub fn f_DurableQos2Session_publish(receiver: Object_DurableQos2Session, a0: u64, a1: u64, a2: str, a3: Vec<u8>) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_94() != 53778 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_96() != 53778 { fail UniffiError { code: -1 } }
     let encoded_2 = std.bytes.of_str(a2)
     let encoded_3 = encode_bytes(a3.view_of())?
     let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
@@ -6583,7 +6619,7 @@ pub fn f_DurableQos2Session_publish(receiver: Object_DurableQos2Session, a0: u64
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_94(handle_receiver, a0, a1, move buf_2, move buf_3, mut status)
+    UniffiFfi.call_96(handle_receiver, a0, a1, move buf_2, move buf_3, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6597,12 +6633,12 @@ pub fn f_DurableQos2Session_publish(receiver: Object_DurableQos2Session, a0: u64
 }
 
 pub fn f_DurableQos2Session_recover_held(receiver: Object_DurableQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_95() != 54810 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_97() != 54810 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_95(handle_receiver, a0, mut status)
+    UniffiFfi.call_97(handle_receiver, a0, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6616,12 +6652,12 @@ pub fn f_DurableQos2Session_recover_held(receiver: Object_DurableQos2Session, a0
 }
 
 pub fn f_DurableQos2Session_reset_uncertain(receiver: Object_DurableQos2Session) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_96() != 60202 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_98() != 60202 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_96(handle_receiver, mut status)
+    UniffiFfi.call_98(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6635,12 +6671,12 @@ pub fn f_DurableQos2Session_reset_uncertain(receiver: Object_DurableQos2Session)
 }
 
 pub fn f_DurableQos2Session_snapshot(receiver: Object_DurableQos2Session) -> Record_DurableQos2Snapshot needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_97() != 44909 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_99() != 44909 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_DurableQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_97(handle_receiver, mut status)
+    let value = UniffiFfi.call_99(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6655,7 +6691,7 @@ pub fn f_DurableQos2Session_snapshot(receiver: Object_DurableQos2Session) -> Rec
 }
 
 pub fn f_DurableQos2Session_start_connect(receiver: Object_DurableQos2Session, a0: bool, a1: Option<u32>) -> Record_DurableQos2ConnectWrite needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_DurableQos2Error } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_98() != 51715 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_100() != 51715 { fail UniffiError { code: -1 } }
     let encoded_1 = encode_optional_u32(a1)?
     let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
         fail error
@@ -6665,7 +6701,7 @@ pub fn f_DurableQos2Session_start_connect(receiver: Object_DurableQos2Session, a
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_98(handle_receiver, if a0 { 1 } else { 0 }, move buf_1, mut status)
+    let value = UniffiFfi.call_100(handle_receiver, if a0 { 1 } else { 0 }, move buf_1, mut status)
     if status.code == 1 {
         let error = decode_enum_DurableQos2Error(copy_owned(move status.error_buf)?)?
         fail Error_DurableQos2Error { value: error }
@@ -6680,9 +6716,9 @@ pub fn f_DurableQos2Session_start_connect(receiver: Object_DurableQos2Session, a
 }
 
 pub fn f_ExperimentalQos2Session_new(a0: bool, a1: u32, a2: u32) -> Object_ExperimentalQos2Session needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_99() != 40481 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_101() != 40481 { fail UniffiError { code: -1 } }
     let status = empty_status()
-    let value = UniffiFfi.call_99(if a0 { 1 } else { 0 }, a1, a2, mut status)
+    let value = UniffiFfi.call_101(if a0 { 1 } else { 0 }, a1, a2, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6698,12 +6734,12 @@ pub fn f_ExperimentalQos2Session_new(a0: bool, a1: u32, a2: u32) -> Object_Exper
 }
 
 pub fn f_ExperimentalQos2Session_acknowledge_retired(receiver: Object_ExperimentalQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_100() != 1759 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_102() != 1759 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_100(handle_receiver, a0, mut status)
+    UniffiFfi.call_102(handle_receiver, a0, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6717,7 +6753,7 @@ pub fn f_ExperimentalQos2Session_acknowledge_retired(receiver: Object_Experiment
 }
 
 pub fn f_ExperimentalQos2Session_attach(receiver: Object_ExperimentalQos2Session, a0: bool, a1: Option<u32>) -> u64 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_101() != 32814 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_103() != 32814 { fail UniffiError { code: -1 } }
     let encoded_1 = encode_optional_u32(a1)?
     let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
         fail error
@@ -6727,7 +6763,7 @@ pub fn f_ExperimentalQos2Session_attach(receiver: Object_ExperimentalQos2Session
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_101(handle_receiver, if a0 { 1 } else { 0 }, move buf_1, mut status)
+    let value = UniffiFfi.call_103(handle_receiver, if a0 { 1 } else { 0 }, move buf_1, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6742,12 +6778,12 @@ pub fn f_ExperimentalQos2Session_attach(receiver: Object_ExperimentalQos2Session
 }
 
 pub fn f_ExperimentalQos2Session_begin_read(receiver: Object_ExperimentalQos2Session, a0: u64) -> u64 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_102() != 50368 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_104() != 50368 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_102(handle_receiver, a0, mut status)
+    let value = UniffiFfi.call_104(handle_receiver, a0, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6762,12 +6798,12 @@ pub fn f_ExperimentalQos2Session_begin_read(receiver: Object_ExperimentalQos2Ses
 }
 
 pub fn f_ExperimentalQos2Session_begin_retirement(receiver: Object_ExperimentalQos2Session, a0: u64) needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_103() != 60746 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_105() != 60746 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    UniffiFfi.call_103(handle_receiver, a0, mut status)
+    UniffiFfi.call_105(handle_receiver, a0, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6781,7 +6817,7 @@ pub fn f_ExperimentalQos2Session_begin_retirement(receiver: Object_ExperimentalQ
 }
 
 pub fn f_ExperimentalQos2Session_complete_read(receiver: Object_ExperimentalQos2Session, a0: u64, a1: u64, a2: Vec<u8>) -> bool needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_104() != 50010 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_106() != 50010 { fail UniffiError { code: -1 } }
     let encoded_2 = encode_bytes(a2.view_of())?
     let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
         fail error
@@ -6791,7 +6827,7 @@ pub fn f_ExperimentalQos2Session_complete_read(receiver: Object_ExperimentalQos2
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_104(handle_receiver, a0, a1, move buf_2, mut status)
+    let value = UniffiFfi.call_106(handle_receiver, a0, a1, move buf_2, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6806,12 +6842,12 @@ pub fn f_ExperimentalQos2Session_complete_read(receiver: Object_ExperimentalQos2
 }
 
 pub fn f_ExperimentalQos2Session_complete_write(receiver: Object_ExperimentalQos2Session, a0: u64, a1: u64, a2: bool) -> bool needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_105() != 1371 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_107() != 1371 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_105(handle_receiver, a0, a1, if a2 { 1 } else { 0 }, mut status)
+    let value = UniffiFfi.call_107(handle_receiver, a0, a1, if a2 { 1 } else { 0 }, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6826,12 +6862,12 @@ pub fn f_ExperimentalQos2Session_complete_write(receiver: Object_ExperimentalQos
 }
 
 pub fn f_ExperimentalQos2Session_discard_uncertain(receiver: Object_ExperimentalQos2Session) -> Vec<Record_ForeignQos2Discarded> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_106() != 2913 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_108() != 2913 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_106(handle_receiver, mut status)
+    let value = UniffiFfi.call_108(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6846,47 +6882,7 @@ pub fn f_ExperimentalQos2Session_discard_uncertain(receiver: Object_Experimental
 }
 
 pub fn f_ExperimentalQos2Session_input_remaining(receiver: Object_ExperimentalQos2Session, a0: u64) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_107() != 52887 { fail UniffiError { code: -1 } }
-    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
-        fail error
-    } }
-    let status = empty_status()
-    let value = UniffiFfi.call_107(handle_receiver, a0, mut status)
-    if status.code == 1 {
-        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
-        fail Error_FacadeError { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-    value
-}
-
-pub fn f_ExperimentalQos2Session_next_write(receiver: Object_ExperimentalQos2Session, a0: u64) -> Option<Record_ForeignQos2Write> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_108() != 17240 { fail UniffiError { code: -1 } }
-    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
-        fail error
-    } }
-    let status = empty_status()
-    let value = UniffiFfi.call_108(handle_receiver, a0, mut status)
-    if status.code == 1 {
-        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
-        fail Error_FacadeError { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-    decode_optional_record_ForeignQos2Write(copy_owned(move value)?)?
-}
-
-pub fn f_ExperimentalQos2Session_poll(receiver: Object_ExperimentalQos2Session, a0: u64) -> Option<Enum_ForeignQos2Event> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_109() != 55894 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_109() != 52887 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
@@ -6902,62 +6898,51 @@ pub fn f_ExperimentalQos2Session_poll(receiver: Object_ExperimentalQos2Session, 
         UniffiFfi.free(move status.error_buf, mut free_status)
         fail UniffiError { code }
     }
+    value
+}
+
+pub fn f_ExperimentalQos2Session_next_write(receiver: Object_ExperimentalQos2Session, a0: u64) -> Option<Record_ForeignQos2Write> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_110() != 17240 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_110(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_optional_record_ForeignQos2Write(copy_owned(move value)?)?
+}
+
+pub fn f_ExperimentalQos2Session_poll(receiver: Object_ExperimentalQos2Session, a0: u64) -> Option<Enum_ForeignQos2Event> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_111() != 55894 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_111(handle_receiver, a0, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
     decode_optional_enum_ForeignQos2Event(copy_owned(move value)?)?
 }
 
 pub fn f_ExperimentalQos2Session_poll_retired(receiver: Object_ExperimentalQos2Session) -> Option<Enum_ForeignQos2Event> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_110() != 49938 { fail UniffiError { code: -1 } }
-    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
-        fail error
-    } }
-    let status = empty_status()
-    let value = UniffiFfi.call_110(handle_receiver, mut status)
-    if status.code == 1 {
-        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
-        fail Error_FacadeError { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-    decode_optional_enum_ForeignQos2Event(copy_owned(move value)?)?
-}
-
-pub fn f_ExperimentalQos2Session_publish(receiver: Object_ExperimentalQos2Session, a0: u64, a1: str, a2: Vec<u8>) -> u64 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_111() != 11309 { fail UniffiError { code: -1 } }
-    let encoded_1 = std.bytes.of_str(a1)
-    let encoded_2 = encode_bytes(a2.view_of())?
-    let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
-        fail error
-    } }
-    let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
-        discard_buffer(move buf_1)
-        fail error
-    } }
-    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
-        discard_buffer(move buf_1)
-        discard_buffer(move buf_2)
-        fail error
-    } }
-    let status = empty_status()
-    let value = UniffiFfi.call_111(handle_receiver, a0, move buf_1, move buf_2, mut status)
-    if status.code == 1 {
-        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
-        fail Error_FacadeError { value: error }
-    }
-    if status.code != 0 {
-        let code = status.code
-        let free_status = empty_status()
-        UniffiFfi.free(move status.error_buf, mut free_status)
-        fail UniffiError { code }
-    }
-    value
-}
-
-pub fn f_ExperimentalQos2Session_recover_unprocessed(receiver: Object_ExperimentalQos2Session) -> Option<Enum_ForeignQos2Unprocessed> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_112() != 59759 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_112() != 49938 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
@@ -6973,16 +6958,67 @@ pub fn f_ExperimentalQos2Session_recover_unprocessed(receiver: Object_Experiment
         UniffiFfi.free(move status.error_buf, mut free_status)
         fail UniffiError { code }
     }
-    decode_optional_enum_ForeignQos2Unprocessed(copy_owned(move value)?)?
+    decode_optional_enum_ForeignQos2Event(copy_owned(move value)?)?
 }
 
-pub fn f_ExperimentalQos2Session_recover_unsettled(receiver: Object_ExperimentalQos2Session) -> Option<Record_ForeignQos2Unsettled> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_113() != 56649 { fail UniffiError { code: -1 } }
+pub fn f_ExperimentalQos2Session_publish(receiver: Object_ExperimentalQos2Session, a0: u64, a1: str, a2: Vec<u8>) -> u64 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_113() != 11309 { fail UniffiError { code: -1 } }
+    let encoded_1 = std.bytes.of_str(a1)
+    let encoded_2 = encode_bytes(a2.view_of())?
+    let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
+        fail error
+    } }
+    let buf_2 = try { lower_owned(encoded_2.view_of())? } catch { error => {
+        discard_buffer(move buf_1)
+        fail error
+    } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        discard_buffer(move buf_1)
+        discard_buffer(move buf_2)
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_113(handle_receiver, a0, move buf_1, move buf_2, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    value
+}
+
+pub fn f_ExperimentalQos2Session_recover_unprocessed(receiver: Object_ExperimentalQos2Session) -> Option<Enum_ForeignQos2Unprocessed> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_114() != 59759 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_113(handle_receiver, mut status)
+    let value = UniffiFfi.call_114(handle_receiver, mut status)
+    if status.code == 1 {
+        let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
+        fail Error_FacadeError { value: error }
+    }
+    if status.code != 0 {
+        let code = status.code
+        let free_status = empty_status()
+        UniffiFfi.free(move status.error_buf, mut free_status)
+        fail UniffiError { code }
+    }
+    decode_optional_enum_ForeignQos2Unprocessed(copy_owned(move value)?)?
+}
+
+pub fn f_ExperimentalQos2Session_recover_unsettled(receiver: Object_ExperimentalQos2Session) -> Option<Record_ForeignQos2Unsettled> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_115() != 56649 { fail UniffiError { code: -1 } }
+    let handle_receiver = try { clone_handle_ExperimentalQos2Session(receiver.handle)? } catch { error => {
+        fail error
+    } }
+    let status = empty_status()
+    let value = UniffiFfi.call_115(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -6997,7 +7033,7 @@ pub fn f_ExperimentalQos2Session_recover_unsettled(receiver: Object_Experimental
 }
 
 pub fn f_ExperimentalQos2Session_start_connect(receiver: Object_ExperimentalQos2Session, a0: u64, a1: str, a2: str) -> Record_ForeignQos2Write needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_114() != 48877 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_116() != 48877 { fail UniffiError { code: -1 } }
     let encoded_1 = std.bytes.of_str(a1)
     let encoded_2 = std.bytes.of_str(a2)
     let buf_1 = try { lower_owned(encoded_1.view_of())? } catch { error => {
@@ -7013,7 +7049,7 @@ pub fn f_ExperimentalQos2Session_start_connect(receiver: Object_ExperimentalQos2
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_114(handle_receiver, a0, move buf_1, move buf_2, mut status)
+    let value = UniffiFfi.call_116(handle_receiver, a0, move buf_1, move buf_2, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -7028,12 +7064,12 @@ pub fn f_ExperimentalQos2Session_start_connect(receiver: Object_ExperimentalQos2
 }
 
 pub fn f_ClientOperation_poll(receiver: Object_ClientOperation) -> Option<Enum_OperationResult> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_115() != 22246 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_117() != 22246 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ClientOperation(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_115(handle_receiver, mut status)
+    let value = UniffiFfi.call_117(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -7048,16 +7084,16 @@ pub fn f_ClientOperation_poll(receiver: Object_ClientOperation) -> Option<Enum_O
 }
 
 pub fn f_ClientOperation_wait(receiver: Object_ClientOperation, a0: u32) -> Option<Enum_OperationResult> needs { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } fails { UniffiError, Error_FacadeError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_116() != 56213 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_118() != 56213 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_ClientOperation(receiver.handle)? } catch { error => {
         fail error
     } }
-    let future = UniffiFfi.call_116(handle_receiver, a0)
+    let future = UniffiFfi.call_118(handle_receiver, a0)
     if future == 0 { fail UniffiError { code: -2 } }
-    if UniffiBloodAsync.wait_116(future) != 0 { UniffiFfi.future_free_116(future); fail UniffiError { code: -3 } }
+    if UniffiBloodAsync.wait_118(future) != 0 { UniffiFfi.future_free_118(future); fail UniffiError { code: -3 } }
     let status = empty_status()
-    let value = UniffiFfi.future_complete_116(future, mut status)
-    UniffiFfi.future_free_116(future)
+    let value = UniffiFfi.future_complete_118(future, mut status)
+    UniffiFfi.future_free_118(future)
     if status.code == 1 {
         let error = decode_enum_FacadeError(copy_owned(move status.error_buf)?)?
         fail Error_FacadeError { value: error }
@@ -7072,9 +7108,9 @@ pub fn f_ClientOperation_wait(receiver: Object_ClientOperation, a0: u32) -> Opti
 }
 
 pub fn f_CodecStream_new(a0: u32, a1: u32) -> Object_CodecStream needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_117() != 51757 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_119() != 51757 { fail UniffiError { code: -1 } }
     let status = empty_status()
-    let value = UniffiFfi.call_117(a0, a1, mut status)
+    let value = UniffiFfi.call_119(a0, a1, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
@@ -7090,12 +7126,12 @@ pub fn f_CodecStream_new(a0: u32, a1: u32) -> Object_CodecStream needs { UniffiF
 }
 
 pub fn f_CodecStream_buffered_len(receiver: Object_CodecStream) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_118() != 17994 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_120() != 17994 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_CodecStream(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_118(handle_receiver, mut status)
+    let value = UniffiFfi.call_120(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
@@ -7110,12 +7146,12 @@ pub fn f_CodecStream_buffered_len(receiver: Object_CodecStream) -> u32 needs { U
 }
 
 pub fn f_CodecStream_clear(receiver: Object_CodecStream) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_119() != 4594 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_121() != 4594 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_CodecStream(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_119(handle_receiver, mut status)
+    let value = UniffiFfi.call_121(handle_receiver, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
@@ -7130,7 +7166,7 @@ pub fn f_CodecStream_clear(receiver: Object_CodecStream) -> u32 needs { UniffiFf
 }
 
 pub fn f_CodecStream_feed(receiver: Object_CodecStream, a0: Vec<u8>) -> u32 needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_120() != 49278 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_122() != 49278 { fail UniffiError { code: -1 } }
     let encoded_0 = encode_bytes(a0.view_of())?
     let buf_0 = try { lower_owned(encoded_0.view_of())? } catch { error => {
         fail error
@@ -7140,7 +7176,7 @@ pub fn f_CodecStream_feed(receiver: Object_CodecStream, a0: Vec<u8>) -> u32 need
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_120(handle_receiver, move buf_0, mut status)
+    let value = UniffiFfi.call_122(handle_receiver, move buf_0, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }
@@ -7155,12 +7191,12 @@ pub fn f_CodecStream_feed(receiver: Object_CodecStream, a0: Vec<u8>) -> u32 need
 }
 
 pub fn f_CodecStream_next(receiver: Object_CodecStream, a0: bool) -> Option<Record_DecodedPacket> needs { UniffiFfi, UniffiBloodCopy } fails { UniffiError, Error_CodecError } {
-    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_121() != 55866 { fail UniffiError { code: -1 } }
+    if std.mem.size_of<std.ffi.Ptr<u8>>() != 8 || UniffiFfi.contract() != 33 || UniffiFfi.checksum_123() != 55866 { fail UniffiError { code: -1 } }
     let handle_receiver = try { clone_handle_CodecStream(receiver.handle)? } catch { error => {
         fail error
     } }
     let status = empty_status()
-    let value = UniffiFfi.call_121(handle_receiver, if a0 { 1 } else { 0 }, mut status)
+    let value = UniffiFfi.call_123(handle_receiver, if a0 { 1 } else { 0 }, mut status)
     if status.code == 1 {
         let error = decode_enum_CodecError(copy_owned(move status.error_buf)?)?
         fail Error_CodecError { value: error }

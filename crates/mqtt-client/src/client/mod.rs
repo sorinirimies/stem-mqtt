@@ -410,6 +410,29 @@ impl MqttClient {
             .await
     }
 
+    /// Incoming messages the pull queue has discarded without delivering
+    /// them, since this client was created or
+    /// [`take_dropped_messages`](Self::take_dropped_messages) was last called.
+    ///
+    /// Counts both kinds of pull-queue loss: the oldest message displaced when
+    /// [`enable_message_queue`](Self::enable_message_queue)'s capacity is full,
+    /// and messages removed by a later `enable_message_queue` that shrinks the
+    /// capacity or sets it to `0`. Messages delivered to a
+    /// [`set_message_listener`](Self::set_message_listener) while the queue is
+    /// disabled are not counted, because the queue never accepted them. The
+    /// count is per client, survives connect, disconnect and reconnect, and
+    /// only tells you that a slow consumer lost messages — it does not identify
+    /// them.
+    pub fn dropped_messages(&self) -> u64 {
+        self.shared.delivery.queue.dropped()
+    }
+
+    /// Read [`dropped_messages`](Self::dropped_messages) and reset it to zero.
+    /// Queued messages, the queue capacity and the connection are unaffected.
+    pub fn take_dropped_messages(&self) -> u64 {
+        self.shared.delivery.queue.take_dropped()
+    }
+
     /// Why the most recent connection was lost (`None` if it never was) —
     /// the pull-style twin of `MqttMessageListener::on_disconnected`. Also
     /// reports a terminal automatic-reconnect refusal when an inbound QoS 2
