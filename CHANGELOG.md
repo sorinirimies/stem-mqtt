@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.0] - 2027-01-01
+
+### Migration notes
+
+- **MQTT 5 session persistence:** Set a nonzero Session Expiry Interval before the first CONNECT. `clean_start = false` alone requests resumption but does not keep a session after disconnect. Use a stable client ID and `clean_start = false` to resume. Broker policy may cap expiry.
+- **Enhanced authentication:** Register a verifier or an exchange for MQTT 5 enhanced authentication. Automatic reconnect requires a new exchange per connection attempt; see the [client authentication guide](crates/mqtt-client/README.md).
+- **Blood:** Use Blood 0.0.30 with the matching native facade. Linux custom-transport QoS 2 crash recovery is opt-in, requires explicit application acknowledgments, and may report an unknown outcome instead of replaying an uncertain publish. It does not guarantee exactly-once application processing.
+
+### ✨ Features
+- add Blood MQTT client, broker and codec bindings (#28)
+- add opt-in Linux crash recovery for custom QoS 2 transports (#35)
+### 🐛 Bug Fixes
+- retain release artifacts for delayed reruns
+- identify the RFC 6455 example nonce in the squashed Blood commit (#29)
+- enforce MQTT 5 session expiry and reconnect-only retransmission (#34)
+### 🔄 CI
+- isolate flaky Darling test processes (#30)
+- verify release artifacts and isolate recurring Darling stalls (#33)
+### 🔧 Chores
+- update Blood compiler gate to 0.0.30 (#32)
+**Full Changelog**: https://github.com/sorinirimies/stem-mqtt/compare/v0.10.4...v0.11.0
 ## [0.10.4] - 2026-12-29
 ### 🐛 Bug Fixes
 - map Cargo workspace paths inside Darling
