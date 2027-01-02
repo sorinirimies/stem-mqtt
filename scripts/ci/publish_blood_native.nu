@@ -8,29 +8,29 @@
 # published only after both assets verify, and the public URL is downloaded once more to prove the
 # digest before anyone pins it.
 #
-# Dry run by default. `--execute` performs the GitHub writes (the only caller that should pass it is
-# a maintainer running this by hand; no workflow invokes it).
+# GitHub's upload endpoint is not the REST listing URL: the release's `upload_url` on
+# `uploads.github.com` takes the raw file body with a content type. Drafts are also invisible to
+# `GET /releases/tags/{tag}`, so an interrupted run resumes by listing releases and matching the tag.
+#
+# Dry run by default. `--execute` performs the GitHub writes (only a maintainer runs it; no workflow
+# invokes it).
 #
 # Usage:
-#   nu scripts/ci/publish_blood_native.nu --tag blood-native-v1 --archive target/blood-native/libmqtt_blood_facade-linux-x64.tar.gz
-#   nu scripts/ci/publish_blood_native.nu ... --execute
+#   nu scripts/ci/publish_blood_native.nu --tag blood-native-v1 \
+#     --archive target/blood-native/libmqtt_blood_facade-linux-x64.tar.gz \
+#     --source-sha "$(git rev-parse HEAD)"
 use std/assert
 
 const ASSET = "libmqtt_blood_facade-linux-x64.tar.gz"
 
 # What to do about one asset, given what the release already holds.
-#
-#   absent, or `uploaded` with the same digest -> "skip"
-#   uploaded with other bytes / a digest we cannot read -> "error"
-#   any other state (e.g. still `starter`)   -> "error"
-#   several assets with the same name        -> "error"
 export def plan_asset [
     asset: string
     sha: string
     existing: list<record<name: string, digest: string, state: string>>
 ]: nothing -> record<action: string, reason: string> {
     let held = ($existing | where name == $asset)
-    if ($held | is-empty) { return {action: "skip-absent", reason: $"($asset) is not published yet"} }
+    if ($held | is-empty) { return {action: "upload", reason: $"($asset) is not published yet"} }
     if ($held | length) > 1 {
         return {action: "error", reason: $"($asset) appears ($held | length) times on the release; resolve it deliberately"}
     }
@@ -48,10 +48,44 @@ export def plan_asset [
     {action: "skip", reason: $"($asset) already holds these bytes"}
 }
 
+# Which release, if any, already carries this tag. Drafts are invisible to `releases/tags/{tag}`.
+export def pick_release [
+    tag: string
+    releases: list<record<id: int, tag_name: string, draft: bool>>
+]: nothing -> any {
+    let matching = ($releases | where tag_name == $tag)
+    if ($matching | is-empty) { return null }
+    if ($matching | length) > 1 {
+        error make {msg: $"($tag) has ($matching | length) releases; resolve the duplicates before publishing"}
+    }
+    $matching | first
+}
+
 def gh-json [endpoint: string] {
-    let out = (do { ^gh api $endpoint } | complete)
+    let out = (do { ^gh api -- $endpoint } | complete)
     if $out.exit_code != 0 { error make {msg: $"gh api ($endpoint) failed: ($out.stderr | str trim)"} }
     try { $out.stdout | from json } catch { error make {msg: $"gh api ($endpoint) returned malformed JSON"} }
+}
+
+# The peeled commit of the tag, so the published bytes are bound to a known source revision.
+export def tag_commit [repo: string, tag: string]: nothing -> string {
+    let head = (do { ^gh api -- $"repos/($repo)/git/ref/tags/($tag)" } | complete)
+    if $head.exit_code != 0 {
+        if (($head.stderr | str trim) | str contains "HTTP 404") {
+            error make {msg: $"($tag) does not exist in ($repo); create it on the verified commit first"}
+        }
+        error make {msg: $"reading ($tag) failed: ($head.stderr | str trim)"}
+    }
+    let ref = (try { $head.stdout | from json } catch { error make {msg: "the tag lookup returned malformed JSON"} })
+    mut object = $ref.object
+    mut depth = 0
+    while $object.type == "tag" {
+        $depth = $depth + 1
+        if $depth > 8 { error make {msg: $"tag ($tag) nests more than 8 tag objects"} }
+        $object = (gh-json $"repos/($repo)/git/tags/($object.sha)").object
+    }
+    if $object.type != "commit" { error make {msg: $"tag ($tag) points at a ($object.type), not a commit"} }
+    $object.sha
 }
 
 def assets-of [repo: string, release: int]: nothing -> list<record<name: string, digest: string, state: string>> {
@@ -60,56 +94,80 @@ def assets-of [repo: string, release: int]: nothing -> list<record<name: string,
     }
 }
 
-def upload [repo: string, release: int, file: path]: nothing -> any {
-    let out = (do { ^gh api --method POST -H "Accept: application/vnd.github+json" $"repos/($repo)/releases/($release)/assets?name=($file | path basename)" -f "label=" -f $"content=@($file)" } | complete)
+# Upload the raw file to the release's own upload endpoint, as the API requires.
+def upload [upload_url: string, file: path]: nothing -> any {
+    let name = ($file | path basename)
+    let url = ($upload_url | str replace --regex '\{\?name,label\}' '' | str replace --regex '\{.*\}$' '')
+    let out = (do { ^gh api --method POST --hostname uploads.github.com -H "Content-Type: application/octet-stream" -H "Accept: application/vnd.github+json" $"($url)?name=($name)" --input $file } | complete)
     if $out.exit_code == 0 { return 0 }
-    # A duplicate name is a race, not a failure: the caller re-reads the asset and compares digests.
     let stderr = ($out.stderr | str trim)
     if ($stderr | str contains "already_exists") or ($stderr | str contains "HTTP 422") { return 422 }
-    error make {msg: $"uploading ($file | path basename) failed: ($stderr)"}
+    error make {msg: $"uploading ($name) failed: ($stderr)"}
+}
+
+# `digest  filename`, the one format `sha256sum -c` accepts.
+export def sidecar [name: string, sha: string]: nothing -> string {
+    $"($sha)  ($name)\n"
 }
 
 def main [
     --tag: string              # the dedicated native tag, e.g. blood-native-v1
     --archive: path            # the tested .tar.gz
+    --source-sha: string       # the commit the archive was built from; must be the tag's commit
     --execute                  # perform the GitHub writes; without it, print the plan only
     --repo: string = ""        # owner/repo, defaults to GITHUB_REPOSITORY
-    --source-sha: string = ""  # the commit the archive was built from, recorded in the notes
     --public-url: string = ""  # override for the final download check (tests use file://)
 ] {
     let repo = if $repo == "" { $env.GITHUB_REPOSITORY? | default "" } else { $repo }
     if $repo == "" { error make {msg: "pass --repo or set GITHUB_REPOSITORY"} }
     if $tag == "" { error make {msg: "pass --tag with a dedicated native tag"} }
     if $archive == null { error make {msg: "pass --archive with the built .tar.gz"} }
+    if ($source_sha | default "") == "" { error make {msg: "pass --source-sha: the archive must be tied to the tag's commit"} }
     let archive = ($archive | path expand)
     if not ($archive | path exists) { error make {msg: $"archive not found: ($archive)"} }
     if not (($archive | path basename) == $ASSET) {
         error make {msg: $"asset must be named ($ASSET) because package.blood pins that name"}
     }
     let sha = (sha256sum $archive | split row " " | first)
-    # The checksum file travels with the archive so a downloader can verify without this script.
     let checksum_file = ($archive | str replace --regex '\.tar\.gz$' '.tar.gz.sha256')
-    $"($ASSET)  ($sha)\n" | save --force $checksum_file
-    let files = [$archive $checksum_file]
 
-    let head = (do { ^gh api $"repos/($repo)/git/ref/tags/($tag)" } | complete)
-    if $head.exit_code != 0 { error make {msg: $"($tag) does not exist in ($repo); create the tag on the verified commit first"} }
-
-    let existing_release = (do { ^gh api $"repos/($repo)/releases/tags/($tag)" } | complete)
-    let planned = if $existing_release.exit_code != 0 {
-        print $"plan: create a draft release for ($tag)"
-        []
-    } else {
-        let release = ($existing_release.stdout | from json)
-        let assets = (assets-of $repo $release.id)
-        for file in $files {
-            let plan = (plan_asset ($file | path basename) (sha256sum $file | split row " " | first) $assets)
-            print $"plan: ($plan.action) — ($plan.reason)"
-            if $plan.action == "error" { error make {msg: $plan.reason} }
-        }
-        $assets
+    # Bind the bytes to the tag before anything is written.
+    let commit = (tag_commit $repo $tag)
+    if $commit != $source_sha {
+        print $"refusing to publish: ($tag) points at ($commit), not ($source_sha); publish the archive from the tagged commit"
+        error make {msg: "native publication refused; see the line above"}
     }
-    let _ = $planned
+
+    let release = (pick_release $tag (gh-json $"repos/($repo)/releases?per_page=100"))
+    let existing = if $release == null { [] } else { assets-of $repo $release.id }
+    # The builder writes the sidecar; a missing one is generated only when writing, so a dry run
+    # leaves the checkout untouched. Its format must be what `sha256sum -c` accepts.
+    let expected_sidecar = (sidecar $ASSET $sha)
+    if ($checksum_file | path exists) {
+        if (open --raw $checksum_file) != $expected_sidecar {
+            print $"note: rewriting ($checksum_file | path basename) into the digest-first format"
+            $expected_sidecar | save --force $checksum_file
+        }
+    } else if $execute {
+        $expected_sidecar | save --force $checksum_file
+    } else {
+        print $"plan: would generate ($checksum_file | path basename)"
+    }
+    let publishable = if ($checksum_file | path exists) { [$archive $checksum_file] } else { [$archive] }
+
+    mut pending = []
+    for file in $publishable {
+        let name = ($file | path basename)
+        let digest = (sha256sum $file | split row " " | first)
+        let planned = (plan_asset $name $digest $existing)
+        print $"plan: ($planned.action) — ($planned.reason)"
+        if $planned.action == "error" { error make {msg: $planned.reason} }
+        if $planned.action == "upload" { $pending = ($pending | append {file: $file, sha: $digest}) }
+    }
+    if $release != null and not $release.draft and ($pending | is-empty) {
+        print $"($tag) is already published with these exact bytes; nothing to do"
+        return
+    }
 
     if not $execute {
         print $"dry run: would publish ($ASSET) ($sha) to ($tag) in ($repo)"
@@ -117,26 +175,32 @@ def main [
         return
     }
 
-    let release_id = if $existing_release.exit_code != 0 {
-        let created = (do { ^gh api --method POST $"repos/($repo)/releases" -f $"tag_name=($tag)" -f $"name=($tag)" -f "draft=true" -f $"body=Prebuilt Blood facade archive. Source commit: ($source_sha)" } | complete)
-        if $created.exit_code != 0 { error make {msg: $"creating the draft release failed: ($created.stderr | str trim)"} }
+    let current = if $release == null { null } else { $release }
+    let release_id = if $current == null {
+        let created = (do { ^gh api --method POST $"repos/($repo)/releases" -f $"tag_name=($tag)" -f $"name=($tag)" -F draft=true -f $"body=Prebuilt Blood facade archive. Source commit: ($source_sha)" } | complete)
+        if $created.exit_code != 0 {
+            error make {msg: $"creating the draft release failed: ($created.stderr | str trim)"}
+        }
         (($created.stdout | from json).id)
     } else {
-        (($existing_release.stdout | from json).id)
+        $current.id
     }
+    # Resume an existing draft by its upload URL rather than creating a second draft.
+    let info = (gh-json $"repos/($repo)/releases/($release_id)")
+    let upload_url = ($info.upload_url | default "")
+    if $upload_url == "" { error make {msg: "the release has no upload_url; refusing to guess an endpoint"} }
 
-    for file in $files {
-        let name = ($file | path basename)
-        let digest = (sha256sum $file | split row " " | first)
+    for item in $pending {
+        let name = ($item.file | path basename)
         let before = (assets-of $repo $release_id)
-        let plan = (plan_asset $name $digest $before)
-        if $plan.action == "error" { error make {msg: $plan.reason} }
-        if $plan.action == "skip" { print $"kept: ($plan.reason)"; continue }
-        let code = (upload $repo $release_id $file)
+        let planned = (plan_asset $name $item.sha $before)
+        if $planned.action == "error" { error make {msg: $planned.reason} }
+        if $planned.action == "skip" { print $"kept: ($planned.reason)"; continue }
+        let code = (upload $upload_url $item.file)
         if $code == 422 {
             # Lost a race with a concurrent publish: accept only the same bytes.
             let after = (assets-of $repo $release_id)
-            let retry = (plan_asset $name $digest $after)
+            let retry = (plan_asset $name $item.sha $after)
             if $retry.action == "error" {
                 print $"refusing to publish: ($name) was created concurrently with other bytes: ($retry.reason)"
                 error make {msg: "native publication refused; see the line above"}
@@ -149,16 +213,23 @@ def main [
     }
 
     let verified = (assets-of $repo $release_id)
-    for file in $files {
+    for file in $publishable {
         let name = ($file | path basename)
         let digest = (sha256sum $file | split row " " | first)
-        let plan = (plan_asset $name $digest $verified)
-        if $plan.action != "skip" { error make {msg: $"($name) did not verify after upload: ($plan.reason)"} }
+        let planned = (plan_asset $name $digest $verified)
+        if $planned.action != "skip" {
+            error make {msg: $"($name) did not verify after upload: ($planned.reason)"}
+        }
     }
-    print "both assets verify on the draft release"
+    print "both assets verify on the release"
 
-    let published = (do { ^gh api --method PATCH $"repos/($repo)/releases/($release_id)" -f "draft=false" } | complete)
-    if $published.exit_code != 0 { error make {msg: $"publishing the draft failed: ($published.stderr | str trim)"} }
+    if $info.draft {
+        let published = (do { ^gh api --method PATCH $"repos/($repo)/releases/($release_id)" -F draft=false } | complete)
+        if $published.exit_code != 0 {
+            error make {msg: $"publishing the draft failed: ($published.stderr | str trim)"}
+        }
+        print "draft published"
+    }
 
     let url = if $public_url == "" { $"https://github.com/($repo)/releases/download/($tag)/($ASSET)" } else { $public_url }
     let scratch = (^mktemp -d | str trim)

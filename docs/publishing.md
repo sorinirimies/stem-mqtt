@@ -64,13 +64,22 @@ instead of destructive. After the upload a second step re-reads the live assets
 (`verify_release_assets_live.nu`) and every registry job depends on it, so an
 asset changed between the check and the upload still stops the release.
 
+**pub.dev** is the one registry outside `release.yml` (it needs the tag push for
+OIDC), so `publish-pubdev.yml` first waits for the release workflow on the same
+commit and fails when it did not succeed. Every other registry job already
+depends on `release`.
+
 **The native archive is published by hand, once per ABI.**
-`scripts/ci/publish_blood_native.nu --tag blood-native-vN --archive <file>` is a
-dry run that prints the plan; `--execute` creates a draft release, uploads only
-absent assets, accepts an existing asset solely when its state is `uploaded` and
-its digest matches, re-reads instead of retrying on a duplicate-name response,
-publishes the draft, and finally downloads the public URL to confirm the digest.
-There is no delete or clobber path. Only after that download check does
+`scripts/ci/publish_blood_native.nu --tag blood-native-vN --archive <file>
+--source-sha <commit>` is a dry run that prints the plan; `--execute` creates a
+draft release, uploads only absent assets through the release's `upload_url` on
+`uploads.github.com` with a content type and the raw file body, accepts an
+existing asset solely when its state is `uploaded` and its digest matches,
+re-reads instead of retrying on a duplicate-name response, publishes the draft,
+and finally downloads the public URL to confirm the digest. It resumes an
+interrupted draft by listing releases (drafts are invisible to
+`releases/tags/{tag}`), refuses when the tag does not point at `--source-sha`,
+and has no delete or clobber path. Only after that download check does
 `blood_native_archive.nu --enable --url <URL>` pin it in the manifest.
 The glibc manifest is the highest GLIBC symbol or known ABI requirement of the ELF, not
 a guarantee of compatibility with any particular distribution. The source

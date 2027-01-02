@@ -14,11 +14,27 @@ const CLIENT = "mqtt-client-1.2.3.tar.gz"
 # makes has a CLI-level test: success, absent release (404), authorization failure (403), malformed
 # JSON, an annotated tag that has to be peeled, and a manifest pinned to other bytes.
 const FAKE_GH = '#!/bin/sh
-# usage: gh api [--] ENDPOINT [...extra args]
+# A strict `gh api` stand-in: flags must come before `--`, exactly one endpoint may follow it, and
+# only the flags this guard is allowed to use are accepted.
 if [ "$1" != "api" ]; then echo "unexpected gh invocation: $*" >&2; exit 2; fi
 shift
-[ "$1" = "--" ] && shift
-endpoint=$1
+endpoint=""; after_dashdash=0; headers=""
+while [ $# -gt 0 ]; do
+  if [ "$after_dashdash" = "1" ]; then
+    if [ -n "$endpoint" ]; then echo "argument after --: $1" >&2; exit 2; fi
+    endpoint=$1
+  else
+    case "$1" in
+      --) after_dashdash=1 ;;
+      -H) shift; headers="$headers $1" ;;
+      --method|--hostname|--input|-f|-F) echo "flag $1 is not allowed here" >&2; exit 2 ;;
+      -*) echo "unknown flag: $1" >&2; exit 2 ;;
+      *) if [ -n "$endpoint" ]; then echo "two endpoints: $endpoint $1" >&2; exit 2; fi; endpoint=$1 ;;
+    esac
+  fi
+  shift
+done
+if [ -z "$endpoint" ]; then echo "no endpoint" >&2; exit 2; fi
 key=$(printf %s "$endpoint" | tr "/?=:& " "______")
 body="$FIXTURE_DIR/$key"
 if [ -f "$body.code" ]; then
@@ -26,7 +42,13 @@ if [ -f "$body.code" ]; then
   echo "gh: HTTP $status" >&2
   exit 1
 fi
+# A raw manifest read must carry the accept header, which has to precede `--`.
+case "$endpoint" in
+  *contents*)
+    case "$headers" in *) ;; *) echo "missing Accept header before --" >&2; exit 2 ;; esac ;;
+esac
 if [ -f "$body" ]; then cat "$body"; else echo "no fixture for $endpoint" >&2; exit 3; fi
+
 '
 
 def key [endpoint: string] {
@@ -284,6 +306,23 @@ def run-live [scratch: path, files: record] {
         RELEASE_TAG: $TAG
     } { do { ^nu $script $files.dir } | complete })
     {exit: $result.exit_code, stdout: $result.stdout, stderr: $result.stderr}
+}
+
+# A guard that puts a flag after `--` (the bug this suite exists for) must fail loudly.
+def "test release publish cli: the fixture rejects flags after --" [] {
+    let scratch = (^mktemp -d | str trim)
+    try {
+        fake-gh $scratch | ignore
+        let files = (artifacts $scratch)
+        stage $scratch $files --release no-assets
+        # Call the fake directly the way the broken call did.
+        let broken = (with-env {PATH: ([($scratch | path join bin)] | append $env.PATH) FIXTURE_DIR: $scratch} {
+            do { ^gh api -- $"repos/($REPO)/contents/packages/blood/stem_mqtt/package.blood?ref=($COMMIT)" -H "Accept: application/vnd.github.raw" } | complete
+        })
+        assert ($broken.exit_code != 0)
+        assert ($broken.stderr | str contains "argument after --")
+    } catch {|e| rm -rf $scratch; error make $e }
+    rm -rf $scratch
 }
 
 def main [] { run-tests }

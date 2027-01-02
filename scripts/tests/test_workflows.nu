@@ -338,6 +338,24 @@ def "test workflows: publication is checked against the tag and existing assets"
     assert ($build | str contains 'nu scripts/ci/blood_plugin_smoke.nu --archive "$PWD/blood-release/libmqtt_blood_facade-linux-x64.tar.gz"')
 }
 
+# pub.dev is the one registry outside release.yml, and it must not publish past a failed gate.
+def "test workflows: pub.dev waits for the release workflow for the same commit" [] {
+    let root = root
+    let workflow = (open ($root | path join .github workflows publish-pubdev.yml))
+    # OIDC context: still triggered by the tag push, not by workflow_run.
+    assert ('tags' in $workflow.on.push)
+    let id_token = ($workflow.jobs.publish.permissions.'id-token')
+    assert equal $id_token 'write'
+    let steps = ($workflow.jobs.publish.steps | enumerate)
+    let publish = ($steps | where {|s| ($s.item.name? | default "") == 'Publish' } | first)
+    let gate = ($steps | where {|s| ($s.item.name? | default "") == 'Wait for the release gate for this tag' } | first)
+    assert ($gate.index < $publish.index)
+    assert ($gate.item.run | str contains 'gh run list --workflow release.yml --commit "$SHA"')
+    assert ($gate.item.run | str contains 'conclusion')
+    assert ($gate.item.run | str contains 'timed out waiting')
+    assert equal $workflow.jobs.publish.permissions.actions 'read'
+}
+
 # The required filenames must track every actual workflow build matrix entry.
 def "test workflows: release verifier covers each produced matrix asset" [] {
     let root = root

@@ -24,8 +24,38 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read # read the release run for this commit
       id-token: write # pub.dev authenticates this job through OIDC
     steps:
+      # pub.dev authenticates through OIDC, so this job must stay on the tag push. It is also the
+      # one registry that is not inside release.yml, so it has to wait for the release gate itself:
+      # a failed guard or a live digest mismatch must stop pub.dev too.
+      - name: Wait for the release gate for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 5400 ))
+          while :; do
+            json=$(gh run list --workflow release.yml --commit "$SHA" --limit 1 --json status,conclusion,databaseId)
+            status=$(printf '%s' "$json" | jq -r '.[0].status // "missing"')
+            conclusion=$(printf '%s' "$json" | jq -r '.[0].conclusion // ""')
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" != "success" ]; then
+                echo "::error::the release workflow concluded '$conclusion' for $SHA; refusing to publish to pub.dev"
+                exit 1
+              fi
+              echo "release workflow succeeded for $SHA"
+              break
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::timed out waiting for the release workflow for $SHA"
+              exit 1
+            fi
+            echo "release workflow is '$status'; waiting"
+            sleep 60
+          done
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

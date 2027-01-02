@@ -88,7 +88,8 @@ export def resolve_tag_commit [repo: string, tag: string]: nothing -> string {
 
 # The manifest as committed at the *peeled commit*, never from an override checkout.
 export def tagged_manifest [repo: string, commit: string]: nothing -> string {
-    let out = (do { ^gh api -- $"repos/($repo)/contents/($MANIFEST_PATH)?ref=($commit)" -H "Accept: application/vnd.github.raw" } | complete)
+    # The header must precede `--`: anything after it is a positional argument to `gh api`.
+    let out = (do { ^gh api -H "Accept: application/vnd.github.raw" -- $"repos/($repo)/contents/($MANIFEST_PATH)?ref=($commit)" } | complete)
     if $out.exit_code != 0 { error make {msg: $"cannot read ($MANIFEST_PATH) at ($commit): ($out.stderr | str trim)"} }
     $out.stdout
 }
