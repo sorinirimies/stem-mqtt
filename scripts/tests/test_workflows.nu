@@ -350,10 +350,27 @@ def "test workflows: pub.dev waits for the release workflow for the same commit"
     let publish = ($steps | where {|s| ($s.item.name? | default "") == 'Publish' } | first)
     let gate = ($steps | where {|s| ($s.item.name? | default "") == 'Wait for the release gate for this tag' } | first)
     assert ($gate.index < $publish.index)
-    assert ($gate.item.run | str contains 'gh run list --workflow release.yml --commit "$SHA"')
-    assert ($gate.item.run | str contains 'conclusion')
+    # The lookup must key on the tag as well as the commit: two tags can share one commit, so a
+    # commit-only match could accept an older tag's success for this tag's version.
+    assert ($gate.item.run | str contains 'gh run list --workflow release.yml --branch "$TAG" --event push --commit "$SHA"')
+    assert ($gate.item.run | str contains 'headSha')
     assert ($gate.item.run | str contains 'timed out waiting')
     assert equal $workflow.jobs.publish.permissions.actions 'read'
+    # The tag and its peeled commit come from a resolver step that runs first.
+    let resolve = ($steps | where {|s| ($s.item.name? | default "") == 'Resolve the tag being published' } | first)
+    assert ($resolve.index < $gate.index)
+    assert equal ($resolve.item.id) 'tag'
+    let body = $resolve.item.run
+    assert ($body | str contains 'REF_TYPE')
+    assert ($body | str contains 'INPUT_VERSION')
+    assert ($body | str contains 'manual dispatch needs a version')
+    assert ($body | str contains 'does not exist; publish from a tag')
+    assert ($body | str contains 'requested version')
+    # An annotated tag is peeled before the run lookup.
+    assert ($body | str contains 'git/tags/$sha')
+    # The published version is the resolved tag's version, not the raw ref name.
+    let version = ($steps | where {|s| ($s.item.name? | default "") == 'Resolve the version' } | first)
+    assert equal $version.item.env.VERSION '${{ steps.tag.outputs.version }}'
 }
 
 # The required filenames must track every actual workflow build matrix entry.

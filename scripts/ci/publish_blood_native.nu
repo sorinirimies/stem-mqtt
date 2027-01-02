@@ -105,6 +105,20 @@ def upload [upload_url: string, file: path]: nothing -> any {
     error make {msg: $"uploading ($name) failed: ($stderr)"}
 }
 
+# Download the published asset and prove the public URL serves these bytes.
+def verify_public [url: string, sha: string] {
+    let scratch = (^mktemp -d | str trim)
+    let downloaded = ($scratch | path join $ASSET)
+    let fetched = (do { ^curl --silent --show-error --fail --location $url --output $downloaded } | complete)
+    if $fetched.exit_code != 0 {
+        rm -rf $scratch
+        error make {msg: $"the public URL is not downloadable yet: ($fetched.stderr | str trim)"}
+    }
+    let public = (sha256sum $downloaded | split row " " | first)
+    rm -rf $scratch
+    if $public != $sha { error make {msg: $"the public URL serves ($public), not ($sha); do not pin it"} }
+}
+
 # `digest  filename`, the one format `sha256sum -c` accepts.
 export def sidecar [name: string, sha: string]: nothing -> string {
     $"($sha)  ($name)\n"
@@ -143,17 +157,25 @@ def main [
     # The builder writes the sidecar; a missing one is generated only when writing, so a dry run
     # leaves the checkout untouched. Its format must be what `sha256sum -c` accepts.
     let expected_sidecar = (sidecar $ASSET $sha)
+    mut sidecar_ready = false
     if ($checksum_file | path exists) {
-        if (open --raw $checksum_file) != $expected_sidecar {
+        if (open --raw $checksum_file) == $expected_sidecar {
+            $sidecar_ready = true
+        } else if $execute {
             print $"note: rewriting ($checksum_file | path basename) into the digest-first format"
             $expected_sidecar | save --force $checksum_file
+            $sidecar_ready = true
+        } else {
+            # A dry run must leave the checkout untouched, even when the sidecar is wrong.
+            print $"plan: would rewrite ($checksum_file | path basename) into the digest-first format"
         }
     } else if $execute {
         $expected_sidecar | save --force $checksum_file
+        $sidecar_ready = true
     } else {
         print $"plan: would generate ($checksum_file | path basename)"
     }
-    let publishable = if ($checksum_file | path exists) { [$archive $checksum_file] } else { [$archive] }
+    let publishable = if $sidecar_ready { [$archive $checksum_file] } else { [$archive] }
 
     mut pending = []
     for file in $publishable {
@@ -165,7 +187,14 @@ def main [
         if $planned.action == "upload" { $pending = ($pending | append {file: $file, sha: $digest}) }
     }
     if $release != null and not $release.draft and ($pending | is-empty) {
-        print $"($tag) is already published with these exact bytes; nothing to do"
+        print $"($tag) is already published with these exact bytes; nothing to upload"
+        if $execute {
+            # A previous run may have published the draft and then failed this download check, so the
+            # no-write path must still prove the public URL.
+            let url = if $public_url == "" { $"https://github.com/($repo)/releases/download/($tag)/($ASSET)" } else { $public_url }
+            verify_public $url $sha
+            print $"✅ ($tag) serves ($sha) at ($url)"
+        }
         return
     }
 
@@ -232,16 +261,7 @@ def main [
     }
 
     let url = if $public_url == "" { $"https://github.com/($repo)/releases/download/($tag)/($ASSET)" } else { $public_url }
-    let scratch = (^mktemp -d | str trim)
-    let downloaded = ($scratch | path join $ASSET)
-    let fetched = (do { ^curl --silent --show-error --fail --location $url --output $downloaded } | complete)
-    if $fetched.exit_code != 0 {
-        rm -rf $scratch
-        error make {msg: $"the public URL is not downloadable yet: ($fetched.stderr | str trim)"}
-    }
-    let public = (sha256sum $downloaded | split row " " | first)
-    rm -rf $scratch
-    if $public != $sha { error make {msg: $"the public URL serves ($public), not ($sha); do not pin it"} }
+    verify_public $url $sha
     print $"✅ ($tag) serves ($sha) at ($url)"
     print "next: nu scripts/ci/blood_native_archive.nu --enable --url <the URL above>"
 }

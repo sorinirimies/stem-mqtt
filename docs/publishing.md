@@ -65,9 +65,13 @@ instead of destructive. After the upload a second step re-reads the live assets
 asset changed between the check and the upload still stops the release.
 
 **pub.dev** is the one registry outside `release.yml` (it needs the tag push for
-OIDC), so `publish-pubdev.yml` first waits for the release workflow on the same
-commit and fails when it did not succeed. Every other registry job already
-depends on `release`.
+OIDC), so `publish-pubdev.yml` resolves the tag it is about to publish (peeling an
+annotated tag to its commit) and then waits for the `release.yml` run for **that
+tag and commit**; it fails when that run did not succeed. A manual dispatch must
+name a version whose tag already exists, and the resolved version must match the
+tag. A commit-only lookup would be wrong: two tags can point at one commit, so an
+older tag's success could unlock this tag's version. Every other registry job
+already depends on `release`.
 
 **The native archive is published by hand, once per ABI.**
 `scripts/ci/publish_blood_native.nu --tag blood-native-vN --archive <file>
@@ -76,10 +80,13 @@ draft release, uploads only absent assets through the release's `upload_url` on
 `uploads.github.com` with a content type and the raw file body, accepts an
 existing asset solely when its state is `uploaded` and its digest matches,
 re-reads instead of retrying on a duplicate-name response, publishes the draft,
-and finally downloads the public URL to confirm the digest. It resumes an
+and finally downloads the public URL to confirm the digest — including on a
+rerun that finds everything already published, since an earlier attempt may have
+published the draft and failed exactly that download. It resumes an
 interrupted draft by listing releases (drafts are invisible to
 `releases/tags/{tag}`), refuses when the tag does not point at `--source-sha`,
-and has no delete or clobber path. Only after that download check does
+and has no delete or clobber path. A dry run writes nothing at all: a wrong
+checksum sidecar is reported, not rewritten. Only after that download check does
 `blood_native_archive.nu --enable --url <URL>` pin it in the manifest.
 The glibc manifest is the highest GLIBC symbol or known ABI requirement of the ELF, not
 a guarantee of compatibility with any particular distribution. The source

@@ -253,4 +253,69 @@ def "test publish native: drafts are found by listing releases" [] {
     assert equal (pick_release "missing" $releases) null
 }
 
+# The no-write path must still prove the public URL: a previous run can have published the draft
+# and then failed this check.
+def "test publish native: an idempotent execute re-checks the public URL" [] {
+    scenario {|ctx|
+        let first = (run-publish $ctx --execute)
+        assert equal $first.exit 0 $first.stderr
+        # Point the verification at a file that does not exist: the no-op path must still fail.
+        let missing = ($ctx.scratch | path join "not-published.tar.gz")
+        let args = ["--tag" $TAG "--archive" $ctx.archive "--repo" $REPO "--source-sha" $COMMIT
+            "--public-url" $"file://($missing)" "--execute"]
+        let run = (with-env {
+            PATH: ([$ctx.bin] | append $env.PATH)
+            MOCK_DIR: $ctx.scratch
+            MOCK_COMMIT: $COMMIT
+            MOCK_RACE: "none"
+            GITHUB_REPOSITORY: $REPO
+        } { do { ^nu ($env.CURRENT_FILE | path dirname | path join .. ci publish_blood_native.nu) ...$args } | complete })
+        assert ($run.exit_code != 0)
+        assert ($run.stderr | str contains "not downloadable yet")
+    }
+}
+
+def "test publish native: an idempotent dry run does not touch the network" [] {
+    scenario {|ctx|
+        let first = (run-publish $ctx --execute)
+        assert equal $first.exit 0 $first.stderr
+        let missing = ($ctx.scratch | path join "not-published.tar.gz")
+        let args = ["--tag" $TAG "--archive" $ctx.archive "--repo" $REPO "--source-sha" $COMMIT
+            "--public-url" $"file://($missing)"]
+        let run = (with-env {
+            PATH: ([$ctx.bin] | append $env.PATH)
+            MOCK_DIR: $ctx.scratch
+            MOCK_COMMIT: $COMMIT
+            GITHUB_REPOSITORY: $REPO
+        } { do { ^nu ($env.CURRENT_FILE | path dirname | path join .. ci publish_blood_native.nu) ...$args } | complete })
+        assert equal $run.exit_code 0 $run.stderr
+        assert ($run.stdout | str contains "nothing to upload")
+    }
+}
+
+# A dry run must never rewrite a sidecar, even when its format is wrong.
+def "test publish native: a dry run reports a bad sidecar without rewriting it" [] {
+    scenario {|ctx|
+        let sidecar_file = ($ctx.scratch | path join $CHECKSUM)
+        "libmqtt_blood_facade-linux-x64.tar.gz  deadbeef\n" | save --force $sidecar_file
+        let before = (open --raw $sidecar_file)
+        let run = (run-publish $ctx)
+        assert equal $run.exit 0 $run.stderr
+        assert ($run.stdout | str contains "would rewrite")
+        assert equal (open --raw $sidecar_file) $before
+    }
+}
+
+# …but an execute rewrites it into the format `sha256sum -c` accepts.
+def "test publish native: an execute fixes a bad sidecar" [] {
+    scenario {|ctx|
+        let sidecar_file = ($ctx.scratch | path join $CHECKSUM)
+        "libmqtt_blood_facade-linux-x64.tar.gz  deadbeef\n" | save --force $sidecar_file
+        let run = (run-publish $ctx --execute)
+        assert equal $run.exit 0 $run.stderr
+        let expected_sha = (sha256sum $ctx.archive | split row " " | first)
+        assert equal (open --raw $sidecar_file) $"($expected_sha)  ($ASSET)\n"
+    }
+}
+
 def main [] { run-tests }
