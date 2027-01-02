@@ -5,6 +5,78 @@ priv fn close_broker_quiet(move broker: Object_Broker) needs { UniffiFfi } {
     let _ignored = try close_Broker(move broker)
 }
 
+// Wait for the client reader to queue or drop messages without consuming any
+// queued message, so drop accounting is not perturbed by the wait itself.
+priv fn await_drops(client: Object_Client, want: u64) -> u64 needs { std.sys.Poll, std.sys.Stdio, UniffiFfi } fails { std.sys.IoError, UniffiError } {
+    let idle = std.sys.Poll.open()?
+    defer close_codec_poll_quiet(mut idle)
+    let events = Vec.new<std.sys.PollEvent>()
+    for _ in 0..2000u64 {
+        if f_Client_dropped_messages(client)? >= want { return 0u64 }
+        std.sys.Poll.wait(mut idle, mut events, .Some(1000000u64))?
+    }
+    let seen = f_Client_dropped_messages(client)?
+    std.sys.Stdio.eprintln("drop counter stalled at $seen, expected $want")
+    assert(false)
+    0u64
+}
+
+test "pull queue loss counter reports drops, resets and survives reconnect" {
+    provide { std.sys.Host, UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
+        let broker = f_Broker_new("127.0.0.1", 0u16, true)?
+        defer close_broker_quiet(move broker)
+        f_Broker_start(broker)?
+        let .Some(port) = f_Broker_bound_port(broker)? else { assert(false); return }
+        let client = f_Client_new("127.0.0.1", port, "blood-loss", true, 1u32)?
+        defer close_client_quiet(move client)
+        let connected = f_Client_connect(client)?
+        assert(connected.f_reason_code == 0)
+        assert(f_Client_subscribe(client, "blood/loss", 0u8)? == 0)
+        assert(f_Client_dropped_messages(client)? == 0u64)
+
+        // Three messages into a one-slot queue displace exactly two.
+        for n in 0..3u64 {
+            let payload = Vec.new<u8>()
+            payload.push(n.to_u8())
+            f_Client_publish(client, "blood/loss", payload, 0u8, false)?
+        }
+        let _waited = await_drops(client, 2u64)?
+        assert(f_Client_dropped_messages(client)? == 2u64)
+        // Reading the counter does not consume queued messages.
+        assert(f_Client_take_dropped_messages(client)? == 2u64)
+        assert(f_Client_dropped_messages(client)? == 0u64)
+        let .Some(retained) = f_Client_next_message(client, 2000u32)? else { assert(false); return }
+        assert(retained.f_topic == "blood/loss")
+
+        // Shrinking to zero discards the one message still queued.
+        for n in 3..5u64 {
+            let payload = Vec.new<u8>()
+            payload.push(n.to_u8())
+            f_Client_publish(client, "blood/loss", payload, 0u8, false)?
+        }
+        let _waited = await_drops(client, 1u64)?
+        f_Client_enable_message_queue(client, 0u32)?
+        assert(f_Client_dropped_messages(client)? == 2u64)
+        f_Client_enable_message_queue(client, 1u32)?
+
+        // The count is per client: disconnect and reconnect keep it.
+        f_Client_disconnect(client)?
+        let reconnected = f_Client_connect(client)?
+        assert(reconnected.f_reason_code == 0)
+        assert(f_Client_dropped_messages(client)? == 2u64)
+        assert(f_Client_subscribe(client, "blood/loss", 0u8)? == 0)
+        for n in 5..8u64 {
+            let payload = Vec.new<u8>()
+            payload.push(n.to_u8())
+            f_Client_publish(client, "blood/loss", payload, 0u8, false)?
+        }
+        let _waited = await_drops(client, 4u64)?
+        assert(f_Client_take_dropped_messages(client)? == 4u64)
+        assert(f_Client_dropped_messages(client)? == 0u64)
+        f_Client_disconnect(client)?
+    }
+}
+
 test "real MQTT 5 client and broker publish and receive" {
     provide { UniffiFfi, UniffiBloodCopy, UniffiBloodAsync } {
         let broker = f_Broker_new("127.0.0.1", 0u16, true)?

@@ -329,6 +329,24 @@ impl Client {
         self.inner.enable_message_queue(capacity);
     }
 
+    /// Messages the pull queue discarded without delivering them, since this
+    /// client was created or `take_dropped_messages` was last called.
+    ///
+    /// Counts the oldest message displaced by a full queue and messages removed
+    /// when `enable_message_queue` shrinks the queue or sets it to zero. A slow
+    /// puller therefore loses history, never memory, and can observe that it
+    /// did. The count is per client, survives reconnect, and does not identify
+    /// the lost messages.
+    pub fn dropped_messages(&self) -> u64 {
+        self.inner.dropped_messages()
+    }
+
+    /// Read `dropped_messages` and reset the counter to zero. Queued messages,
+    /// the queue capacity and the connection are unaffected.
+    pub fn take_dropped_messages(&self) -> u64 {
+        self.inner.take_dropped_messages()
+    }
+
     /// The latest connection-loss reason, if one has been recorded.
     pub fn last_disconnect_reason(&self) -> Option<String> {
         self.inner.last_disconnect_reason()

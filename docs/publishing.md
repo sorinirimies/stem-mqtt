@@ -46,6 +46,16 @@ tarball* as a dependency in a stripped environment (empty `BLOOD_PKG_CACHE`, no
 `LD_LIBRARY_PATH`, `LIBRARY_PATH`, `LD_RUN_PATH`, `BLOOD_DIRECT_CC`, `BLOOD_CC`)
 before uploading it.
 
+**Adding a Blood facade method requires a refreshed native archive.** The
+static archive is built from the facade crate, so any new `#[uniffi::export]`
+changes its bytes while the manifest pin (`blood-native-v1`) stays immutable.
+After such a change, regenerate the package, run the strict Blood gate, then
+build and publish a new archive tag and re-pin it with
+`scripts/ci/blood_native_archive.nu --update --url <published URL>` in the same
+release that advertises the new method. Until then `just check-blood-archive`
+reports the expected mismatch and `verify_release_publish.nu` refuses the
+upload.
+
 **Release assets are write-once for consumers.** A Blood package pins an archive
 URL by SHA-256, so replacing an asset breaks everyone pinned to it. Before the
 upload, `scripts/ci/verify_release_publish.nu` reads `package.blood` **at the

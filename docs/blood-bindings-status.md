@@ -380,6 +380,21 @@ The source package is published from this repository (`packages/blood/stem_mqtt`
 `blood pkg add github:sorinirimies/stem-mqtt@<tag> --path packages/blood/stem_mqtt --allow-ffi`).
 The current manifest pins the published [`blood-native-v1` archive](https://github.com/sorinirimies/stem-mqtt/releases/tag/blood-native-v1). Blood downloads, verifies, and statically links it on glibc Linux x86-64. This native asset URL is independent of the source package tag, so the asset can be verified before the manifest references it. The `v0.11.0` source tag retains its original shared-library installation.
 
+- **Facade additions need a new native archive.** The manifest pins an
+  already-published archive (`blood-native-v1`) that cannot gain symbols, so a
+  facade method added after that archive was built makes the checked-in
+  generated bindings reference a symbol the pinned archive lacks. The generated
+  package is still regenerated and committed so the drift check stays honest,
+  and the strict Blood gate, the `.Path`/local `.Git` consumers and the real
+  Blood tests all link the **locally built** library. `check-blood-archive`
+  therefore fails, by design, until the archive is rebuilt and re-pinned:
+  publish a new immutable tag (`scripts/ci/blood_native_archive.nu --release`
+  in the pinned image) and point the manifest at it with
+  `--update --url <new URL>`. A release cannot skip this, because
+  `verify_release_publish.nu` reads the manifest at the tag and refuses an
+  archive whose digest disagrees with the pin. Clients that installed from
+  `blood-native-v1` keep working with the API that archive was built for; the
+  counter appears for them in the release that ships the refreshed archive.
 - **Pin, and write-once URLs.** The manifest records the archive URL and its SHA-256; Blood
   verifies the digest, so a replaced or truncated asset fails the link instead of running unexpected
   code. `just check-release` rebuilds and compares (`blood_native_archive.nu --check`). A URL that

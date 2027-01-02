@@ -9,7 +9,16 @@ pull-authentication queue. The original simple constructors remain;
 `with_options` constructors. Options include client TLS, credentials, last
 will, reconnect and limits, and broker TLS/mTLS, WebSocket listeners and
 limits. Client WebSocket transport is not provided by the underlying client. The client queue drops its oldest
-message on overflow; capacity zero disables it. The pull-auth queue counts
+message on overflow; capacity zero disables it. A slow puller can observe that
+loss instead of guessing: `dropped_messages` returns how many queued messages
+were discarded since the client was created or `take_dropped_messages` was last
+called, and `take_dropped_messages` returns the same value and resets it. Both
+count the oldest message displaced by a full queue and the messages removed
+when `enable_message_queue` shrinks the queue or sets it to zero; a message that
+arrives while the queue is disabled is not counted, because the queue never
+accepted it. The counter is per client, survives connect, disconnect and
+reconnect, does not identify which messages were lost, and resetting it never
+drops a queued message. This is additive: delivery behaviour is unchanged. The pull-auth queue counts
 all outstanding requests (including pulled and resolved-but-not-reaped) against
 its configured count, clamped to 4096, and a fixed 64 MiB logical byte budget.
 Over-capacity or oversized new requests deny; requests wait at most 10 seconds.
