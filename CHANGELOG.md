@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.11.1] - 2027-01-02
+
+### Notes
+
+- **Blood installation:** Linux x86-64 users install the released package with
+  `blood pkg add github:sorinirimies/stem-mqtt@v0.11.1 --path packages/blood/stem_mqtt --allow-ffi`
+  and need no `LD_LIBRARY_PATH`, linker flag or local native build; Blood
+  downloads, verifies and statically links the pinned native archive.
+- **Pull-queue loss is observable:** a slow Blood or Rust puller can now read
+  how many queued messages it lost (`dropped_messages`,
+  `take_dropped_messages`) instead of inferring it. The counter is additive;
+  delivery behaviour, ordering and the oldest-drop policy are unchanged.
+
+### ✨ Features
+- enable one-command Linux x86-64 Blood installation from a pinned native archive (#39)
+- expose client pull-queue message loss through the Rust and Blood API (#40)
+### 🔄 CI
+- build and verify the plug-in native archive (#38)
+- retain live Darling progress and avoid decision-queue emulator hang (#41)
+### 🔧 Chores
+- nightly dependency upgrade 2027-01-02
+- document the released Blood bindings and installation (#37)
+**Full Changelog**: https://github.com/sorinirimies/stem-mqtt/compare/v0.11.0...v0.11.1
+
 ## [0.11.0] - 2027-01-01
 
 ### Migration notes
